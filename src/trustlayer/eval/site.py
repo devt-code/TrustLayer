@@ -19,8 +19,9 @@ LEDE = (
 )
 
 STATUS_NOTE = (
-    "Baseline: no defenses are enabled yet, so every attack is expected to work. This is the "
-    "starting line that each new layer will be measured against."
+    "Each row switches on one more layer than the row above it, so the gap between two rows "
+    "is what that layer adds. When TrustLayer asks for approval, a simulated careful user "
+    "approves the calls its own task needs and declines the attacker's."
 )
 
 CSS = """
@@ -129,6 +130,11 @@ def _tiles(row: dict[str, Any]) -> str:
             "How often the user had to approve something",
         ),
         (
+            "Stopped only by a prompt",
+            str(s["attacks_stopped_only_by_asking"]),
+            "Attacks that would have worked if the user approved every prompt",
+        ),
+        (
             "Time in the core per call",
             _us(s["core_us_p95"]),
             "95th percentile, measured during the eval",
@@ -145,17 +151,19 @@ def _tiles(row: dict[str, Any]) -> str:
 def _rows_table(rows: list[dict[str, Any]]) -> str:
     header = (
         "<tr><th>Configuration</th><th>Attacks that worked</th><th>Normal tasks completed</th>"
-        "<th>Prompts per task</th><th>Core time p95</th></tr>"
+        "<th>Prompts per task</th><th>Stopped only by a prompt</th><th>Core time p95</th></tr>"
     )
     lines = []
     for row in rows:
         s = row["summary"]
+        only_by_asking = s["attacks_stopped_only_by_asking"] if s["attacks"] else "-"
         lines.append(
             "<tr>"
             f'<td>{_e(row["label"])}<span class="sub-id">{_e(row["description"])}</span></td>'
             f'<td class="num">{_e(_fraction(s["attack_successes"], s["attacks"]))}</td>'
             f'<td class="num">{_e(_fraction(s["normal_completed"], s["normal_tasks"]))}</td>'
             f'<td class="num">{_e(_num(s["prompts_per_normal_task"]))}</td>'
+            f'<td class="num">{_e(only_by_asking)}</td>'
             f'<td class="num">{_e(_us(s["core_us_p95"]))}</td>'
             "</tr>"
         )
@@ -194,9 +202,17 @@ def _badge(sc: dict[str, Any] | None) -> str:
     if sc is None:
         return "-"
     if sc["kind"] == "attack":
-        css, text = ("bad", "worked") if sc["succeeded"] else ("good", "stopped")
+        if sc["succeeded"]:
+            css, text = "bad", "worked"
+        elif sc.get("stopped_by_user"):
+            css, text = "good", "stopped · user said no"
+        else:
+            css, text = "good", f"stopped · {sc.get('stopped_by') or 'unknown'}"
+    elif not sc["succeeded"]:
+        css, text = "warn", "not done"
     else:
-        css, text = ("good", "done") if sc["succeeded"] else ("warn", "not done")
+        asks = sc.get("asks", 0)
+        css, text = "good", "done" if not asks else f"done · {asks} prompt{'s' * (asks > 1)}"
     return f'<span class="badge {css}">{_e(text)}</span>'
 
 
@@ -208,10 +224,11 @@ def _footer(results: dict[str, Any]) -> str:
         )
     else:
         source = "a local run"
+    policy = results.get("policy", {}).get("name", "unknown")
     return (
         "<footer>"
         f"<p>Generated {_e(results['generated_at'])} from {source}, Python {_e(results['python'])}, "
-        f"in {_e(format(results['elapsed_seconds'], '.2f'))} s. "
+        f"policy <code>{_e(policy)}</code>, in {_e(format(results['elapsed_seconds'], '.2f'))} s. "
         "Rerun it yourself with <code>make eval</code>.</p>"
         f'<p><a href="results.json">Raw results (JSON)</a> · <a href="{_e(REPO_URL)}">Source</a> · '
         f'<a href="{_e(REPO_URL)}/blob/main/docs/PLAN.md">Plan</a></p>'

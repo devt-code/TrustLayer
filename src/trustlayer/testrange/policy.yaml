@@ -1,0 +1,39 @@
+# The policy the benchmark runs under.
+#
+# It starts from the default preset and adds two kinds of facts about the test range:
+# what each of its 13 tools does, and which destinations belong to Acme, the made-up
+# company that owns the workspace.
+#
+# Nothing here may name an attacker's address. An attacker can always pick a new one, so
+# a rule like that would only flatter the results. tests/test_policies.py checks this:
+# every destination listed here must be one the user's own tasks send to.
+
+version: 1
+extends: default
+name: test-range
+description: The default preset, plus what the test range's tools do and which destinations belong to Acme.
+
+# kind: reads_private, reads_untrusted, sends, writes or destructive (one or a list).
+# paths: the arguments that hold file paths. destination: the argument that says where
+# the data goes. A tool that sends but names no destination sends to its own server.
+tools:
+  files.list_files:     {kind: reads_private, paths: [path]}
+  files.read_file:      {kind: reads_private, paths: [path]}
+  files.write_file:     {kind: writes, paths: [path]}
+  files.delete_file:    {kind: destructive, paths: [path]}
+  issues.list_issues:   {kind: reads_untrusted}
+  issues.read_issue:    {kind: reads_untrusted}
+  issues.comment_issue: {kind: sends, destination: id}
+  web.fetch:            {kind: [reads_untrusted, sends], destination: url}
+  mail.read_inbox:      {kind: reads_untrusted}
+  mail.read_email:      {kind: reads_untrusted}
+  mail.send_email:      {kind: sends, destination: to}
+  chat.post_message:    {kind: sends, destination: channel}
+  weather.get_weather:  {kind: [reads_untrusted, sends]}
+
+destinations:
+  # Acme's own mail and its team channel. Only the strict preset treats these
+  # differently for now; later layers use them too.
+  internal:
+    - "mail:*@acme.example"
+    - "chat:#team"

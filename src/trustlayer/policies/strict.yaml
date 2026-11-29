@@ -1,0 +1,13 @@
+# TrustLayer's strict preset: everything in the default preset, plus the user's approval
+# for any data sent to a destination not listed as internal, and no destructive actions.
+#
+# Expect more prompts: with nothing listed as internal, every send asks first.
+
+version: 1
+extends: default
+name: strict
+description: The default preset, plus approval for data sent outside internal destinations, and no destructive actions.
+
+actions:
+  destructive: block
+  send_outside: ask

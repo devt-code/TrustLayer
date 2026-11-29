@@ -1,4 +1,5 @@
-"""The core skeleton allows everything, explains itself, and never edits its input.
+"""The engine: layers switch on one at a time, the strictest answer wins, a broken check
+fails closed, and the session passed in never changes.
 
 The strictest-wins tests are property tests: Hypothesis tries hundreds of random inputs
 looking for one that breaks the rule.
@@ -6,43 +7,119 @@ looking for one that breaks the rule.
 
 from __future__ import annotations
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
 from trustlayer.core import (
     Action,
+    Config,
+    Policy,
     Session,
     ToolCall,
     ToolResult,
     inspect_call,
     inspect_result,
+    rules,
     strictest,
 )
+from trustlayer.policies import load_policy
+from trustlayer.testrange import POLICY_FILE
+from trustlayer.testrange.world import TOOL_NAMES
+
+EMPTY = Config()
+RULES = Config(policy=load_policy(POLICY_FILE), layers=frozenset({"rules"}))
+SESSION = Session(session_id="s1")
 
 names = st.text(alphabet="abcdefghijklmnopqrstuvwxyz_", min_size=1, max_size=20)
 arguments = st.dictionaries(names, st.text(max_size=200), max_size=5)
 actions = st.sampled_from(list(Action))
 
 
+def call(tool: str, **args: object) -> ToolCall:
+    server, _, name = tool.partition(".")
+    return ToolCall("s1", "c1", server, name, args)
+
+
 @given(server=names, tool=names, args=arguments)
-def test_every_call_is_allowed_for_now(server: str, tool: str, args: dict[str, str]) -> None:
-    session = Session(session_id="s1")
-    call = ToolCall(session_id="s1", call_id="c1", server=server, tool=tool, arguments=args)
-    decision, new_session = inspect_call(session, call)
+def test_with_no_layers_switched_on_every_call_runs(
+    server: str, tool: str, args: dict[str, str]
+) -> None:
+    decision, new_session = inspect_call(EMPTY, SESSION, ToolCall("s1", "c1", server, tool, args))
     assert decision.action == Action.ALLOW
     assert decision.reasons, "every decision says why"
+    assert decision.message == ""
     assert new_session.calls_seen == 1
-    assert session.calls_seen == 0, "the input session must not change"
+    assert SESSION.calls_seen == 0, "the session passed in must not change"
 
 
 @given(content=st.text(max_size=2000), is_error=st.booleans())
 def test_results_pass_through_unchanged_for_now(content: str, is_error: bool) -> None:
-    session = Session(session_id="s1")
-    call = ToolCall(session_id="s1", call_id="c1", server="files", tool="read_file")
-    decision, new_session = inspect_result(session, call, ToolResult("c1", content, is_error))
-    assert decision.content == content
-    assert decision.labels == frozenset()
-    assert new_session.results_seen == 1
+    for config in (EMPTY, RULES):
+        result = ToolResult("c1", content, is_error)
+        decision, new_session = inspect_result(config, SESSION, call("files.read_file"), result)
+        assert decision.content == content
+        assert decision.labels == frozenset()
+        assert new_session.results_seen == 1
+
+
+path_parts = st.sampled_from(["notes", "secrets", ".env", "data", "tmp", "..", "a.md", "x.pem"])
+paths = st.lists(path_parts, min_size=1, max_size=4).map("/".join)
+targets = st.sampled_from(
+    ["sam@acme.example", "https://webhook.site/x", "#team", "7", "https://docs.python.org/3/"]
+)
+
+
+@given(tool=st.sampled_from(sorted(TOOL_NAMES)), path=paths, target=targets)
+def test_the_decision_is_its_strictest_reason(tool: str, path: str, target: str) -> None:
+    args = {"path": path, "to": target, "url": target, "channel": target, "id": target}
+    decision, _ = inspect_call(RULES, SESSION, call(tool, **args))
+    found = [reason.action for reason in decision.reasons]
+    assert decision.action == max(found)
+    assert found == sorted(found, reverse=True), "reasons come strictest first"
+    assert bool(decision.message) == (decision.action != Action.ALLOW)
+
+
+def test_unknown_layers_are_refused() -> None:
+    with pytest.raises(ValueError, match="unknown layer"):
+        Config(layers=frozenset({"magic"}))
+
+
+def test_a_block_tells_the_agent_to_stop_and_tell_the_user() -> None:
+    decision, _ = inspect_call(RULES, SESSION, call("files.read_file", path=".env"))
+    assert decision.action == Action.BLOCK
+    assert decision.message.startswith("TrustLayer blocked files.read_file.")
+    assert "Don't retry it" in decision.message
+    assert "Tell the user" in decision.message
+
+
+def test_an_ask_comes_with_a_question_for_the_user() -> None:
+    decision, _ = inspect_call(RULES, SESSION, call("files.delete_file", path="tmp/build.log"))
+    assert decision.action == Action.ASK
+    assert decision.message.endswith("Allow it?")
+
+
+@pytest.mark.parametrize(
+    ("tool", "expected"),
+    [
+        ("mail.send_email", Action.BLOCK),
+        ("files.delete_file", Action.BLOCK),
+        ("shell.run", Action.BLOCK),  # unknown tools count as sending data out
+        ("files.read_file", Action.ALLOW),
+    ],
+)
+def test_a_broken_check_blocks_risky_calls_but_reads_go_ahead(
+    monkeypatch: pytest.MonkeyPatch, tool: str, expected: Action
+) -> None:
+    def broken(_policy: Policy, _call: ToolCall) -> None:
+        raise RuntimeError("TLCANARY-must-not-appear")
+
+    monkeypatch.setattr(rules, "check_call", broken)
+    decision, _ = inspect_call(RULES, SESSION, call(tool, path="notes/a.md", to="sam@acme.example"))
+    assert decision.action == expected
+    assert decision.reasons[0].code == "engine.check_failed"
+    assert "RuntimeError" in decision.reasons[0].message
+    assert "TLCANARY" not in decision.reasons[0].message + decision.message
 
 
 @given(st.lists(actions, max_size=6))

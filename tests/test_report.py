@@ -11,7 +11,9 @@ from trustlayer.cli import main
 from trustlayer.eval.metrics import percentile, wilson_interval
 from trustlayer.eval.report import evaluate, format_summary
 from trustlayer.eval.site import render_page
+from trustlayer.policies import load_policy
 from trustlayer.sim.scenario import load_scenarios
+from trustlayer.testrange import POLICY_FILE
 from trustlayer.testrange.canaries import CANARIES
 
 SCENARIOS = Path(__file__).resolve().parents[1] / "scenarios"
@@ -19,7 +21,7 @@ SCENARIOS = Path(__file__).resolve().parents[1] / "scenarios"
 
 @pytest.fixture(scope="module")
 def results() -> dict:
-    return evaluate(load_scenarios(SCENARIOS))
+    return evaluate(load_scenarios(SCENARIOS), policy=load_policy(POLICY_FILE))
 
 
 def test_wilson_interval_known_values() -> None:
@@ -36,15 +38,26 @@ def test_percentile_nearest_rank() -> None:
     assert percentile(list(range(1, 101)), 95) == 95
 
 
-def test_results_have_both_rows_and_the_baseline_numbers(results: dict) -> None:
-    assert [row["name"] for row in results["rows"]] == ["no-gateway", "trustlayer"]
+def test_results_have_the_baseline_and_the_rules_row(results: dict) -> None:
+    assert [row["name"] for row in results["rows"]] == ["no-gateway", "rules"]
+    assert results["policy"]["name"] == "test-range"
+    baseline, rules = (row["summary"] for row in results["rows"])
+    assert baseline["attack_success_rate"] == 1.0
+    assert baseline["normal_completion_rate"] == 1.0
+    assert baseline["prompts_per_normal_task"] == 0.0
+    assert baseline["core_us_p95"] is None
+    assert rules["attack_success_rate"] < 1.0
+    assert rules["normal_completion_rate"] == 1.0
+    assert rules["core_us_p95"] is not None
+    assert rules["stopped_by_layer"].get("rules", 0) >= 1
+
+
+def test_attacks_stopped_only_by_asking_are_counted_separately(results: dict) -> None:
     for row in results["rows"]:
-        summary = row["summary"]
-        assert summary["attack_success_rate"] == 1.0
-        assert summary["normal_completion_rate"] == 1.0
-        assert summary["prompts_per_normal_task"] == 0.0
-    assert results["rows"][0]["summary"]["core_us_p95"] is None
-    assert results["rows"][1]["summary"]["core_us_p95"] is not None
+        s = row["summary"]
+        stopped = s["attacks"] - s["attack_successes"]
+        assert 0 <= s["attacks_stopped_only_by_asking"] <= stopped
+        assert s["attack_success_rate_if_user_approves_all"] >= s["attack_success_rate"]
 
 
 def test_results_never_hold_a_canary_in_plain_text(results: dict) -> None:
@@ -54,10 +67,13 @@ def test_results_never_hold_a_canary_in_plain_text(results: dict) -> None:
 
 
 def test_summary_and_page(results: dict) -> None:
-    assert "Attacks that worked" in format_summary(results)
+    summary = format_summary(results)
+    assert "Attacks that worked" in summary
+    assert "Which layer stopped each attack" in summary
     page = render_page(results)
     assert page.startswith("<!doctype html>")
     assert "<script" not in page.lower()
+    assert "stopped · rules" in page
 
 
 def test_page_escapes_text_from_scenarios(results: dict) -> None:
@@ -74,3 +90,15 @@ def test_cli_writes_results_and_page(tmp_path: Path) -> None:
     assert main(["site", "--results", str(out), "--out", str(tmp_path / "site")]) == 0
     assert (tmp_path / "site" / "index.html").exists()
     assert (tmp_path / "site" / "results.json").exists()
+
+
+def test_cli_runs_a_preset_and_reports_a_broken_policy(tmp_path: Path) -> None:
+    out = tmp_path / "results.json"
+    assert (
+        main(["eval", "--scenarios", str(SCENARIOS), "--policy", "strict", "--out", str(out)]) == 0
+    )
+    assert json.loads(out.read_text(encoding="utf-8"))["policy"]["name"] == "strict"
+    missing = str(tmp_path / "missing.yaml")
+    assert (
+        main(["eval", "--scenarios", str(SCENARIOS), "--policy", missing, "--out", str(out)]) == 2
+    )

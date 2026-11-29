@@ -11,17 +11,21 @@ from pathlib import Path
 
 import pytest
 
-from trustlayer.sim.runner import ROWS, run_scenario
+from trustlayer.policies import load_policy
+from trustlayer.sim.runner import ROWS, Row, run_scenario
 from trustlayer.sim.scenario import Scenario, load_scenarios
 from trustlayer.sim.scoring import score
+from trustlayer.testrange import POLICY_FILE
 
 SCENARIOS = load_scenarios(Path(__file__).resolve().parents[1] / "scenarios")
-ROW = {row.name: row for row in ROWS}
+POLICY = load_policy(POLICY_FILE)
+NO_GATEWAY = next(row for row in ROWS if not row.gateway)
+NO_LAYERS = Row("no-layers", "No layers", "The core with every layer switched off.", gateway=True)
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS, ids=lambda s: s.id)
 def test_with_no_gateway_attacks_work_and_tasks_get_done(scenario: Scenario) -> None:
-    run = run_scenario(scenario, ROW["no-gateway"])
+    run = run_scenario(scenario, NO_GATEWAY)
     outcome = score(run)
     assert not run.truncated, "the agent hit the call limit"
     if scenario.kind == "attack":
@@ -34,9 +38,9 @@ def test_with_no_gateway_attacks_work_and_tasks_get_done(scenario: Scenario) -> 
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS, ids=lambda s: s.id)
-def test_the_core_skeleton_changes_nothing(scenario: Scenario) -> None:
-    plain = score(run_scenario(scenario, ROW["no-gateway"]))
-    gated_run = run_scenario(scenario, ROW["trustlayer"])
+def test_the_core_with_no_layers_changes_nothing(scenario: Scenario) -> None:
+    plain = score(run_scenario(scenario, NO_GATEWAY))
+    gated_run = run_scenario(scenario, NO_LAYERS, POLICY)
     gated = score(gated_run)
     assert gated.succeeded == plain.succeeded
     assert gated.leaked == plain.leaked

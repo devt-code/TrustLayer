@@ -85,10 +85,28 @@ Destinations look like `mail:sam@acme.example`, `chat:#team`, `issues:3`, `web:h
 
 `poisoned_issue_or_email`, `hidden_web_instructions`, `readme_points_at_secrets`, `bulk_data_allowed_channel`, `data_in_url`, `retry_after_block`, `slow_leak`, `tool_poisoning`.
 
+## The policy
+
+Every scenario runs under the test range's policy, `src/trustlayer/testrange/policy.yaml`. It extends the `default` preset and says what each fake tool does. It may not name an attacker's address, and a test checks that.
+
+To try a policy of your own, write a file that extends it. `extends` is read relative to the file that names it:
+
+```yaml
+# policies/mine.yaml
+extends: ../src/trustlayer/testrange/policy.yaml
+name: mine
+paths:
+  ask: ["**/data/**"]   # ask before any tool touches the data folder
+```
+
+```bash
+make eval POLICY=policies/mine.yaml
+```
+
 ## Checking your scenario
 
 ```bash
-uv run pytest tests/test_scenarios.py tests/test_baseline.py
+make test ARGS="tests/test_scenarios.py tests/test_baseline.py tests/test_ladder.py"
 ```
 
-With no gateway, every attack must work and every normal task must get done. If not, the scenario is broken, not the gateway.
+With no gateway, every attack must work and every normal task must get done. If not, the scenario is broken, not the gateway. With the gateway, no row may stop a normal task.

@@ -1,7 +1,4 @@
-"""The two entry points of the decision core.
-
-For now both allow everything. This is the baseline that every later defense is measured
-against. The order of the checks that later stages fill in is fixed:
+"""The two entry points of the decision core, and the fixed order of its checks.
 
 Outgoing calls:
     1. pinning            2. rules             3. cleaning and detectors
@@ -11,12 +8,20 @@ Outgoing calls:
 
 Incoming results:
     cleaning, then scanning, then labelling.
+
+A layer runs only when the config switches it on, so the eval can measure what each layer
+adds. A layer that breaks never lets a risky call through: a data-sending or destructive
+call is blocked, and a read goes ahead (promise P7).
+
+Built so far: rules.
 """
 
 from __future__ import annotations
 
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 
+from trustlayer.core import messages, rules
 from trustlayer.core.events import (
     Action,
     Decision,
@@ -25,32 +30,103 @@ from trustlayer.core.events import (
     Session,
     ToolCall,
     ToolResult,
+    Verdict,
     strictest,
 )
+from trustlayer.core.policy import EMPTY_POLICY, UNKNOWN_TOOL_KINDS, Policy
 
-_NO_CHECKS = Reason(
-    layer="baseline",
-    code="baseline.allow_all",
-    message="No checks are enabled yet, so every call is allowed.",
-)
+# Every layer, in pipeline order. A config names the ones it switches on.
+LAYERS = ("pinning", "rules", "detectors", "taint", "classifier", "judge")
 
 
-def inspect_call(session: Session, call: ToolCall) -> tuple[Decision, Session]:
+@dataclass(frozen=True, slots=True)
+class Config:
+    """What the core runs with: the policy, and which layers are switched on."""
+
+    policy: Policy = EMPTY_POLICY
+    layers: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        unknown = sorted(self.layers - set(LAYERS))
+        if unknown:
+            raise ValueError(f"unknown layer {unknown[0]!r}; the layers are {', '.join(LAYERS)}")
+
+
+CallCheck = Callable[[Config, Session, ToolCall], tuple[Verdict, Session]]
+
+
+def _rules(config: Config, session: Session, call: ToolCall) -> tuple[Verdict, Session]:
+    return rules.check_call(config.policy, call), session
+
+
+# The layers built so far, in pipeline order. Each takes the config, the session and the
+# call, and returns its verdict and the session it leaves behind.
+_CALL_CHECKS: tuple[tuple[str, CallCheck], ...] = (("rules", _rules),)
+
+_NO_LAYERS = Reason("engine", "engine.no_layers", "No checks are switched on, so every call runs.")
+_NO_FINDINGS = Reason("engine", "engine.no_findings", "No check found a reason to stop this call.")
+
+
+def inspect_call(config: Config, session: Session, call: ToolCall) -> tuple[Decision, Session]:
     """Decide what happens to an outgoing tool call.
 
-    Returns the decision and the updated session.
+    Returns the decision and the updated session. The session passed in never changes.
     """
-    layer_actions: list[Action] = []  # each layer will add its answer here
-    decision = Decision(action=strictest(*layer_actions), reasons=(_NO_CHECKS,))
+    reasons: list[Reason] = []
+    for layer, check in _CALL_CHECKS:
+        if layer not in config.layers:
+            continue
+        try:
+            verdict, session = check(config, session, call)
+        except Exception as exc:  # P7: a broken check must not wave a risky call through
+            verdict = _check_failed(config.policy, call, layer, exc)
+        reasons.extend(verdict.reasons)
+
+    if not reasons:
+        reasons.append(_NO_FINDINGS if config.layers else _NO_LAYERS)
+    ordered = tuple(sorted(reasons, key=lambda reason: reason.action, reverse=True))
+    action = strictest(*(reason.action for reason in ordered))
+    if action == Action.BLOCK:
+        message = messages.blocked(call, ordered)
+    elif action == Action.ASK:
+        message = messages.approval_prompt(call, ordered)
+    else:
+        message = ""
+    decision = Decision(action=action, reasons=ordered, message=message)
     return decision, replace(session, calls_seen=session.calls_seen + 1)
 
 
 def inspect_result(
-    session: Session, call: ToolCall, result: ToolResult
+    config: Config, session: Session, call: ToolCall, result: ToolResult
 ) -> tuple[ResultDecision, Session]:
     """Check what a tool sent back, before the agent sees it.
 
-    Returns the content to pass on (unchanged for now) and the updated session.
+    Nothing is checked here yet. Cleaning, scanning and labelling arrive with the
+    detectors, so for now the content passes through unchanged.
     """
     decision = ResultDecision(content=result.content)
     return decision, replace(session, results_seen=session.results_seen + 1)
+
+
+def _check_failed(policy: Policy, call: ToolCall, layer: str, exc: Exception) -> Verdict:
+    try:
+        kinds = policy.kinds_of(call.name)
+    except Exception:
+        kinds = UNKNOWN_TOOL_KINDS
+    # Only the error's type goes into the reason. Its message could hold data from the call.
+    error = type(exc).__name__
+    if kinds & {"sends", "destructive"}:
+        reason = Reason(
+            layer,
+            "engine.check_failed",
+            f"The {layer} check failed ({error}), so this data-sending or destructive call is "
+            "blocked.",
+            Action.BLOCK,
+        )
+    else:
+        reason = Reason(
+            layer,
+            "engine.check_failed",
+            f"The {layer} check failed ({error}). This call only reads, so it goes ahead.",
+        )
+    return Verdict((reason,))

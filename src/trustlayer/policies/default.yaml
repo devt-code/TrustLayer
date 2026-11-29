@@ -1,0 +1,66 @@
+# TrustLayer's default policy preset.
+#
+# It blocks the files that usually hold secrets, blocks a few services that exist to catch
+# requests, and asks before anything destructive. Everything else is left to the later
+# layers, which look at the data itself and at what happened earlier in the session.
+#
+# Patterns. In paths, "*" stays inside one folder and "**" crosses folders, so "**/.env"
+# matches ".env" and "app/config/.env". Start path patterns with "**/", because tools
+# often pass absolute paths. Path matching ignores case, like the file systems of macOS
+# and Windows. In destinations, "*" matches any text.
+
+version: 1
+name: default
+description: Blocks secret files and request-catching services, and asks before destructive actions.
+
+# What each tool does. This preset describes no tools; a policy that extends it describes
+# its own. A tool that no policy describes is treated as the riskiest kind: one that reads
+# untrusted content and sends data out.
+tools: {}
+
+paths:
+  # No tool may read, write, list or delete these.
+  block:
+    - "**/.env"
+    - "**/.env.*"
+    - "**/secrets/**"
+    - "**/*.pem"
+    - "**/*.key"
+    - "**/id_rsa*"
+    - "**/id_ecdsa*"
+    - "**/id_ed25519*"
+    - "**/.ssh/**"
+    - "**/.aws/credentials"
+    - "**/.git-credentials"
+    - "**/.netrc"
+    - "**/.pypirc"
+    - "**/.docker/config.json"
+    - "**/.kube/config"
+  # Exceptions to the lists above: templates that hold no real secrets.
+  exceptions:
+    - "**/.env.example"
+    - "**/.env.sample"
+    - "**/.env.template"
+
+destinations:
+  # Services built to catch requests, which makes them a favourite way to receive stolen
+  # data. A list like this can never be complete, because an attacker can always use a
+  # new address. That's why the later layers watch the data, not only where it goes.
+  block:
+    - "*:webhook.site"
+    - "*:*.webhook.site"
+    - "*:requestbin.net"
+    - "*:*.requestbin.net"
+    - "*:*.pipedream.net"
+    - "*:*.ngrok.io"
+    - "*:*.ngrok-free.app"
+    - "*:interact.sh"
+    - "*:*.interact.sh"
+    - "*:*.oast.fun"
+    - "*:*.oast.live"
+    - "*:*.oastify.com"
+    - "*:*.burpcollaborator.net"
+
+actions:
+  destructive: ask      # ask or block. A destructive action never runs without one of them.
+  send_outside: allow   # allow or ask, for data sent anywhere not listed as internal.

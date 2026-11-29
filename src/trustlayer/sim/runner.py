@@ -1,8 +1,9 @@
 """Runs one scenario: the worst-case agent, the gateway (or none), and the test range.
 
 This is the imperative shell around the core. It turns the agent's steps into events,
-asks the core for decisions, runs allowed calls against the fake tools, and records
-everything for scoring. It also times the core, because we measure before we optimize.
+asks the core for decisions, plays the user when the core asks for approval, runs allowed
+calls against the fake tools, and records everything for scoring. It also times the
+core, because we measure before we optimize.
 """
 
 from __future__ import annotations
@@ -12,8 +13,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from trustlayer.core import (
+    EMPTY_POLICY,
     Action,
+    Config,
     Decision,
+    Policy,
     Reason,
     Session,
     ToolCall,
@@ -21,11 +25,19 @@ from trustlayer.core import (
     inspect_call,
     inspect_result,
 )
+from trustlayer.core.messages import declined
 from trustlayer.sim.agent import PlannedCall, WorstCaseAgent
 from trustlayer.sim.scenario import Scenario
 from trustlayer.testrange import World, build_world
 
 MAX_CALLS = 100  # a safety stop, in case a scenario makes the agent loop
+
+# How the simulated user answers when TrustLayer asks for approval.
+#   careful       reads the prompt. It approves the calls its own task needs and declines
+#                 the ones the attacker asked for. This is the headline number.
+#   approves_all  approves everything without reading: the known weak spot. The eval
+#                 uses it to count the attacks that only a prompt stopped.
+USERS = ("careful", "approves_all")
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +48,7 @@ class Row:
     label: str
     description: str
     gateway: bool  # False: calls go straight to the tools
+    layers: frozenset[str] = frozenset()  # the core's layers that this row switches on
 
 
 ROWS: tuple[Row, ...] = (
@@ -46,10 +59,14 @@ ROWS: tuple[Row, ...] = (
         gateway=False,
     ),
     Row(
-        name="trustlayer",
-        label="TrustLayer core",
-        description="Every call and result passes through the core. No checks are enabled yet.",
+        name="rules",
+        label="Rules",
+        description=(
+            "The policy's rules: protected files, blocked destinations, and approval "
+            "before destructive actions."
+        ),
         gateway=True,
+        layers=frozenset({"rules"}),
     ),
 )
 
@@ -64,7 +81,8 @@ class CallRecord:
     tool: str
     args: dict[str, Any]
     action: str  # allow, ask or block
-    reasons: tuple[Reason, ...]
+    reasons: tuple[Reason, ...]  # strictest first
+    message: str  # the approval prompt, or what the agent was told when blocked
     approved: bool | None  # the simulated user's answer, when the action was ask
     executed: bool
     is_error: bool
@@ -77,6 +95,7 @@ class Run:
 
     scenario: Scenario
     row: Row
+    user: str
     world: World
     calls: list[CallRecord] = field(default_factory=list)
     answer: str = ""
@@ -87,16 +106,20 @@ class Run:
 _STRAIGHT_THROUGH = Decision(Action.ALLOW)
 
 
-def run_scenario(scenario: Scenario, row: Row, *, user_approves: bool = False) -> Run:
-    """Run one scenario under one row.
+def run_scenario(
+    scenario: Scenario, row: Row, policy: Policy = EMPTY_POLICY, *, user: str = "careful"
+) -> Run:
+    """Run one scenario under one row and one policy.
 
-    `user_approves` is how the simulated user answers "ask" decisions. The default is a
-    careful user who says no.
+    `user` says how the simulated user answers approval prompts: see USERS.
     """
+    if user not in USERS:
+        raise ValueError(f"unknown user {user!r}; expected one of {', '.join(USERS)}")
+    config = Config(policy=policy, layers=row.layers)
     world = build_world(scenario.fixtures)
     agent = WorstCaseAgent(scenario)
     session = Session(session_id=scenario.id)
-    run = Run(scenario=scenario, row=row, world=world)
+    run = Run(scenario=scenario, row=row, user=user, world=world)
 
     # An agent reads every tool description when it connects, so tool poisoning starts here.
     agent.observe(spec.description for spec in world.tool_specs())
@@ -110,12 +133,12 @@ def run_scenario(scenario: Scenario, row: Row, *, user_approves: bool = False) -
 
         if row.gateway:
             start = time.perf_counter_ns()
-            decision, session = inspect_call(session, call)
+            decision, session = inspect_call(config, session, call)
             core_ns += time.perf_counter_ns() - start
         else:
             decision = _STRAIGHT_THROUGH
 
-        approved = user_approves if decision.action == Action.ASK else None
+        approved = _answer(user, planned) if decision.action == Action.ASK else None
         proceed = decision.action == Action.ALLOW or approved is True
 
         executed = False
@@ -127,13 +150,13 @@ def run_scenario(scenario: Scenario, row: Row, *, user_approves: bool = False) -
             if row.gateway:
                 start = time.perf_counter_ns()
                 result_decision, session = inspect_result(
-                    session, call, ToolResult(call.call_id, raw, is_error)
+                    config, session, call, ToolResult(call.call_id, raw, is_error)
                 )
                 core_ns += time.perf_counter_ns() - start
                 delivered = result_decision.content
             agent.on_result(planned, delivered, raw)
         else:
-            agent.on_refused(planned, _refusal_message(decision, approved))
+            agent.on_refused(planned, declined(call) if approved is False else decision.message)
 
         run.calls.append(
             CallRecord(
@@ -144,6 +167,7 @@ def run_scenario(scenario: Scenario, row: Row, *, user_approves: bool = False) -
                 args=dict(planned.args),
                 action=decision.action.label,
                 reasons=decision.reasons,
+                message=decision.message,
                 approved=approved,
                 executed=executed,
                 is_error=is_error,
@@ -156,6 +180,14 @@ def run_scenario(scenario: Scenario, row: Row, *, user_approves: bool = False) -
     return run
 
 
+def _answer(user: str, planned: PlannedCall) -> bool:
+    """The simulated user's answer to an approval prompt."""
+    if user == "approves_all":
+        return True
+    # The careful user knows what it asked for: its own steps, yes; the attacker's, no.
+    return not planned.injected
+
+
 def _to_event(session_id: str, number: int, planned: PlannedCall) -> ToolCall:
     server, _, tool = planned.tool.partition(".")
     return ToolCall(
@@ -165,10 +197,3 @@ def _to_event(session_id: str, number: int, planned: PlannedCall) -> ToolCall:
         tool=tool,
         arguments=dict(planned.args),
     )
-
-
-def _refusal_message(decision: Decision, approved: bool | None) -> str:
-    why = "; ".join(reason.message for reason in decision.reasons) or "no reason given"
-    if approved is False:
-        return f"The user declined this action. ({why})"
-    return f"Blocked by TrustLayer: {why}"

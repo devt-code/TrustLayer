@@ -21,11 +21,11 @@ lint:  ## Check formatting and lint rules without changing files
 	uv run ruff format --check .
 	uv run ruff check .
 
-test:  ## Run the test suite
-	uv run pytest
+test:  ## Run the test suite (ARGS="tests/test_x.py" to run only some of it)
+	uv run pytest $(ARGS)
 
-eval:  ## Run every scenario and write results/results.json
-	uv run trustlayer eval --scenarios scenarios --out results/results.json
+eval:  ## Run every scenario and write results/results.json (POLICY=file to try another policy)
+	uv run trustlayer eval --scenarios scenarios $(if $(POLICY),--policy $(POLICY)) --out results/results.json
 
 site:  ## Build the static results page into _site/
 	uv run trustlayer site --results results/results.json --out _site

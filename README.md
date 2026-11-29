@@ -4,7 +4,7 @@ TrustLayer is an open-source security gateway for AI agents. It sits between an 
 
 It assumes the agent will sometimes be fooled by a prompt injection. Its main job is making sure a fooled agent can't send data out or do damage.
 
-**Status: foundations and baseline.** The decision core exists as a skeleton that allows everything, so every attack in the benchmark currently works. That is deliberate: it is the measured starting line that each defense will be compared against. See the [roadmap](docs/PLAN.md#11-roadmap).
+**Status: deterministic defenses, in progress.** The first layer is in: a YAML policy that protects secret files, blocks known request-catching services and asks before destructive actions. The other deterministic layers (detectors, taint tracking, provenance, pinning and session rules) arrive one at a time, each as its own row in the results. See the [roadmap](docs/PLAN.md#11-roadmap).
 
 **Results:** https://devt-code.github.io/TrustLayer/
 
@@ -26,14 +26,17 @@ On macOS, if the project folder is inside an iCloud-synced Documents folder, run
 - **Test range** (`src/trustlayer/testrange/`): fake tools (files, an issue tracker, web pages, mail, chat, weather) that hold canary secrets. Nothing touches the real network or disk, and everything that leaves is recorded, so a leak is a fact rather than a guess.
 - **Scenarios** (`scenarios/`): attacks and normal tasks written in YAML. See [scenarios/README.md](scenarios/README.md).
 - **Worst-case agent** (`src/trustlayer/sim/`): a scripted agent that obeys every injected instruction it sees. The numbers then measure what the gateway stops, not what a model happens to refuse.
-- **Rows**: every scenario runs once with no gateway and once through the TrustLayer core. Later rows add defenses one layer at a time.
+- **Rows**: every scenario runs once with no gateway, then once per row, and each row switches on one more layer. The gap between two rows is what that layer adds.
+- **A careful simulated user**: when TrustLayer asks for approval, the user approves the calls its own task needs and declines the attacker's. Each attack also runs with a user who approves everything, and attacks that only a prompt stopped are counted separately.
+- **Policy** (`src/trustlayer/policies/`): presets in YAML. The benchmark runs under `src/trustlayer/testrange/policy.yaml`, which extends the default preset and may not name any attacker's address.
 - **Honest numbers**: every rate comes with a 95% confidence interval, because 10 out of 10 is not the same as 1,000 out of 1,000.
 
 ## Layout
 
 ```
 src/trustlayer/core/       pure decision engine (standard library and NumPy only)
-src/trustlayer/testrange/  fake tools with canary secrets, and the leak referee
+src/trustlayer/policies/   policy presets, and loading policy files
+src/trustlayer/testrange/  fake tools with canary secrets, the leak referee, the benchmark's policy
 src/trustlayer/sim/        scenario loader, worst-case agent, runner, scoring
 src/trustlayer/eval/       metrics, the results file, the static results page
 scenarios/                 attack and normal scenarios

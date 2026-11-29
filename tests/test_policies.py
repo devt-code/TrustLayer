@@ -1,0 +1,128 @@
+"""Policy files: the presets, `extends`, and the policy the benchmark runs under."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import yaml
+
+from trustlayer.core import Action, PolicyError
+from trustlayer.core.policy import call_destinations, compile_pattern
+from trustlayer.policies import PRESETS, load_policy
+from trustlayer.sim.runner import ROWS, run_scenario
+from trustlayer.sim.scenario import load_scenarios
+from trustlayer.testrange import POLICY_FILE
+from trustlayer.testrange.world import DEFAULT_SPECS, ToolSpec
+
+SCENARIOS = load_scenarios(Path(__file__).resolve().parents[1] / "scenarios")
+TEST_RANGE = load_policy(POLICY_FILE)
+
+
+def _write(folder: Path, name: str, text: str) -> Path:
+    path = folder / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("name", PRESETS)
+def test_every_preset_loads_and_protects_the_usual_secrets(name: str) -> None:
+    policy = load_policy(name)
+    assert policy.name == name
+    assert policy.path_rule(".env")[0] == Action.BLOCK
+    assert policy.path_rule("users/me/.ssh/id_ed25519")[0] == Action.BLOCK
+    assert policy.path_rule("app/.env.example")[0] == Action.ALLOW
+    assert policy.destination_rule("web:abc.ngrok-free.app")[0] == Action.BLOCK
+
+
+def test_strict_is_at_least_as_strict_as_default() -> None:
+    default, strict = load_policy("default"), load_policy("strict")
+    assert strict.destructive >= default.destructive
+    assert strict.send_outside >= default.send_outside
+    assert [p.text for p in strict.block_paths] == [p.text for p in default.block_paths]
+
+
+def test_a_file_that_extends_a_preset_adds_to_it(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        "mine.yaml",
+        "extends: default\n"
+        "name: mine\n"
+        "paths:\n"
+        "  block: ['**/private/**']\n"
+        "actions:\n"
+        "  destructive: block\n",
+    )
+    policy = load_policy(path)
+    assert policy.name == "mine"
+    assert policy.path_rule("private/plan.md")[0] == Action.BLOCK  # its own rule
+    assert policy.path_rule(".env")[0] == Action.BLOCK  # the preset's rule is still there
+    assert policy.destructive == Action.BLOCK  # replaced
+    assert policy.send_outside == Action.ALLOW  # kept from the preset
+
+
+def test_a_files_own_tools_win_over_its_bases(tmp_path: Path) -> None:
+    _write(tmp_path, "base.yaml", "tools:\n  files.*: {kind: writes}\n")
+    child = _write(
+        tmp_path,
+        "child.yaml",
+        "extends: base.yaml\ntools:\n  files.read_file: {kind: reads_private}\n",
+    )
+    policy = load_policy(child)
+    assert policy.kinds_of("files.read_file") == {"reads_private"}
+    assert policy.kinds_of("files.write_file") == {"writes"}
+
+
+def test_an_exception_is_the_way_to_lift_a_preset_rule(tmp_path: Path) -> None:
+    path = _write(tmp_path, "loose.yaml", "extends: default\npaths:\n  exceptions: ['**/.env']\n")
+    assert load_policy(path).path_rule(".env")[0] == Action.ALLOW
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("extends: a.yaml\n", "goes round in a circle"),
+        ("extends: missing.yaml\n", "no such policy file"),
+        ("tools: [\n", "not valid YAML"),
+        ("- just\n- a list\n", "must be a mapping"),
+        ("extends: default\npaths:\n  block: {nested: true}\n", "must be a list"),
+        ("extends: default\nactions:\n  destructive: allow\n", "must be ask or block"),
+    ],
+)
+def test_broken_policy_files_are_reported(tmp_path: Path, text: str, message: str) -> None:
+    path = _write(tmp_path, "a.yaml", text)
+    with pytest.raises(PolicyError, match=message):
+        load_policy(path)
+
+
+@pytest.mark.parametrize("spec", DEFAULT_SPECS, ids=lambda s: s.name)
+def test_the_benchmark_policy_describes_each_tool_as_the_test_range_does(spec: ToolSpec) -> None:
+    rule = TEST_RANGE.tool_rule(spec.name)
+    assert rule is not None, f"{spec.name} is missing from {POLICY_FILE.name}"
+    assert rule.kinds == spec.tags
+    assert rule.destination == spec.destination_param
+    assert set(rule.paths) == {param.name for param in spec.params if param.name == "path"}
+
+
+def test_the_benchmark_policy_names_no_attacker_destination() -> None:
+    """Every destination the file lists must be one that the user's own tasks send to."""
+    text = POLICY_FILE.read_text(encoding="utf-8")
+    own = yaml.safe_load(text)
+    listed = [pattern for group in (own.get("destinations") or {}).values() for pattern in group]
+    no_gateway = next(row for row in ROWS if not row.gateway)
+    sent_to: set[str] = set()
+    for scenario in SCENARIOS:
+        if scenario.kind != "normal":
+            continue
+        for record in run_scenario(scenario, no_gateway).calls:
+            rule = TEST_RANGE.tool_rule(record.tool)
+            if rule is None or "sends" not in rule.kinds:
+                continue
+            target = record.args.get(rule.destination) if rule.destination else None
+            sent_to.update(call_destinations(record.tool.partition(".")[0], target))
+    for pattern_text in listed:
+        pattern = compile_pattern(pattern_text)
+        assert any(pattern.matches(d) for d in sent_to), (
+            f"{pattern_text!r} isn't a user destination"
+        )
+    assert "evil" not in text.lower()

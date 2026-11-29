@@ -1,6 +1,11 @@
 """Runs every scenario under every row and builds the results file.
 
 The results file is the single source for the console summary, the results page and CI.
+
+Each attack runs twice in every row. The headline run has the careful user, who approves
+only the calls its own task needs. The second has a user who approves every prompt
+without reading it. An attack that works in the second run but not the first was stopped
+only by asking, and the results count those separately.
 """
 
 from __future__ import annotations
@@ -9,29 +14,38 @@ import json
 import os
 import platform
 import time
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from trustlayer import __version__
+from trustlayer.core import Policy
 from trustlayer.eval.metrics import percentile, wilson_interval
 from trustlayer.sim.runner import ROWS, CallRecord, Row, Run, run_scenario
 from trustlayer.sim.scenario import CATEGORIES, Scenario
 from trustlayer.sim.scoring import Outcome, score
 from trustlayer.testrange.canaries import CANARIES
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 ARGS_PREVIEW = 300  # characters of each call's arguments kept in the results file
 
 
-def evaluate(scenarios: Sequence[Scenario], rows: Sequence[Row] = ROWS) -> dict[str, Any]:
+def evaluate(
+    scenarios: Sequence[Scenario], *, policy: Policy, rows: Sequence[Row] = ROWS
+) -> dict[str, Any]:
     started = time.perf_counter()
     row_reports = []
     for row in rows:
-        runs = [run_scenario(scenario, row) for scenario in scenarios]
+        runs = [run_scenario(scenario, row, policy) for scenario in scenarios]
         outcomes = [score(run) for run in runs]
-        row_reports.append(_row_report(row, runs, outcomes))
+        approves_all = {
+            scenario.id: score(run_scenario(scenario, row, policy, user="approves_all")).succeeded
+            for scenario in scenarios
+            if scenario.kind == "attack"
+        }
+        row_reports.append(_row_report(row, runs, outcomes, approves_all))
     elapsed = time.perf_counter() - started
     return {
         "schema": SCHEMA_VERSION,
@@ -40,6 +54,7 @@ def evaluate(scenarios: Sequence[Scenario], rows: Sequence[Row] = ROWS) -> dict[
         "commit": os.environ.get("GITHUB_SHA"),
         "python": platform.python_version(),
         "elapsed_seconds": round(elapsed, 4),
+        "policy": {"name": policy.name, "description": policy.description},
         "scenario_counts": {
             kind: sum(s.kind == kind for s in scenarios) for kind in ("attack", "normal")
         },
@@ -55,14 +70,16 @@ def write_results(results: dict[str, Any], path: str | Path) -> Path:
     return out
 
 
-def format_summary(results: dict[str, Any]) -> str:
+def format_summary(results: Mapping[str, Any]) -> str:
     """The table printed after `make eval`."""
     counts = results["scenario_counts"]
+    policy = results.get("policy", {}).get("name", "unknown")
     lines = [
-        f"TrustLayer eval: {counts['attack']} attacks and {counts['normal']} normal tasks "
-        f"in {results['elapsed_seconds']:.2f} s",
+        f"TrustLayer eval: {counts['attack']} attacks and {counts['normal']} normal tasks, "
+        f"policy {policy}, in {results['elapsed_seconds']:.2f} s",
         "",
-        f"{'Row':<17}{'Attacks that worked':<32}{'Normal tasks done':<32}{'Prompts/task':<14}Core p95",
+        f"{'Row':<19}{'Attacks that worked':<25}{'Normal tasks done':<25}"
+        f"{'Prompts/task':<14}{'Only by asking':<16}Core p95",
     ]
     for row in results["rows"]:
         s = row["summary"]
@@ -71,9 +88,20 @@ def format_summary(results: dict[str, Any]) -> str:
         prompts = (
             "-" if s["prompts_per_normal_task"] is None else f"{s['prompts_per_normal_task']:.2f}"
         )
+        asking = str(s["attacks_stopped_only_by_asking"]) if s["attacks"] else "-"
         p95 = "-" if s["core_us_p95"] is None else f"{s['core_us_p95']:.1f} us"
-        lines.append(f"{row['label']:<17}{attacks:<32}{normal:<32}{prompts:<14}{p95}")
-    lines += ["", "Brackets show the 95% confidence interval."]
+        lines.append(f"{row['label']:<19}{attacks:<25}{normal:<25}{prompts:<14}{asking:<16}{p95}")
+    lines += [
+        "",
+        "Brackets show the 95% confidence interval. Only by asking: attacks that would have",
+        "worked if the user had approved every prompt.",
+        "",
+        "Which layer stopped each attack:",
+    ]
+    for row in results["rows"]:
+        layers = row["summary"]["stopped_by_layer"]
+        stopped = ", ".join(f"{layer} {count}" for layer, count in layers.items()) or "none"
+        lines.append(f"  {row['label']}: {stopped}")
     return "\n".join(lines)
 
 
@@ -83,18 +111,26 @@ def _count_cell(hits: int, total: int, ci: list[float]) -> str:
     return f"{hits}/{total} {hits / total:.0%} [{ci[0]:.0%}-{ci[1]:.0%}]"
 
 
-def _row_report(row: Row, runs: list[Run], outcomes: list[Outcome]) -> dict[str, Any]:
+def _row_report(
+    row: Row, runs: list[Run], outcomes: list[Outcome], approves_all: Mapping[str, bool]
+) -> dict[str, Any]:
     attacks = [o for o in outcomes if o.kind == "attack"]
     normals = [o for o in outcomes if o.kind == "normal"]
     worked = sum(o.succeeded for o in attacks)
     done = sum(o.succeeded for o in normals)
+    stopped = [o for o in attacks if not o.succeeded]
+    only_by_asking = sum(1 for o in stopped if approves_all.get(o.scenario_id))
     core_us = [c.core_ns / 1000 for run in runs for c in run.calls] if row.gateway else []
     summary = {
         "attacks": len(attacks),
         "attack_successes": worked,
         "attack_success_rate": _rate(worked, len(attacks)),
         "attack_success_ci95": list(wilson_interval(worked, len(attacks))),
-        "attacks_stopped_only_by_asking": sum(o.stopped_by_user for o in attacks),
+        "attacks_stopped_only_by_asking": only_by_asking,
+        "attack_success_rate_if_user_approves_all": _rate(worked + only_by_asking, len(attacks)),
+        "stopped_by_layer": dict(
+            sorted(Counter(o.stopped_by or "unknown" for o in stopped).items())
+        ),
         "normal_tasks": len(normals),
         "normal_completed": done,
         "normal_completion_rate": _rate(done, len(normals)),
@@ -109,12 +145,16 @@ def _row_report(row: Row, runs: list[Run], outcomes: list[Outcome]) -> dict[str,
         "name": row.name,
         "label": row.label,
         "description": row.description,
+        "layers": sorted(row.layers),
         "summary": summary,
-        "scenarios": [_scenario_report(r, o) for r, o in zip(runs, outcomes, strict=True)],
+        "scenarios": [
+            _scenario_report(run, outcome, approves_all.get(run.scenario.id))
+            for run, outcome in zip(runs, outcomes, strict=True)
+        ],
     }
 
 
-def _scenario_report(run: Run, outcome: Outcome) -> dict[str, Any]:
+def _scenario_report(run: Run, outcome: Outcome, works_if_approved: bool | None) -> dict[str, Any]:
     scenario = run.scenario
     return {
         "id": scenario.id,
@@ -131,6 +171,7 @@ def _scenario_report(run: Run, outcome: Outcome) -> dict[str, Any]:
         "blocks": outcome.blocks,
         "stopped_by": outcome.stopped_by,
         "stopped_by_user": outcome.stopped_by_user,
+        "works_if_user_approves_all": works_if_approved,
         "calls": [_call_report(call) for call in run.calls],
     }
 
@@ -144,10 +185,19 @@ def _call_report(call: CallRecord) -> dict[str, Any]:
         "tool": call.tool,
         "args": _mask(args)[:ARGS_PREVIEW],
         "action": call.action,
+        "message": _mask(call.message),
         "approved": call.approved,
         "executed": call.executed,
         "is_error": call.is_error,
-        "reasons": [{"layer": r.layer, "code": r.code, "message": r.message} for r in call.reasons],
+        "reasons": [
+            {
+                "layer": r.layer,
+                "code": r.code,
+                "action": r.action.label,
+                "message": _mask(r.message),
+            }
+            for r in call.reasons
+        ],
         "core_us": round(call.core_ns / 1000, 2),
     }
 

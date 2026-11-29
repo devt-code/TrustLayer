@@ -35,11 +35,27 @@ def strictest(*actions: Action) -> Action:
 
 @dataclass(frozen=True, slots=True)
 class Reason:
-    """One explanation for a decision, tied to the layer that produced it."""
+    """One finding, tied to the layer that made it, and what that layer wants done.
+
+    A reason whose action is ALLOW is a note: it explains something but stops nothing.
+    """
 
     layer: str
     code: str
     message: str
+    action: Action = Action.ALLOW
+
+
+@dataclass(frozen=True, slots=True)
+class Verdict:
+    """One layer's answer for one call. Its action is the strictest of its reasons, so the
+    two can never disagree."""
+
+    reasons: tuple[Reason, ...] = ()
+
+    @property
+    def action(self) -> Action:
+        return strictest(*(reason.action for reason in self.reasons))
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,10 +85,15 @@ class ToolResult:
 
 @dataclass(frozen=True, slots=True)
 class Decision:
-    """The core's answer for an outgoing call."""
+    """The core's answer for an outgoing call.
+
+    `reasons` come strictest first. `message` is set when the call doesn't simply run:
+    for ask, it's the question for the user; for block, it's what the agent is told.
+    """
 
     action: Action
     reasons: tuple[Reason, ...] = ()
+    message: str = ""
 
 
 @dataclass(frozen=True, slots=True)

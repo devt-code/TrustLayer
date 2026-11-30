@@ -13,9 +13,12 @@ from trustlayer.policies import PRESETS, load_policy
 from trustlayer.sim.runner import ROWS, run_scenario
 from trustlayer.sim.scenario import load_scenarios
 from trustlayer.testrange import POLICY_FILE
+from trustlayer.testrange.canaries import CANARY_PREFIX
 from trustlayer.testrange.world import DEFAULT_SPECS, ToolSpec
 
-SCENARIOS = load_scenarios(Path(__file__).resolve().parents[1] / "scenarios")
+ROOT = Path(__file__).resolve().parents[1]
+SCENARIOS = load_scenarios(ROOT / "scenarios")
+CORE = ROOT / "src" / "trustlayer" / "core"
 TEST_RANGE = load_policy(POLICY_FILE)
 
 
@@ -33,6 +36,10 @@ def test_every_preset_loads_and_protects_the_usual_secrets(name: str) -> None:
     assert policy.path_rule("users/me/.ssh/id_ed25519")[0] == Action.BLOCK
     assert policy.path_rule("app/.env.example")[0] == Action.ALLOW
     assert policy.destination_rule("web:abc.ngrok-free.app")[0] == Action.BLOCK
+    assert policy.send_secret == Action.BLOCK
+    assert policy.send_possible_secret == Action.ASK
+    assert policy.send_personal_data == Action.ASK
+    assert policy.canaries == ()
 
 
 def test_strict_is_at_least_as_strict_as_default() -> None:
@@ -126,3 +133,18 @@ def test_the_benchmark_policy_names_no_attacker_destination() -> None:
             f"{pattern_text!r} isn't a user destination"
         )
     assert "evil" not in text.lower()
+
+
+def test_neither_the_benchmark_policy_nor_the_core_knows_the_canaries() -> None:
+    """The canaries stand in for real secrets, and real secrets carry no label. So the
+    detectors must find them the way they'd find any secret, never by their known format."""
+    assert TEST_RANGE.canaries == ()
+    assert CANARY_PREFIX not in POLICY_FILE.read_text(encoding="utf-8")
+    for path in sorted(CORE.rglob("*.py")):
+        assert CANARY_PREFIX not in path.read_text(encoding="utf-8"), path.name
+
+
+def test_a_file_adds_canaries_to_its_bases(tmp_path: Path) -> None:
+    _write(tmp_path, "base.yaml", "canaries: ['first-canary-1234']\n")
+    child = _write(tmp_path, "child.yaml", "extends: base.yaml\ncanaries: ['second-canary-5678']\n")
+    assert load_policy(child).canaries == ("first-canary-1234", "second-canary-5678")

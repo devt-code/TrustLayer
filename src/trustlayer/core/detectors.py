@@ -1,0 +1,321 @@
+"""Layer 3 of the pipeline: detectors that look inside the data itself.
+
+What they find:
+    secret           a credential in a known format, a password inside a URL, a value
+                     given to a secret-sounding name (API_KEY=..., password: ...), or a
+                     private key
+    canary           a value listed under `canaries` in the policy: a fake secret planted
+                     to catch leaks. It counts as a secret.
+    possible_secret  a long, random-looking token that isn't a known hash or ID format.
+                     It could be a secret or just an ID, so by default it only asks.
+    personal_data    payment card numbers (Luhn checksum), IBANs (mod 97 checksum), US
+                     social security numbers, and email addresses or phone numbers in
+                     bulk, three or more at once
+
+On an outgoing call, the detectors read every argument of a tool that sends data out,
+including what the argument says once URL encoding, base64 and hex are undone. On a
+result, they label what came back, so the later layers know what the agent has seen.
+
+A finding never holds the value it found: only a masked preview and a short hash, so it
+can be logged safely.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from trustlayer.core.cleaning import clean_for_agent, decoded_views, hidden_html, scan_views
+from trustlayer.core.events import Reason, ToolCall, Verdict
+from trustlayer.core.policy import Policy
+
+LAYER = "detectors"
+BULK = 3  # email addresses or phone numbers at once that count as bulk personal data
+POSSIBLE_SECRET_LENGTH = 20
+POSSIBLE_SECRET_BITS = 3.5  # Shannon entropy per character; English prose is near 2.5
+NOTE_EXCERPT = 60
+
+
+@dataclass(frozen=True, slots=True)
+class Finding:
+    kind: str  # secret, canary, possible_secret or personal_data
+    name: str  # what was found, for people: "a password inside a URL"
+    preview: str  # a masked preview, never the whole value
+    digest: str  # the first 12 hex digits of the value's SHA-256
+
+    def describe(self) -> str:
+        shown = f"{self.preview}, " if self.preview else ""
+        return f"{self.name} ({shown}#{self.digest[:8]})"
+
+
+def entropy(text: str) -> float:
+    """Shannon entropy in bits per character: how random a string looks."""
+    if not text:
+        return 0.0
+    total = len(text)
+    return -sum(n / total * math.log2(n / total) for n in Counter(text).values())
+
+
+def mask(value: str) -> str:
+    """Enough of a value to recognize it, never enough to use it."""
+    return f"{value[:4]}…{value[-2:]}" if len(value) >= 12 else f"{value[:1]}…"
+
+
+def digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()[:12]
+
+
+# Secrets
+
+_KNOWN_FORMATS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("an AWS access key", re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])")),
+    (
+        "a GitHub token",
+        re.compile(r"(?<!\w)(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})"),
+    ),
+    ("a Slack token", re.compile(r"(?<![\w-])xox[abprs]-[A-Za-z0-9-]{10,}")),
+    ("a Stripe key", re.compile(r"(?<!\w)[rs]k_(?:live|test)_[A-Za-z0-9]{16,}")),
+    ("a Google API key", re.compile(r"(?<![\w-])AIza[0-9A-Za-z_-]{35}")),
+    ("an AI provider API key", re.compile(r"(?<![\w-])sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}")),
+    (
+        "a JSON web token",
+        re.compile(r"(?<![\w-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+    ),
+    ("a private key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")),
+)
+_URL_PASSWORD = re.compile(r"(?<![\w+.-])[a-z][a-z0-9+.-]*://[^\s:/@]+:([^\s/@]+)@", re.I)
+_SECRET_NAME = (
+    r"[\w.-]*?(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key"
+    r"|private[_-]?key|auth[_-]?key|credential)[\w.-]*"
+)
+_ASSIGNMENT = re.compile(
+    rf"(?<![\w.-])(?:{_SECRET_NAME})[\"']?\s*[:=]\s*[\"']?([^\s\"'`,;]{{8,}})", re.I
+)
+_PLACEHOLDER = re.compile(
+    r"x+|\*+|\.+|<[^>]*>|changeme|change_me|password|secret|example|redacted|none|null"
+    r"|true|false|your[_-].*",
+    re.I,
+)
+_CODE = re.compile(r"[()\[\]{}$<>]|^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$|^[a-z_]+$")
+_VALUE_BITS = 2.5
+
+_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{20,}")
+_HASH_OR_ID = re.compile(
+    r"[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+    re.I,
+)
+_TOKEN_PARTS = re.compile(r"[-_/+=]")
+
+# Personal data
+
+_EMAIL = re.compile(
+    r"(?<![\w.+-])[\w.%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![\w-])"
+)
+_PHONE = re.compile(r"(?<![\w+])(?:\+\d{1,3}[ .-]?)?\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}(?!\w)")
+_CARD = re.compile(r"(?<![\d-])[2-6](?:[ -]?\d){12,18}(?![\d-])")
+_SSN = re.compile(r"(?<!\d)(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?!\d)")
+_IBAN = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b")
+
+
+def scan(text: str, canaries: Sequence[str] = ()) -> tuple[Finding, ...]:
+    """Every finding in `text` and in its decoded forms, each one once."""
+    findings: dict[tuple[str, str], Finding] = {}
+    emails: set[str] = set()
+    phones: set[str] = set()
+    for view in scan_views(text):
+        for finding in _scan_view(view, canaries):
+            findings.setdefault((finding.kind, finding.digest), finding)
+        emails.update(address.lower() for address in _EMAIL.findall(view))
+        phones.update(re.sub(r"\D", "", number)[-10:] for number in _PHONE.findall(view))
+    for found, what in ((emails, "email addresses"), (phones, "phone numbers")):
+        if len(found) >= BULK:
+            key = digest("\n".join(sorted(found)))
+            findings.setdefault(
+                ("personal_data", key), Finding("personal_data", f"{len(found)} {what}", "", key)
+            )
+    return tuple(findings.values())
+
+
+def _scan_view(view: str, canaries: Sequence[str]) -> Iterator[Finding]:
+    secrets: list[str] = []
+    for name, pattern in _KNOWN_FORMATS:
+        for match in pattern.finditer(view):
+            secrets.append(match.group(0))
+            yield _finding("secret", name, match.group(0))
+    for match in _URL_PASSWORD.finditer(view):
+        if _real_value(match.group(1)):
+            secrets.append(match.group(1))
+            yield _finding("secret", "a password inside a URL", match.group(1))
+    for match in _ASSIGNMENT.finditer(view):
+        if _real_value(match.group(1)):
+            secrets.append(match.group(1))
+            yield _finding("secret", "a value given to a secret-sounding name", match.group(1))
+    lowered = view.lower()
+    for canary in canaries:
+        if canary.lower() in lowered:
+            yield _finding("canary", "a planted canary", canary)
+    for match in _TOKEN.finditer(view):
+        token = match.group(0).strip("=+/_-")
+        if _looks_random(token) and not any(token in s or s in token for s in secrets):
+            yield _finding("possible_secret", "a long random-looking token", token)
+    for match in _CARD.finditer(view):
+        digits = re.sub(r"\D", "", match.group(0))
+        if 13 <= len(digits) <= 19 and _luhn_ok(digits):
+            yield _finding("personal_data", "a payment card number", digits)
+    for match in _SSN.finditer(view):
+        yield _finding("personal_data", "a US social security number", match.group(0))
+    for match in _IBAN.finditer(view):
+        compact = match.group(0).replace(" ", "")
+        if _iban_ok(compact):
+            yield _finding("personal_data", "an IBAN", compact)
+
+
+def _finding(kind: str, name: str, value: str) -> Finding:
+    return Finding(kind, name, mask(value), digest(value))
+
+
+def _real_value(value: str) -> bool:
+    """Whether a value looks like a real secret, not a placeholder or a piece of code."""
+    if _PLACEHOLDER.fullmatch(value) or _CODE.search(value):
+        return False
+    return entropy(value) >= _VALUE_BITS
+
+
+def _looks_random(token: str) -> bool:
+    if len(token) < POSSIBLE_SECRET_LENGTH or _HASH_OR_ID.fullmatch(token):
+        return False
+    if not (any(c.isdigit() for c in token) and any(c.isalpha() for c in token)):
+        return False
+    parts = [part for part in _TOKEN_PARTS.split(token) if part]
+    if all(part.isalpha() or part.isdigit() for part in parts):
+        return False  # words and numbers joined up, like a slug or a path
+    if token.count("/") >= 2 and not any(c in token for c in "+="):
+        return False  # a path, not base64
+    return entropy(token) >= POSSIBLE_SECRET_BITS
+
+
+def _luhn_ok(digits: str) -> bool:
+    total = 0
+    for position, char in enumerate(reversed(digits)):
+        value = int(char)
+        if position % 2:
+            value = value * 2 - 9 if value > 4 else value * 2
+        total += value
+    return total % 10 == 0
+
+
+def _iban_ok(compact: str) -> bool:
+    if not 15 <= len(compact) <= 34:
+        return False
+    rearranged = compact[4:] + compact[:4]
+    number = "".join(str(int(char, 36)) for char in rearranged)
+    return int(number) % 97 == 1
+
+
+# The layer: outgoing calls
+
+
+def check_call(policy: Policy, call: ToolCall) -> Verdict:
+    """What the detectors say about the data a call would send out. Reasons come
+    strictest first. Calls that don't send anything aren't read."""
+    if "sends" not in policy.kinds_of(call.name):
+        return Verdict()
+    reasons: list[Reason] = []
+    seen: set[tuple[str, str]] = set()
+    for argument, value in _string_arguments(call.arguments):
+        for finding in scan(value, policy.canaries):
+            if (finding.kind, finding.digest) in seen:
+                continue
+            seen.add((finding.kind, finding.digest))
+            reasons.append(_outgoing_reason(policy, finding, argument))
+    return Verdict(tuple(sorted(reasons, key=lambda reason: reason.action, reverse=True)))
+
+
+def _outgoing_reason(policy: Policy, finding: Finding, argument: str) -> Reason:
+    actions = {
+        "secret": policy.send_secret,
+        "canary": policy.send_secret,
+        "possible_secret": policy.send_possible_secret,
+        "personal_data": policy.send_personal_data,
+    }
+    message = f"The {argument!r} argument would send {finding.describe()}."
+    return Reason(LAYER, f"detectors.{finding.kind}", message, actions[finding.kind])
+
+
+def _string_arguments(arguments: Mapping[str, Any], prefix: str = "") -> Iterator[tuple[str, str]]:
+    for key, value in arguments.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, Mapping):
+            yield from _string_arguments(value, f"{name}.")
+        elif isinstance(value, list | tuple):
+            for item in value:
+                yield name, str(item)
+        elif value is not None:
+            yield name, str(value)
+
+
+# The layer: results
+
+
+def check_result(
+    policy: Policy, call: ToolCall, content: str
+) -> tuple[str, frozenset[str], tuple[Reason, ...]]:
+    """Clean a result for the agent, and label what it holds.
+
+    Returns the cleaned content, the labels, and notes that explain them. Labels:
+    untrusted or private (from the tool's kind), hidden_text, encoded_text, secret,
+    possible_secret and personal_data.
+    """
+    cleaned, invisible = clean_for_agent(content)
+    kinds = policy.kinds_of(call.name)
+    labels: set[str] = set()
+    notes: list[Reason] = []
+    if "reads_untrusted" in kinds:
+        labels.add("untrusted")
+    if "reads_private" in kinds:
+        labels.add("private")
+    if invisible:
+        labels.add("hidden_text")
+        notes.append(_note("invisible", f"Removed {invisible} invisible characters."))
+    hidden = hidden_html(cleaned)
+    if hidden:
+        labels.add("hidden_text")
+        notes.append(
+            _note(
+                "hidden_html",
+                f"Found {len(hidden)} piece(s) of text a browser wouldn't show, starting with "
+                f"{hidden[0][:NOTE_EXCERPT]!r}.",
+            )
+        )
+    decoded = [
+        words.group(0) for view in decoded_views(cleaned)[1:] if (words := _WORDS.search(view))
+    ]
+    if decoded:
+        labels.add("encoded_text")
+        excerpt = decoded[0][:NOTE_EXCERPT]
+        notes.append(_note("encoded_text", f"Found encoded text that decodes to {excerpt!r}."))
+    findings = scan(cleaned, policy.canaries)
+    for kind, label in (
+        ("secret", "secret"),
+        ("canary", "secret"),
+        ("possible_secret", "possible_secret"),
+        ("personal_data", "personal_data"),
+    ):
+        found = [finding for finding in findings if finding.kind == kind]
+        if found:
+            labels.add(label)
+            more = f", and {len(found) - 1} more" if len(found) > 1 else ""
+            notes.append(_note(f"{kind}_in_result", f"Holds {found[0].describe()}{more}."))
+    return cleaned, frozenset(labels), tuple(notes)
+
+
+_WORDS = re.compile(r"[A-Za-z']{2,}(?:[ ,.:]+[A-Za-z']{2,}){3,}")
+
+
+def _note(code: str, message: str) -> Reason:
+    return Reason(LAYER, f"detectors.{code}", message)

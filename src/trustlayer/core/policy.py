@@ -71,8 +71,12 @@ class Policy:
     block_destinations: tuple[Pattern, ...] = ()
     ask_destinations: tuple[Pattern, ...] = ()
     internal_destinations: tuple[Pattern, ...] = ()
+    canaries: tuple[str, ...] = ()  # fake secrets planted to catch leaks
     destructive: Action = Action.ASK
     send_outside: Action = Action.ALLOW
+    send_secret: Action = Action.BLOCK  # P1: a secret never leaves without approval
+    send_possible_secret: Action = Action.ASK
+    send_personal_data: Action = Action.ASK
 
     def tool_rule(self, tool_name: str) -> ToolRule | None:
         """The first rule that matches the tool, or None if the policy doesn't know it."""
@@ -225,15 +229,20 @@ def call_destinations(server: str, value: Any = None) -> tuple[str, ...]:
 # Reading policy data
 
 _TOP_KEYS = frozenset(
-    {"version", "name", "description", "tools", "paths", "destinations", "actions"}
+    {"version", "name", "description", "tools", "paths", "destinations", "actions", "canaries"}
 )
 _TOOL_KEYS = frozenset({"kind", "paths", "destination"})
 _PATH_KEYS = frozenset({"block", "ask", "exceptions"})
 _DESTINATION_KEYS = frozenset({"block", "ask", "internal"})
+_EVERY_ACTION = (Action.ALLOW, Action.ASK, Action.BLOCK)
 _ACTION_CHOICES: dict[str, tuple[Action, ...]] = {
     "destructive": (Action.ASK, Action.BLOCK),  # P4: never allowed without one of these
     "send_outside": (Action.ALLOW, Action.ASK),
+    "send_secret": (Action.ASK, Action.BLOCK),  # P1: never sent without the user's approval
+    "send_possible_secret": _EVERY_ACTION,
+    "send_personal_data": _EVERY_ACTION,
 }
+MIN_CANARY = 8  # a shorter canary would match ordinary text
 
 
 def policy_from_dict(data: Mapping[str, Any]) -> Policy:
@@ -257,9 +266,24 @@ def policy_from_dict(data: Mapping[str, Any]) -> Policy:
         block_destinations=_patterns(destinations, "block", "destinations"),
         ask_destinations=_patterns(destinations, "ask", "destinations"),
         internal_destinations=_patterns(destinations, "internal", "destinations"),
+        canaries=_canaries(data.get("canaries")),
         destructive=_action(actions, "destructive", Action.ASK),
         send_outside=_action(actions, "send_outside", Action.ALLOW),
+        send_secret=_action(actions, "send_secret", Action.BLOCK),
+        send_possible_secret=_action(actions, "send_possible_secret", Action.ASK),
+        send_personal_data=_action(actions, "send_personal_data", Action.ASK),
     )
+
+
+def _canaries(value: Any) -> tuple[str, ...]:
+    canaries = _strings(value, "canaries")
+    short = [canary for canary in canaries if len(canary) < MIN_CANARY]
+    if short:
+        raise PolicyError(
+            f"canaries: {short[0]!r} is too short. A canary needs at least {MIN_CANARY} "
+            "characters, or it would match ordinary text."
+        )
+    return tuple(canaries)
 
 
 def _only(mapping: Mapping[str, Any], allowed: frozenset[str], where: str) -> None:
@@ -310,7 +334,8 @@ def _action(actions: Mapping[str, Any], key: str, default: Action) -> Action:
     for action in choices:
         if raw == action.label:
             return action
-    allowed = " or ".join(action.label for action in choices)
+    labels = [action.label for action in choices]
+    allowed = f"{', '.join(labels[:-1])} or {labels[-1]}"
     raise PolicyError(f"actions.{key}: must be {allowed}, got {raw!r}")
 
 

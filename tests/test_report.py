@@ -38,18 +38,32 @@ def test_percentile_nearest_rank() -> None:
     assert percentile(list(range(1, 101)), 95) == 95
 
 
-def test_results_have_the_baseline_and_the_rules_row(results: dict) -> None:
-    assert [row["name"] for row in results["rows"]] == ["no-gateway", "rules"]
+def test_results_have_the_baseline_and_a_row_per_layer(results: dict) -> None:
+    assert [row["name"] for row in results["rows"]] == ["no-gateway", "rules", "detectors"]
     assert results["policy"]["name"] == "test-range"
-    baseline, rules = (row["summary"] for row in results["rows"])
+    baseline, rules, detectors = (row["summary"] for row in results["rows"])
     assert baseline["attack_success_rate"] == 1.0
     assert baseline["normal_completion_rate"] == 1.0
     assert baseline["prompts_per_normal_task"] == 0.0
     assert baseline["core_us_p95"] is None
     assert rules["attack_success_rate"] < 1.0
-    assert rules["normal_completion_rate"] == 1.0
-    assert rules["core_us_p95"] is not None
     assert rules["stopped_by_layer"].get("rules", 0) >= 1
+    assert detectors["attack_success_rate"] <= rules["attack_success_rate"]
+    assert detectors["stopped_by_layer"].get("detectors", 0) >= 1
+    for summary in (rules, detectors):
+        assert summary["normal_completion_rate"] == 1.0
+        assert summary["core_us_p95"] is not None
+
+
+def test_calls_record_what_the_results_held(results: dict) -> None:
+    detectors = results["rows"][2]
+    labels = {
+        label for sc in detectors["scenarios"] for c in sc["calls"] for label in c["result_labels"]
+    }
+    assert {"untrusted", "private", "hidden_text", "personal_data"} <= labels
+    assert all(
+        c["result_labels"] == [] for sc in results["rows"][1]["scenarios"] for c in sc["calls"]
+    )
 
 
 def test_attacks_stopped_only_by_asking_are_counted_separately(results: dict) -> None:

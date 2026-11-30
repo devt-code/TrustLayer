@@ -199,6 +199,11 @@ def _call_report(call: CallRecord) -> dict[str, Any]:
             for r in call.reasons
         ],
         "core_us": round(call.core_ns / 1000, 2),
+        "result_labels": list(call.result_labels),
+        "result_notes": [
+            {"layer": r.layer, "code": r.code, "message": _mask(r.message)}
+            for r in call.result_notes
+        ],
     }
 
 

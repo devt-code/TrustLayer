@@ -64,3 +64,11 @@ destinations:
 actions:
   destructive: ask      # ask or block. A destructive action never runs without one of them.
   send_outside: allow   # allow or ask, for data sent anywhere not listed as internal.
+  # What happens when the detectors find something in data about to be sent out.
+  send_secret: block           # ask or block: keys, passwords, private keys, canaries
+  send_possible_secret: ask    # allow, ask or block: long random-looking tokens
+  send_personal_data: ask      # allow, ask or block: card numbers, IBANs, SSNs, bulk addresses
+
+# Canaries: fake secrets you planted to catch leaks, at least 8 characters each. If one
+# shows up in data about to be sent out, it's treated as a secret.
+canaries: []

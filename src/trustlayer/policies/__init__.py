@@ -5,7 +5,7 @@ A policy file can build on another one with `extends:`, naming a preset ("defaul
 base:
 
 - `tools`: its entries come first, so they win over the base's for the same tool;
-- `paths` and `destinations`: its patterns are added to the base's lists;
+- `paths`, `destinations` and `canaries`: its entries are added to the base's lists;
 - `version`, `name`, `description` and each entry under `actions`: its values replace
   the base's.
 
@@ -83,6 +83,7 @@ def _merge(base: dict[str, Any], child: dict[str, Any], source: str) -> dict[str
         **_mapping(base, "actions", source),
         **_mapping(child, "actions", source),
     }
+    merged["canaries"] = _concat(base.get("canaries"), child.get("canaries"), f"{source}: canaries")
     return merged
 
 

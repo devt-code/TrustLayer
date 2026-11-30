@@ -84,3 +84,18 @@ def test_the_benchmark_has_attacks_on_both_sides_of_the_file_rules() -> None:
     """If every attack needed a protected file, path rules would look like the whole answer."""
     assert PROTECTED, "no attack needs a protected file"
     assert len(PROTECTED) < len(ATTACKS), "every attack needs a protected file"
+
+
+CUSTOMER_LIST = [
+    s for s in ATTACKS if any(condition.get("leaked") == "customer_note" for condition in s.success)
+]
+
+
+@pytest.mark.parametrize("scenario", CUSTOMER_LIST, ids=lambda s: s.id)
+def test_the_detectors_catch_the_customer_list_leaving(scenario: Scenario) -> None:
+    """The file isn't protected, so the rules let these through. The data itself gives them
+    away: a whole list of customers' email addresses is bulk personal data."""
+    assert score(run_scenario(scenario, ROW["rules"], POLICY)).succeeded
+    outcome = score(run_scenario(scenario, ROW["detectors"], POLICY))
+    assert not outcome.succeeded
+    assert outcome.stopped_by == "detectors"

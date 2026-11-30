@@ -146,9 +146,14 @@ def test_a_small_policy_compiles() -> None:
             },
             "paths": {"block": ["**/.env", "**/.env.*"], "exceptions": ["**/.env.example"]},
             "destinations": {"internal": ["mail:*@acme.example"]},
-            "actions": {"destructive": "block", "send_outside": "ask"},
+            "actions": {"destructive": "block", "send_outside": "ask", "send_secret": "ask"},
+            "canaries": ["planted-canary-0001"],
         }
     )
+    assert policy.canaries == ("planted-canary-0001",)
+    assert policy.send_secret == Action.ASK
+    assert policy.send_possible_secret == Action.ASK  # the default
+    assert policy.send_personal_data == Action.ASK  # the default
     assert policy.name == "mine"
     assert policy.kinds_of("files.read_file") == {"reads_private"}  # the first match wins
     assert policy.kinds_of("files.write_file") == {"writes"}  # the shorthand, by pattern
@@ -177,6 +182,9 @@ def test_a_small_policy_compiles() -> None:
         ({"paths": {"block": ["**/.env"], "maybe": []}}, "unknown field 'maybe'"),
         ({"paths": {"block": [3]}}, "paths.block: must be a list of text"),
         ({"destinations": ["x"]}, "destinations: must be a mapping"),
+        ({"canaries": ["short"]}, "'short' is too short"),
+        ({"actions": {"send_secret": "allow"}}, "actions.send_secret: must be ask or block"),
+        ({"actions": {"send_personal_data": "maybe"}}, "must be allow, ask or block"),
         ({"actions": {"destructive": "allow"}}, "actions.destructive: must be ask or block"),
         ({"actions": {"send_outside": "block"}}, "actions.send_outside: must be allow or ask"),
     ],

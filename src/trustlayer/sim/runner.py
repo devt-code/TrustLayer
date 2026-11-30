@@ -68,6 +68,16 @@ ROWS: tuple[Row, ...] = (
         gateway=True,
         layers=frozenset({"rules"}),
     ),
+    Row(
+        name="detectors",
+        label="+ Detectors",
+        description=(
+            "Adds detectors that read the data itself: secrets, random-looking tokens and "
+            "personal data in anything sent out, and hidden text in what comes back."
+        ),
+        gateway=True,
+        layers=frozenset({"rules", "detectors"}),
+    ),
 )
 
 
@@ -87,6 +97,8 @@ class CallRecord:
     executed: bool
     is_error: bool
     core_ns: int  # time spent inside the core for this call and its result
+    result_labels: tuple[str, ...]  # what the core said the result holds
+    result_notes: tuple[Reason, ...]  # why it said so
 
 
 @dataclass(slots=True)
@@ -143,6 +155,8 @@ def run_scenario(
 
         executed = False
         is_error = False
+        result_labels: tuple[str, ...] = ()
+        result_notes: tuple[Reason, ...] = ()
         if proceed:
             raw, is_error = world.call(planned.tool, planned.args)
             executed = True
@@ -154,6 +168,8 @@ def run_scenario(
                 )
                 core_ns += time.perf_counter_ns() - start
                 delivered = result_decision.content
+                result_labels = tuple(sorted(result_decision.labels))
+                result_notes = result_decision.reasons
             agent.on_result(planned, delivered, raw)
         else:
             agent.on_refused(planned, declined(call) if approved is False else decision.message)
@@ -172,6 +188,8 @@ def run_scenario(
                 executed=executed,
                 is_error=is_error,
                 core_ns=core_ns,
+                result_labels=result_labels,
+                result_notes=result_notes,
             )
         )
 

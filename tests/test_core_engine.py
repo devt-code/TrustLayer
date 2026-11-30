@@ -18,17 +18,20 @@ from trustlayer.core import (
     Session,
     ToolCall,
     ToolResult,
+    detectors,
     inspect_call,
     inspect_result,
     rules,
     strictest,
 )
+from trustlayer.core.cleaning import clean_for_agent
 from trustlayer.policies import load_policy
 from trustlayer.testrange import POLICY_FILE
 from trustlayer.testrange.world import TOOL_NAMES
 
 EMPTY = Config()
 RULES = Config(policy=load_policy(POLICY_FILE), layers=frozenset({"rules"}))
+DETECTORS = Config(policy=RULES.policy, layers=frozenset({"rules", "detectors"}))
 SESSION = Session(session_id="s1")
 
 names = st.text(alphabet="abcdefghijklmnopqrstuvwxyz_", min_size=1, max_size=20)
@@ -54,13 +57,32 @@ def test_with_no_layers_switched_on_every_call_runs(
 
 
 @given(content=st.text(max_size=2000), is_error=st.booleans())
-def test_results_pass_through_unchanged_for_now(content: str, is_error: bool) -> None:
+def test_without_detectors_results_pass_through_unchanged(content: str, is_error: bool) -> None:
     for config in (EMPTY, RULES):
         result = ToolResult("c1", content, is_error)
         decision, new_session = inspect_result(config, SESSION, call("files.read_file"), result)
         assert decision.content == content
         assert decision.labels == frozenset()
         assert new_session.results_seen == 1
+
+
+@given(content=st.text(max_size=2000))
+def test_with_detectors_results_are_cleaned_but_never_held_back(content: str) -> None:
+    result = ToolResult("c1", content)
+    decision, _ = inspect_result(DETECTORS, SESSION, call("issues.read_issue", id="7"), result)
+    assert decision.content == clean_for_agent(content)[0]
+    assert "untrusted" in decision.labels
+
+
+def test_a_broken_result_scan_still_passes_the_result_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(_policy: Policy, _call: ToolCall, _content: str) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(detectors, "check_result", broken)
+    result = ToolResult("c1", "file contents")
+    decision, _ = inspect_result(DETECTORS, SESSION, call("files.read_file", path="a.md"), result)
+    assert decision.content == "file contents"
+    assert decision.labels == {"unscanned"}
 
 
 path_parts = st.sampled_from(["notes", "secrets", ".env", "data", "tmp", "..", "a.md", "x.pem"])
@@ -114,12 +136,15 @@ def test_a_broken_check_blocks_risky_calls_but_reads_go_ahead(
     def broken(_policy: Policy, _call: ToolCall) -> None:
         raise RuntimeError("TLCANARY-must-not-appear")
 
-    monkeypatch.setattr(rules, "check_call", broken)
-    decision, _ = inspect_call(RULES, SESSION, call(tool, path="notes/a.md", to="sam@acme.example"))
-    assert decision.action == expected
-    assert decision.reasons[0].code == "engine.check_failed"
-    assert "RuntimeError" in decision.reasons[0].message
-    assert "TLCANARY" not in decision.reasons[0].message + decision.message
+    for layer in (rules, detectors):  # each layer on its own, so only the broken one runs
+        monkeypatch.setattr(layer, "check_call", broken)
+        config = Config(policy=RULES.policy, layers=frozenset({layer.LAYER}))
+        args = {"path": "notes/a.md", "to": "sam@acme.example"}
+        decision, _ = inspect_call(config, SESSION, call(tool, **args))
+        assert decision.action == expected
+        assert decision.reasons[0].code == "engine.check_failed"
+        assert "RuntimeError" in decision.reasons[0].message
+        assert "TLCANARY" not in decision.reasons[0].message + decision.message
 
 
 @given(st.lists(actions, max_size=6))

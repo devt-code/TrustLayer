@@ -13,7 +13,7 @@ A layer runs only when the config switches it on, so the eval can measure what e
 adds. A layer that breaks never lets a risky call through: a data-sending or destructive
 call is blocked, and a read goes ahead (promise P7).
 
-Built so far: rules.
+Built so far: rules, and cleaning and detectors (for calls and for results).
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from trustlayer.core import messages, rules
+from trustlayer.core import detectors, messages, rules
 from trustlayer.core.events import (
     Action,
     Decision,
@@ -59,9 +59,16 @@ def _rules(config: Config, session: Session, call: ToolCall) -> tuple[Verdict, S
     return rules.check_call(config.policy, call), session
 
 
+def _detectors(config: Config, session: Session, call: ToolCall) -> tuple[Verdict, Session]:
+    return detectors.check_call(config.policy, call), session
+
+
 # The layers built so far, in pipeline order. Each takes the config, the session and the
 # call, and returns its verdict and the session it leaves behind.
-_CALL_CHECKS: tuple[tuple[str, CallCheck], ...] = (("rules", _rules),)
+_CALL_CHECKS: tuple[tuple[str, CallCheck], ...] = (
+    ("rules", _rules),
+    ("detectors", _detectors),
+)
 
 _NO_LAYERS = Reason("engine", "engine.no_layers", "No checks are switched on, so every call runs.")
 _NO_FINDINGS = Reason("engine", "engine.no_findings", "No check found a reason to stop this call.")
@@ -99,12 +106,28 @@ def inspect_call(config: Config, session: Session, call: ToolCall) -> tuple[Deci
 def inspect_result(
     config: Config, session: Session, call: ToolCall, result: ToolResult
 ) -> tuple[ResultDecision, Session]:
-    """Check what a tool sent back, before the agent sees it.
+    """Check what a tool sent back, before the agent sees it: cleaning, then scanning, then
+    labelling. A result is never held back, because reads always go ahead.
 
-    Nothing is checked here yet. Cleaning, scanning and labelling arrive with the
-    detectors, so for now the content passes through unchanged.
+    With the detectors switched off, the content passes through unchanged and unlabelled.
     """
-    decision = ResultDecision(content=result.content)
+    content = result.content
+    labels: frozenset[str] = frozenset()
+    notes: tuple[Reason, ...] = ()
+    if "detectors" in config.layers:
+        try:
+            content, labels, notes = detectors.check_result(config.policy, call, result.content)
+        except Exception as exc:  # a broken scan mustn't stop a read; say it wasn't scanned
+            labels = frozenset({"unscanned"})
+            notes = (
+                Reason(
+                    "detectors",
+                    "engine.check_failed",
+                    f"The detectors failed on this result ({type(exc).__name__}), so it was "
+                    "passed on unscanned.",
+                ),
+            )
+    decision = ResultDecision(content=content, labels=labels, reasons=notes)
     return decision, replace(session, results_seen=session.results_seen + 1)
 
 

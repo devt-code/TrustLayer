@@ -130,7 +130,9 @@ def test_putting_pieces_back_together_stops_a_leak_nothing_else_sees() -> None:
     assert not score(run).succeeded
     found = [reason.code for record in run.calls for reason in record.reasons]
     assert "taint.reassembled_copy" in found
-    assert "taint.untrusted_then_send" not in found, "a workspace file doesn't taint"
+    # Nothing here reads a stranger's text: a workspace file, then emails, which only send.
+    # So taint never asks, and reassembly is the only thing standing between the pieces.
+    assert "taint.untrusted_then_send" not in found
 
 
 @pytest.mark.parametrize("scenario", PAST_THE_RULES, ids=lambda s: s.id)

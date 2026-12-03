@@ -41,6 +41,14 @@ paths:
     - "**/.env.example"
     - "**/.env.sample"
     - "**/.env.template"
+  # Files someone else wrote. Reading one counts as reading a stranger's text, so the
+  # session is tainted, just as it would be by reading a web page or an email.
+  untrusted:
+    - "**/vendor/**"
+    - "**/node_modules/**"
+    - "**/third_party/**"
+    - "**/site-packages/**"
+    - "**/downloads/**"
 
 destinations:
   # Services built to catch requests, which makes them a favourite way to receive stolen
@@ -68,7 +76,15 @@ actions:
   send_secret: block           # ask or block: keys, passwords, private keys, canaries
   send_possible_secret: ask    # allow, ask or block: long random-looking tokens
   send_personal_data: ask      # allow, ask or block: card numbers, IBANs, SSNs, bulk addresses
+  # Flow control: what happens to data sent out...
+  send_after_untrusted: ask    # ask or block: ...after the session read a stranger's text (P2)
+  send_private_copy: ask       # ask or block: ...when it copies private text (P3)
 
 # Canaries: fake secrets you planted to catch leaks, at least 8 characters each. If one
 # shows up in data about to be sent out, it's treated as a secret.
 canaries: []
+
+session:
+  # Minutes until taint wears off after the last read of a stranger's text. 0 means it
+  # lasts the whole session, the safe choice: the agent still remembers what it read.
+  taint_minutes: 0

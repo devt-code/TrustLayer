@@ -144,12 +144,27 @@ def test_a_small_policy_compiles() -> None:
                 "mail.send_email": {"kind": ["sends"], "destination": "to"},
                 "files.*": "writes",
             },
-            "paths": {"block": ["**/.env", "**/.env.*"], "exceptions": ["**/.env.example"]},
+            "paths": {
+                "block": ["**/.env", "**/.env.*"],
+                "exceptions": ["**/.env.example"],
+                "untrusted": ["**/vendor/**"],
+            },
             "destinations": {"internal": ["mail:*@acme.example"]},
-            "actions": {"destructive": "block", "send_outside": "ask", "send_secret": "ask"},
+            "actions": {
+                "destructive": "block",
+                "send_outside": "ask",
+                "send_secret": "ask",
+                "send_private_copy": "block",
+            },
             "canaries": ["planted-canary-0001"],
+            "session": {"taint_minutes": 30},
         }
     )
+    assert policy.is_untrusted_path("app/vendor/sdk/readme.md")
+    assert not policy.is_untrusted_path("notes/plan.md")
+    assert policy.send_after_untrusted == Action.ASK  # the default
+    assert policy.send_private_copy == Action.BLOCK
+    assert policy.taint_minutes == 30
     assert policy.canaries == ("planted-canary-0001",)
     assert policy.send_secret == Action.ASK
     assert policy.send_possible_secret == Action.ASK  # the default
@@ -187,6 +202,11 @@ def test_a_small_policy_compiles() -> None:
         ({"actions": {"send_personal_data": "maybe"}}, "must be allow, ask or block"),
         ({"actions": {"destructive": "allow"}}, "actions.destructive: must be ask or block"),
         ({"actions": {"send_outside": "block"}}, "actions.send_outside: must be allow or ask"),
+        ({"actions": {"send_after_untrusted": "allow"}}, "must be ask or block"),
+        ({"actions": {"send_private_copy": "allow"}}, "must be ask or block"),
+        ({"session": {"taint_minutes": -1}}, "session.taint_minutes"),
+        ({"session": {"taint_minutes": True}}, "session.taint_minutes"),
+        ({"session": {"forever": 1}}, "unknown field 'forever'"),
     ],
 )
 def test_mistakes_are_caught_and_the_field_is_named(data: dict, message: str) -> None:

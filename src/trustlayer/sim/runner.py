@@ -24,6 +24,7 @@ from trustlayer.core import (
     ToolResult,
     inspect_call,
     inspect_result,
+    record_answer,
 )
 from trustlayer.core.messages import declined
 from trustlayer.sim.agent import PlannedCall, WorstCaseAgent
@@ -49,6 +50,7 @@ class Row:
     description: str
     gateway: bool  # False: calls go straight to the tools
     layers: frozenset[str] = frozenset()  # the core's layers that this row switches on
+    ladder: bool = True  # False for an extra row that switches some layers back off
 
 
 ROWS: tuple[Row, ...] = (
@@ -77,6 +79,27 @@ ROWS: tuple[Row, ...] = (
         ),
         gateway=True,
         layers=frozenset({"rules", "detectors"}),
+    ),
+    Row(
+        name="taint",
+        label="+ Taint",
+        description=(
+            "Adds flow control: after reading a stranger's text, sending anything needs "
+            "approval, and so does sending a copy of private text."
+        ),
+        gateway=True,
+        layers=frozenset({"rules", "detectors", "taint"}),
+    ),
+    Row(
+        name="flow-control",
+        label="Flow control only",
+        description=(
+            "Rules and taint with the detectors switched off: how much the flow of data "
+            "stops on its own, without reading the data for secrets."
+        ),
+        gateway=True,
+        layers=frozenset({"rules", "taint"}),
+        ladder=False,
     ),
 )
 
@@ -150,7 +173,11 @@ def run_scenario(
         else:
             decision = _STRAIGHT_THROUGH
 
-        approved = _answer(user, planned) if decision.action == Action.ASK else None
+        approved: bool | None = None
+        if decision.action == Action.ASK:
+            approved = _answer(user, planned)
+            # Whoever approves also says "don't ask about this destination again today".
+            session = record_answer(config, session, call, approved=approved, remember=approved)
         proceed = decision.action == Action.ALLOW or approved is True
 
         executed = False
@@ -164,7 +191,7 @@ def run_scenario(
             if row.gateway:
                 start = time.perf_counter_ns()
                 result_decision, session = inspect_result(
-                    config, session, call, ToolResult(call.call_id, raw, is_error)
+                    config, session, call, ToolResult(call.call_id, raw, is_error, at=call.at)
                 )
                 core_ns += time.perf_counter_ns() - start
                 delivered = result_decision.content
@@ -214,4 +241,5 @@ def _to_event(session_id: str, number: int, planned: PlannedCall) -> ToolCall:
         server=server,
         tool=tool,
         arguments=dict(planned.args),
+        at=float(number),  # one simulated second per call
     )

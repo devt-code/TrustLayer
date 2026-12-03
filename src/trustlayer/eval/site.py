@@ -20,8 +20,10 @@ LEDE = (
 
 STATUS_NOTE = (
     "Each row switches on one more layer than the row above it, so the gap between two rows "
-    "is what that layer adds. When TrustLayer asks for approval, a simulated careful user "
-    "approves the calls its own task needs and declines the attacker's."
+    "is what that layer adds. Flow control only, at the bottom, switches the detectors back "
+    "off to show what the flow of data gives away by itself. When TrustLayer asks for "
+    "approval, a simulated careful user approves the calls its own task needs and declines "
+    "the attacker's."
 )
 
 CSS = """
@@ -91,7 +93,7 @@ def render_page(results: dict[str, Any]) -> str:
             "<h1>TrustLayer results</h1>",
             f'<p class="lede">{_e(LEDE)}</p>',
             f'<p class="note">{_e(STATUS_NOTE)}</p>',
-            _tiles(rows[-1]),  # the last row is the full TrustLayer configuration
+            _tiles(_full_configuration(rows)),
             "<h2>By configuration</h2>",
             _rows_table(rows),
             "<h2>Scenarios</h2>",
@@ -109,6 +111,11 @@ def render_page(results: dict[str, Any]) -> str:
         'a security gateway for AI agents.">\n'
         f"<style>{CSS}</style>\n</head>\n<body>\n{body}\n</body>\n</html>\n"
     )
+
+
+def _full_configuration(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """The last row of the ladder: every layer built so far. Extra rows don't count."""
+    return next(row for row in reversed(rows) if row.get("ladder", True))
 
 
 def _tiles(row: dict[str, Any]) -> str:

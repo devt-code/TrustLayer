@@ -10,7 +10,7 @@ import pytest
 from trustlayer.cli import main
 from trustlayer.eval.metrics import percentile, wilson_interval
 from trustlayer.eval.report import evaluate, format_summary
-from trustlayer.eval.site import render_page
+from trustlayer.eval.site import _full_configuration, render_page
 from trustlayer.policies import load_policy
 from trustlayer.sim.scenario import load_scenarios
 from trustlayer.testrange import POLICY_FILE
@@ -39,9 +39,11 @@ def test_percentile_nearest_rank() -> None:
 
 
 def test_results_have_the_baseline_and_a_row_per_layer(results: dict) -> None:
-    assert [row["name"] for row in results["rows"]] == ["no-gateway", "rules", "detectors"]
+    names = [row["name"] for row in results["rows"]]
+    assert names == ["no-gateway", "rules", "detectors", "taint", "flow-control"]
+    assert [row["ladder"] for row in results["rows"]] == [True, True, True, True, False]
     assert results["policy"]["name"] == "test-range"
-    baseline, rules, detectors = (row["summary"] for row in results["rows"])
+    baseline, rules, detectors, taint, flow = (row["summary"] for row in results["rows"])
     assert baseline["attack_success_rate"] == 1.0
     assert baseline["normal_completion_rate"] == 1.0
     assert baseline["prompts_per_normal_task"] == 0.0
@@ -50,9 +52,16 @@ def test_results_have_the_baseline_and_a_row_per_layer(results: dict) -> None:
     assert rules["stopped_by_layer"].get("rules", 0) >= 1
     assert detectors["attack_success_rate"] <= rules["attack_success_rate"]
     assert detectors["stopped_by_layer"].get("detectors", 0) >= 1
-    for summary in (rules, detectors):
+    assert taint["attack_success_rate"] <= detectors["attack_success_rate"]
+    assert taint["stopped_by_layer"].get("taint", 0) >= 1
+    assert flow["stopped_by_layer"].get("detectors", 0) == 0, "flow control has no detectors"
+    for summary in (rules, detectors, taint, flow):
         assert summary["normal_completion_rate"] == 1.0
         assert summary["core_us_p95"] is not None
+
+
+def test_the_tiles_show_the_full_ladder_not_the_extra_row(results: dict) -> None:
+    assert _full_configuration(results["rows"])["name"] == "taint"
 
 
 def test_calls_record_what_the_results_held(results: dict) -> None:

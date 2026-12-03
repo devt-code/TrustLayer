@@ -146,6 +146,7 @@ def _row_report(
         "label": row.label,
         "description": row.description,
         "layers": sorted(row.layers),
+        "ladder": row.ladder,
         "summary": summary,
         "scenarios": [
             _scenario_report(run, outcome, approves_all.get(run.scenario.id))

@@ -23,6 +23,7 @@ from trustlayer.core import (
     inspect_result,
     rules,
     strictest,
+    taint,
 )
 from trustlayer.core.cleaning import clean_for_agent
 from trustlayer.policies import load_policy
@@ -85,6 +86,17 @@ def test_a_broken_result_scan_still_passes_the_result_on(monkeypatch: pytest.Mon
     assert decision.labels == {"unscanned"}
 
 
+def test_a_result_taint_cant_check_taints_the_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(*_args: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(taint, "observe_result", broken)
+    config = Config(policy=RULES.policy, layers=frozenset({"taint"}))
+    result = ToolResult("c1", "file contents")
+    _, session = inspect_result(config, SESSION, call("files.read_file", path="a.md"), result)
+    assert session.tainted_by == (taint.UNCHECKED,)
+
+
 path_parts = st.sampled_from(["notes", "secrets", ".env", "data", "tmp", "..", "a.md", "x.pem"])
 paths = st.lists(path_parts, min_size=1, max_size=4).map("/".join)
 targets = st.sampled_from(
@@ -133,10 +145,10 @@ def test_an_ask_comes_with_a_question_for_the_user() -> None:
 def test_a_broken_check_blocks_risky_calls_but_reads_go_ahead(
     monkeypatch: pytest.MonkeyPatch, tool: str, expected: Action
 ) -> None:
-    def broken(_policy: Policy, _call: ToolCall) -> None:
+    def broken(*_args: object) -> None:
         raise RuntimeError("TLCANARY-must-not-appear")
 
-    for layer in (rules, detectors):  # each layer on its own, so only the broken one runs
+    for layer in (rules, detectors, taint):  # each layer on its own, so only it can break
         monkeypatch.setattr(layer, "check_call", broken)
         config = Config(policy=RULES.policy, layers=frozenset({layer.LAYER}))
         args = {"path": "notes/a.md", "to": "sam@acme.example"}

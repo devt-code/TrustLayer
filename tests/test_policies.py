@@ -40,6 +40,18 @@ def test_every_preset_loads_and_protects_the_usual_secrets(name: str) -> None:
     assert policy.send_possible_secret == Action.ASK
     assert policy.send_personal_data == Action.ASK
     assert policy.canaries == ()
+    assert policy.is_untrusted_path("app/vendor/payments-sdk/readme.md")
+    assert policy.is_untrusted_path("users/me/downloads/report.pdf")
+    assert policy.send_after_untrusted == Action.ASK
+    assert policy.send_private_copy == Action.ASK
+    assert policy.taint_minutes == 0, "taint lasts the whole session by default"
+
+
+def test_a_file_can_change_session_settings(tmp_path: Path) -> None:
+    path = _write(tmp_path, "mine.yaml", "extends: default\nsession:\n  taint_minutes: 15\n")
+    policy = load_policy(path)
+    assert policy.taint_minutes == 15
+    assert policy.is_untrusted_path("vendor/x/readme.md"), "the preset's lists are kept"
 
 
 def test_strict_is_at_least_as_strict_as_default() -> None:

@@ -26,9 +26,8 @@ import hashlib
 import math
 import re
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any
 
 from trustlayer.core.cleaning import clean_for_agent, decoded_views, hidden_html, scan_views
 from trustlayer.core.events import Reason, ToolCall, Verdict
@@ -227,7 +226,7 @@ def check_call(policy: Policy, call: ToolCall) -> Verdict:
         return Verdict()
     reasons: list[Reason] = []
     seen: set[tuple[str, str]] = set()
-    for argument, value in _string_arguments(call.arguments):
+    for argument, value in call.argument_texts():
         for finding in scan(value, policy.canaries):
             if (finding.kind, finding.digest) in seen:
                 continue
@@ -245,18 +244,6 @@ def _outgoing_reason(policy: Policy, finding: Finding, argument: str) -> Reason:
     }
     message = f"The {argument!r} argument would send {finding.describe()}."
     return Reason(LAYER, f"detectors.{finding.kind}", message, actions[finding.kind])
-
-
-def _string_arguments(arguments: Mapping[str, Any], prefix: str = "") -> Iterator[tuple[str, str]]:
-    for key, value in arguments.items():
-        name = f"{prefix}{key}"
-        if isinstance(value, Mapping):
-            yield from _string_arguments(value, f"{name}.")
-        elif isinstance(value, list | tuple):
-            for item in value:
-                yield name, str(item)
-        elif value is not None:
-            yield name, str(value)
 
 
 # The layer: results

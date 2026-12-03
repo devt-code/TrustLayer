@@ -7,7 +7,7 @@ what comes back.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any
@@ -67,11 +67,29 @@ class ToolCall:
     server: str
     tool: str
     arguments: Mapping[str, Any] = field(default_factory=dict)
+    at: float = 0.0  # when, in seconds, by the shell's clock: the core never reads a clock
 
     @property
     def name(self) -> str:
         """The qualified tool name, for example `files.read_file`."""
         return f"{self.server}.{self.tool}"
+
+    def argument_texts(self) -> Iterator[tuple[str, str]]:
+        """Every argument as (name, text). A list gives one pair per item and a nested
+        mapping gets dotted names, so nothing a tool receives goes unread."""
+        return _texts(self.arguments, "")
+
+
+def _texts(arguments: Mapping[str, Any], prefix: str) -> Iterator[tuple[str, str]]:
+    for key, value in arguments.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, Mapping):
+            yield from _texts(value, f"{name}.")
+        elif isinstance(value, list | tuple):
+            for item in value:
+                yield name, str(item)
+        elif value is not None:
+            yield name, str(value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +99,7 @@ class ToolResult:
     call_id: str
     content: str
     is_error: bool = False
+    at: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +125,24 @@ class ResultDecision:
 
 
 @dataclass(frozen=True, slots=True)
+class PrivateText:
+    """Something private the agent has read, kept only as winnowing fingerprints."""
+
+    source: str  # the call that read it, for example files.read_file(path=notes/a.md)
+    fingerprints: frozenset[int]
+
+
+@dataclass(frozen=True, slots=True)
+class Pending:
+    """A data-sending call the user hasn't answered yet: where it would send, and which
+    private fingerprints it would carry."""
+
+    call_id: str
+    destinations: tuple[str, ...]
+    fingerprints: frozenset[int]
+
+
+@dataclass(frozen=True, slots=True)
 class Session:
     """What the core remembers about one agent session.
 
@@ -116,3 +153,9 @@ class Session:
     session_id: str
     calls_seen: int = 0
     results_seen: int = 0
+    tainted_by: tuple[str, ...] = ()  # the reads of untrusted content so far; empty: clean
+    tainted_at: float | None = None  # when the latest untrusted content was read
+    private_texts: tuple[PrivateText, ...] = ()
+    sent: frozenset[int] = frozenset()  # private fingerprints that have already left
+    approved_destinations: frozenset[str] = frozenset()  # remembered for this session
+    pending: Pending | None = None

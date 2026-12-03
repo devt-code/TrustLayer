@@ -5,10 +5,19 @@ the network, the disk, the clock, MCP or any framework; the shell around it does
 that and passes plain values in. tests/test_core_purity.py enforces the rule.
 """
 
-from trustlayer.core.engine import LAYERS, Config, inspect_call, inspect_result
+from trustlayer.core.engine import (
+    LAYERS,
+    Config,
+    inspect_call,
+    inspect_result,
+    record_answer,
+    reset_taint,
+)
 from trustlayer.core.events import (
     Action,
     Decision,
+    Pending,
+    PrivateText,
     Reason,
     ResultDecision,
     Session,
@@ -25,8 +34,10 @@ __all__ = [
     "Action",
     "Config",
     "Decision",
+    "Pending",
     "Policy",
     "PolicyError",
+    "PrivateText",
     "Reason",
     "ResultDecision",
     "Session",
@@ -36,5 +47,7 @@ __all__ = [
     "inspect_call",
     "inspect_result",
     "policy_from_dict",
+    "record_answer",
+    "reset_taint",
     "strictest",
 ]

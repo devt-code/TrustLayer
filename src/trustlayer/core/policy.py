@@ -68,6 +68,7 @@ class Policy:
     block_paths: tuple[Pattern, ...] = ()
     ask_paths: tuple[Pattern, ...] = ()
     path_exceptions: tuple[Pattern, ...] = ()
+    untrusted_paths: tuple[Pattern, ...] = ()  # files someone else wrote, like vendored code
     block_destinations: tuple[Pattern, ...] = ()
     ask_destinations: tuple[Pattern, ...] = ()
     internal_destinations: tuple[Pattern, ...] = ()
@@ -77,6 +78,9 @@ class Policy:
     send_secret: Action = Action.BLOCK  # P1: a secret never leaves without approval
     send_possible_secret: Action = Action.ASK
     send_personal_data: Action = Action.ASK
+    send_after_untrusted: Action = Action.ASK  # P2
+    send_private_copy: Action = Action.ASK  # P3
+    taint_minutes: int = 0  # 0: taint lasts the whole session
 
     def tool_rule(self, tool_name: str) -> ToolRule | None:
         """The first rule that matches the tool, or None if the policy doesn't know it."""
@@ -101,6 +105,10 @@ class Policy:
 
     def is_internal(self, destination: str) -> bool:
         return any(pattern.matches(destination) for pattern in self.internal_destinations)
+
+    def is_untrusted_path(self, path: str) -> bool:
+        """Whether reading this normalized path counts as reading a stranger's text."""
+        return any(pattern.matches(path) for pattern in self.untrusted_paths)
 
 
 EMPTY_POLICY = Policy()
@@ -229,18 +237,32 @@ def call_destinations(server: str, value: Any = None) -> tuple[str, ...]:
 # Reading policy data
 
 _TOP_KEYS = frozenset(
-    {"version", "name", "description", "tools", "paths", "destinations", "actions", "canaries"}
+    {
+        "version",
+        "name",
+        "description",
+        "tools",
+        "paths",
+        "destinations",
+        "actions",
+        "canaries",
+        "session",
+    }
 )
 _TOOL_KEYS = frozenset({"kind", "paths", "destination"})
-_PATH_KEYS = frozenset({"block", "ask", "exceptions"})
+_PATH_KEYS = frozenset({"block", "ask", "exceptions", "untrusted"})
 _DESTINATION_KEYS = frozenset({"block", "ask", "internal"})
+_SESSION_KEYS = frozenset({"taint_minutes"})
 _EVERY_ACTION = (Action.ALLOW, Action.ASK, Action.BLOCK)
+_APPROVAL_AT_LEAST = (Action.ASK, Action.BLOCK)
 _ACTION_CHOICES: dict[str, tuple[Action, ...]] = {
-    "destructive": (Action.ASK, Action.BLOCK),  # P4: never allowed without one of these
+    "destructive": _APPROVAL_AT_LEAST,  # P4: never allowed without one of these
     "send_outside": (Action.ALLOW, Action.ASK),
-    "send_secret": (Action.ASK, Action.BLOCK),  # P1: never sent without the user's approval
+    "send_secret": _APPROVAL_AT_LEAST,  # P1: never sent without the user's approval
     "send_possible_secret": _EVERY_ACTION,
     "send_personal_data": _EVERY_ACTION,
+    "send_after_untrusted": _APPROVAL_AT_LEAST,  # P2
+    "send_private_copy": _APPROVAL_AT_LEAST,  # P3
 }
 MIN_CANARY = 8  # a shorter canary would match ordinary text
 
@@ -256,6 +278,7 @@ def policy_from_dict(data: Mapping[str, Any]) -> Policy:
     paths = _section(data, "paths", _PATH_KEYS)
     destinations = _section(data, "destinations", _DESTINATION_KEYS)
     actions = _section(data, "actions", frozenset(_ACTION_CHOICES))
+    session = _section(data, "session", _SESSION_KEYS)
     return Policy(
         name=_text(data, "name", "unnamed"),
         description=_text(data, "description", ""),
@@ -263,6 +286,7 @@ def policy_from_dict(data: Mapping[str, Any]) -> Policy:
         block_paths=_patterns(paths, "block", "paths", path=True),
         ask_paths=_patterns(paths, "ask", "paths", path=True),
         path_exceptions=_patterns(paths, "exceptions", "paths", path=True),
+        untrusted_paths=_patterns(paths, "untrusted", "paths", path=True),
         block_destinations=_patterns(destinations, "block", "destinations"),
         ask_destinations=_patterns(destinations, "ask", "destinations"),
         internal_destinations=_patterns(destinations, "internal", "destinations"),
@@ -272,7 +296,18 @@ def policy_from_dict(data: Mapping[str, Any]) -> Policy:
         send_secret=_action(actions, "send_secret", Action.BLOCK),
         send_possible_secret=_action(actions, "send_possible_secret", Action.ASK),
         send_personal_data=_action(actions, "send_personal_data", Action.ASK),
+        send_after_untrusted=_action(actions, "send_after_untrusted", Action.ASK),
+        send_private_copy=_action(actions, "send_private_copy", Action.ASK),
+        taint_minutes=_minutes(session.get("taint_minutes", 0)),
     )
+
+
+def _minutes(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise PolicyError(
+            f"session.taint_minutes: must be a whole number, 0 or more, got {value!r}"
+        )
+    return value
 
 
 def _canaries(value: Any) -> tuple[str, ...]:

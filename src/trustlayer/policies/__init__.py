@@ -6,8 +6,8 @@ base:
 
 - `tools`: its entries come first, so they win over the base's for the same tool;
 - `paths`, `destinations` and `canaries`: its entries are added to the base's lists;
-- `version`, `name`, `description` and each entry under `actions`: its values replace
-  the base's.
+- `version`, `name`, `description`, and each entry under `actions` and `session`: its
+  values replace the base's.
 
 So a file can only add rules to its base, never quietly drop one. To lift one of the
 base's path rules, list that path under `paths.exceptions`.
@@ -79,10 +79,8 @@ def _merge(base: dict[str, Any], child: dict[str, Any], source: str) -> dict[str
             key: _concat(old.get(key), new.get(key), f"{source}: {section}.{key}")
             for key in {**old, **new}
         }
-    merged["actions"] = {
-        **_mapping(base, "actions", source),
-        **_mapping(child, "actions", source),
-    }
+    for section in ("actions", "session"):
+        merged[section] = {**_mapping(base, section, source), **_mapping(child, section, source)}
     merged["canaries"] = _concat(base.get("canaries"), child.get("canaries"), f"{source}: canaries")
     return merged
 

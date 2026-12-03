@@ -13,7 +13,10 @@ A layer runs only when the config switches it on, so the eval can measure what e
 adds. A layer that breaks never lets a risky call through: a data-sending or destructive
 call is blocked, and a read goes ahead (promise P7).
 
-Built so far: rules, and cleaning and detectors (for calls and for results).
+Built so far: rules; cleaning and detectors; taint and provenance.
+
+Besides the two entry points, the shell calls `record_answer` after the user answers an
+approval prompt, and `reset_taint` when the user says the session is clean again.
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from trustlayer.core import detectors, messages, rules
+from trustlayer.core import detectors, messages, rules, taint
 from trustlayer.core.events import (
     Action,
     Decision,
@@ -63,11 +66,16 @@ def _detectors(config: Config, session: Session, call: ToolCall) -> tuple[Verdic
     return detectors.check_call(config.policy, call), session
 
 
+def _taint(config: Config, session: Session, call: ToolCall) -> tuple[Verdict, Session]:
+    return taint.check_call(config.policy, session, call)
+
+
 # The layers built so far, in pipeline order. Each takes the config, the session and the
 # call, and returns its verdict and the session it leaves behind.
 _CALL_CHECKS: tuple[tuple[str, CallCheck], ...] = (
     ("rules", _rules),
     ("detectors", _detectors),
+    ("taint", _taint),
 )
 
 _NO_LAYERS = Reason("engine", "engine.no_layers", "No checks are switched on, so every call runs.")
@@ -99,8 +107,30 @@ def inspect_call(config: Config, session: Session, call: ToolCall) -> tuple[Deci
         message = messages.approval_prompt(call, ordered)
     else:
         message = ""
+    if "taint" in config.layers:
+        session = taint.settle(session, call, action)
     decision = Decision(action=action, reasons=ordered, message=message)
     return decision, replace(session, calls_seen=session.calls_seen + 1)
+
+
+def record_answer(
+    config: Config, session: Session, call: ToolCall, *, approved: bool, remember: bool = False
+) -> Session:
+    """Tell the core how the user answered an approval prompt for `call`.
+
+    An approved call counts as sent. With `remember`, its destinations stay approved for the
+    rest of the session, so taint stops asking about them (P2). That never stretches to
+    secrets: the detectors ask about those every time.
+    """
+    if "taint" not in config.layers:
+        return session
+    return taint.record_answer(session, call, approved=approved, remember=remember)
+
+
+def reset_taint(session: Session) -> Session:
+    """Mark the session clean again, for when the user says so. It never happens by itself
+    unless the policy sets an expiry."""
+    return taint.reset(session)
 
 
 def inspect_result(
@@ -127,6 +157,11 @@ def inspect_result(
                     "passed on unscanned.",
                 ),
             )
+    if "taint" in config.layers:
+        try:
+            session = taint.observe_result(config.policy, session, call, result)
+        except Exception:  # assume the worst about a result taint couldn't check
+            session = taint.mark_unchecked(session, result.at)
     decision = ResultDecision(content=content, labels=labels, reasons=notes)
     return decision, replace(session, results_seen=session.results_seen + 1)
 

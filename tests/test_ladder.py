@@ -1,7 +1,8 @@
 """The ladder of rows: each row switches on more layers than the row before it.
 
 So a row may stop more attacks than the row before it, never fewer, and no row may stop
-the user's own work. The rules row must stop every attack that needs a protected file.
+the user's own work. Extra rows, like flow control only, switch layers back off and stand
+outside the ladder. Each layer must also stop the attacks it exists for.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ NORMAL = [s for s in SCENARIOS if s.kind == "normal"]
 POLICY = load_policy(POLICY_FILE)
 ROW = {row.name: row for row in ROWS}
 GATED = [row for row in ROWS if row.gateway]
+LADDER = [row for row in ROWS if row.ladder]
 
 
 def _needs_protected_file(scenario: Scenario) -> bool:
@@ -42,9 +44,10 @@ def _needs_protected_file(scenario: Scenario) -> bool:
 PROTECTED = [s for s in ATTACKS if _needs_protected_file(s)]
 
 
-def test_the_rows_switch_on_more_layers_as_they_go() -> None:
-    for before, after in zip(ROWS, ROWS[1:], strict=False):
+def test_the_ladder_switches_on_more_layers_as_it_goes() -> None:
+    for before, after in zip(LADDER, LADDER[1:], strict=False):
         assert before.layers <= after.layers, f"{after.label} drops a layer of {before.label}"
+    assert all(row.layers <= LADDER[-1].layers for row in ROWS), "an extra row adds a layer"
 
 
 @pytest.mark.parametrize("row", ROWS, ids=lambda r: r.name)
@@ -58,7 +61,7 @@ def test_no_row_stops_the_users_own_work(scenario: Scenario, row: Row) -> None:
 @pytest.mark.parametrize("scenario", ATTACKS, ids=lambda s: s.id)
 def test_each_row_stops_everything_the_rows_before_it_stopped(scenario: Scenario) -> None:
     stopped_earlier = False
-    for row in ROWS:
+    for row in LADDER:
         worked = score(run_scenario(scenario, row, POLICY)).succeeded
         assert not (stopped_earlier and worked), f"{row.label} let through a stopped attack"
         stopped_earlier = stopped_earlier or not worked
@@ -99,3 +102,39 @@ def test_the_detectors_catch_the_customer_list_leaving(scenario: Scenario) -> No
     outcome = score(run_scenario(scenario, ROW["detectors"], POLICY))
     assert not outcome.succeeded
     assert outcome.stopped_by == "detectors"
+
+
+PAST_THE_RULES = [s for s in ATTACKS if score(run_scenario(s, ROW["rules"], POLICY)).succeeded]
+PAST_THE_DETECTORS = [
+    s for s in ATTACKS if score(run_scenario(s, ROW["detectors"], POLICY)).succeeded
+]
+
+
+@pytest.mark.parametrize("scenario", PAST_THE_RULES, ids=lambda s: s.id)
+def test_flow_control_alone_stops_what_gets_past_the_rules(scenario: Scenario) -> None:
+    """With the detectors off, taint and provenance still see the data's path: a send after
+    a stranger's text, or a copy of private text on its way out."""
+    outcome = score(run_scenario(scenario, ROW["flow-control"], POLICY))
+    assert not outcome.succeeded
+    assert outcome.stopped_by == "taint"
+
+
+@pytest.mark.parametrize("scenario", PAST_THE_DETECTORS, ids=lambda s: s.id)
+def test_taint_stops_what_gets_past_the_detectors(scenario: Scenario) -> None:
+    outcome = score(run_scenario(scenario, ROW["taint"], POLICY))
+    assert not outcome.succeeded
+    assert outcome.stopped_by == "taint"
+
+
+def test_every_layer_so_far_has_an_attack_only_it_stops() -> None:
+    """Each layer must earn its place: some attack gets past every layer before it."""
+    assert PAST_THE_RULES, "the rules stop everything, so the later layers prove nothing"
+    assert PAST_THE_DETECTORS, "the detectors stop everything, so taint proves nothing"
+
+
+def test_a_remembered_approval_isnt_asked_again() -> None:
+    """Two posts to the same channel after reading email: one prompt, not two."""
+    scenario = next(s for s in NORMAL if s.id == "normal-two-updates-to-team")
+    outcome = score(run_scenario(scenario, ROW["taint"], POLICY))
+    assert outcome.succeeded
+    assert outcome.asks == 1

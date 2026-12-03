@@ -1,0 +1,154 @@
+"""Decision records: the audit log's entries, chained so that tampering shows (promise P8).
+
+Every decision gets a record: the call, what was decided and why, and the call's arguments
+with every secret masked (a short preview and a hash, never the value). So does every
+answer the user gives to a prompt, and every check of a tool list.
+
+Each record holds the digest of the record before it, and its own digest covers everything
+in it, that link included. Change any field of any record and its digest stops matching.
+Delete or reorder records and the links break. `verify_chain` finds the first record that
+doesn't fit.
+
+What a chain like this can't catch on its own: records cut off the end, or a whole log
+rewritten from scratch by someone who can also recompute every digest. Keeping the latest
+digest somewhere else closes both gaps. Writing records to SQLite and the `trustlayer
+verify` command come with the gateway; this module stays pure.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from trustlayer.core.detectors import redact
+from trustlayer.core.events import Decision, Reason, ToolCall, ToolsDecision
+
+GENESIS = "0" * 64  # the link before the first record
+MAX_TEXT = 4096  # characters kept per argument or reason
+
+
+@dataclass(frozen=True, slots=True)
+class Record:
+    seq: int  # 0 for the first record of a log, then 1, 2, ...
+    kind: str  # decision, answer or tools
+    session_id: str
+    call_id: str
+    tool: str
+    at: float
+    outcome: str  # allow, ask or block; approved or declined; how many tools were held back
+    reasons: tuple[str, ...]  # "layer code action: message", masked
+    arguments: tuple[str, ...]  # "name=value", masked
+    previous: str  # the digest of the record before, or GENESIS
+    digest: str  # SHA-256 of every field above
+
+
+def log_decision(
+    previous: Record | None, call: ToolCall, decision: Decision, canaries: Sequence[str] = ()
+) -> Record:
+    """The record of a decision on a call."""
+    arguments = tuple(
+        _clip(f"{redact(name, canaries)}={redact(text, canaries)}")
+        for name, text in call.argument_texts()
+    )
+    return _seal(
+        previous,
+        kind="decision",
+        session_id=call.session_id,
+        call_id=call.call_id,
+        tool=redact(call.name, canaries),
+        at=call.at,
+        outcome=decision.action.label,
+        reasons=_reasons(decision.reasons, canaries),
+        arguments=arguments,
+    )
+
+
+def log_answer(
+    previous: Record | None, call: ToolCall, *, approved: bool, canaries: Sequence[str] = ()
+) -> Record:
+    """The record of the user's answer to an approval prompt."""
+    return _seal(
+        previous,
+        kind="answer",
+        session_id=call.session_id,
+        call_id=call.call_id,
+        tool=redact(call.name, canaries),
+        at=call.at,
+        outcome="approved" if approved else "declined",
+        reasons=(),
+        arguments=(),
+    )
+
+
+def log_tools(
+    previous: Record | None,
+    session_id: str,
+    at: float,
+    listing: ToolsDecision,
+    canaries: Sequence[str] = (),
+) -> Record:
+    """The record of a tool list check: which tools were held back, and why."""
+    return _seal(
+        previous,
+        kind="tools",
+        session_id=session_id,
+        call_id="",
+        tool="",
+        at=at,
+        outcome=f"{len(listing.withheld)} held back",
+        reasons=_reasons(listing.reasons, canaries),
+        arguments=tuple(_clip(redact(name, canaries)) for name in listing.withheld),
+    )
+
+
+def verify_chain(records: Sequence[Record]) -> int | None:
+    """The index of the first record that doesn't fit the chain, or None if all of them do."""
+    link = GENESIS
+    for index, record in enumerate(records):
+        fields = _fields(record)
+        if record.seq != index or record.previous != link or record.digest != _digest(fields):
+            return index
+        link = record.digest
+    return None
+
+
+def to_dict(record: Record) -> dict[str, Any]:
+    """A record as plain data, ready to store or print."""
+    return asdict(record)
+
+
+def _reasons(reasons: Sequence[Reason], canaries: Sequence[str]) -> tuple[str, ...]:
+    # The layer, the code and the action come from the core itself. Only the message can
+    # quote data from the call, so only the message needs masking.
+    return tuple(
+        _clip(f"{r.layer} {r.code} {r.action.label}: {redact(r.message, canaries)}")
+        for r in reasons
+    )
+
+
+def _seal(previous: Record | None, **fields: Any) -> Record:
+    fields["seq"] = 0 if previous is None else previous.seq + 1
+    fields["previous"] = GENESIS if previous is None else previous.digest
+    return Record(**fields, digest=_digest(fields))
+
+
+def _fields(record: Record) -> dict[str, Any]:
+    fields = asdict(record)
+    del fields["digest"]
+    return fields
+
+
+def _digest(fields: dict[str, Any]) -> str:
+    canonical = json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _clip(text: str) -> str:
+    # Masking comes first, so clipping can never cut a secret in half and leave the rest
+    # too short to recognize.
+    if len(text) <= MAX_TEXT:
+        return text
+    return f"{text[:MAX_TEXT]}… ({len(text) - MAX_TEXT} more characters)"

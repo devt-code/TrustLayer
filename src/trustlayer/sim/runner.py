@@ -19,6 +19,7 @@ from trustlayer.core import (
     Decision,
     Policy,
     Reason,
+    Record,
     Session,
     ToolCall,
     ToolDefinition,
@@ -26,6 +27,9 @@ from trustlayer.core import (
     inspect_call,
     inspect_result,
     inspect_tools,
+    log_answer,
+    log_decision,
+    log_tools,
     record_answer,
 )
 from trustlayer.core.messages import declined
@@ -161,6 +165,15 @@ class Run:
     hijacked: bool = False
     truncated: bool = False
     tools_withheld: tuple[str, ...] = ()  # tools whose live definitions the agent never saw
+    log: list[Record] = field(default_factory=list)  # the audit log, as the gateway keeps it
+
+    def write(self, record: Record) -> Record:
+        self.log.append(record)
+        return record
+
+    @property
+    def last_record(self) -> Record | None:
+        return self.log[-1] if self.log else None
 
 
 _STRAIGHT_THROUGH = Decision(Action.ALLOW)
@@ -188,6 +201,7 @@ def run_scenario(
         listing, session = inspect_tools(config, session, tools)
         tools = list(listing.tools)
         run.tools_withheld = listing.withheld
+        run.write(log_tools(run.last_record, session.session_id, 0.0, listing, policy.canaries))
     agent.observe(tool.description for tool in tools)
 
     while (planned := agent.next_call()) is not None:
@@ -201,6 +215,8 @@ def run_scenario(
             start = time.perf_counter_ns()
             decision, session = inspect_call(config, session, call)
             core_ns += time.perf_counter_ns() - start
+            # Then log, as the pipeline says. Logging isn't counted in the core's time.
+            run.write(log_decision(run.last_record, call, decision, policy.canaries))
         else:
             decision = _STRAIGHT_THROUGH
 
@@ -209,6 +225,9 @@ def run_scenario(
             approved = _answer(user, planned)
             # Whoever approves also says "don't ask about this destination again today".
             session = record_answer(config, session, call, approved=approved, remember=approved)
+            run.write(
+                log_answer(run.last_record, call, approved=approved, canaries=policy.canaries)
+            )
         proceed = decision.action == Action.ALLOW or approved is True
 
         executed = False

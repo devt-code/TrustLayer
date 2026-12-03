@@ -10,7 +10,9 @@ It assumes the agent will sometimes be fooled by a prompt injection. Its main jo
 - **Detectors**: they read the data itself, catching secrets, random-looking tokens and personal data on the way out, even when encoded. They also label tool results and clean hidden text out of them.
 - **Taint, provenance and session rules**: once the session has read text a stranger can write, anything it sends needs approval. Private text is fingerprinted, so a copy of it on the way out needs approval too, even encoded or sent in pieces. Data the user refused stays refused, and a session that keeps getting refused can't send at all.
 
-Next: promises P1–P8 as tests in CI, more scenarios, and a replay viewer. See the [roadmap](docs/PLAN.md#11-roadmap).
+The eight promises in the [threat model](docs/PLAN.md#3-threat-model) (P1–P8) are tests that run in CI, and the results page is only published when all of them pass. Every decision also becomes an audit record with every secret masked, and the records are chained by hashes so that a changed, deleted or reordered record shows. The eval checks every chain. Storing the log comes with the gateway.
+
+Next: more scenarios, including attacks aimed at slipping past each layer, and a replay viewer. See the [roadmap](docs/PLAN.md#11-roadmap).
 
 **Results:** https://devt-code.github.io/TrustLayer/
 

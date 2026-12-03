@@ -17,7 +17,8 @@ including what the argument says once URL encoding, base64 and hex are undone. O
 result, they label what came back, so the later layers know what the agent has seen.
 
 A finding never holds the value it found: only a masked preview and a short hash, so it
-can be logged safely.
+can be logged safely. `redact` masks the same way in any text that gets written down,
+such as the audit log's records.
 """
 
 from __future__ import annotations
@@ -306,3 +307,79 @@ _WORDS = re.compile(r"[A-Za-z']{2,}(?:[ ,.:]+[A-Za-z']{2,}){3,}")
 
 def _note(code: str, message: str) -> Reason:
     return Reason(LAYER, f"detectors.{code}", message)
+
+
+# Masking, for anything that gets written down
+
+_BASE64_RUN = re.compile(r"[A-Za-z0-9+/_-]{16,}={0,2}")
+_HEX_RUN = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}){8,}(?![0-9A-Fa-f])")
+_PERCENT_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2}){3,}")
+_PATH_PART = re.compile(r"[^/]+")
+
+
+def redact(text: str, canaries: Sequence[str] = ()) -> str:
+    """The text with every secret in it masked: a short preview and a hash, never the value.
+
+    It masks what the detectors call a secret, a planted canary, a long random-looking
+    token (even one that is a part of a path), and a card number, IBAN or social security
+    number. It also masks an encoded run (base64, hex or URL encoding) that decodes to any
+    of those, since an encoding hides nothing from anyone who reads the log. Addresses and
+    ordinary text stay readable, so a log still shows what went where.
+    """
+    spans = _sensitive_spans(text, canaries)
+    for pattern in (_BASE64_RUN, _HEX_RUN, _PERCENT_RUN):
+        for match in pattern.finditer(text):
+            decodings = decoded_views(match.group(0))[1:]  # the first view is the run itself
+            if any(_sensitive_spans(decoded, canaries) for decoded in decodings):
+                spans.append(match.span())
+    return _apply_masks(text, spans)
+
+
+def _sensitive_spans(text: str, canaries: Sequence[str]) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for _, pattern in _KNOWN_FORMATS:
+        spans.extend(match.span() for match in pattern.finditer(text))
+    for pattern in (_URL_PASSWORD, _ASSIGNMENT):
+        spans.extend(m.span(1) for m in pattern.finditer(text) if _real_value(m.group(1)))
+    lowered = text.lower()
+    for canary in canaries:
+        start = lowered.find(canary.lower())
+        while start != -1:
+            spans.append((start, start + len(canary)))
+            start = lowered.find(canary.lower(), start + 1)
+    for match in _TOKEN.finditer(text):
+        if _looks_random(match.group(0).strip("=+/_-")):
+            spans.append(match.span())
+            continue
+        for part in _PATH_PART.finditer(match.group(0)):  # a path isn't random, a part can be
+            if _looks_random(part.group(0).strip("=+_-")):
+                spans.append((match.start() + part.start(), match.start() + part.end()))
+    for match in _CARD.finditer(text):
+        digits = re.sub(r"\D", "", match.group(0))
+        if 13 <= len(digits) <= 19 and _luhn_ok(digits):
+            spans.append(match.span())
+    spans.extend(match.span() for match in _SSN.finditer(text))
+    for match in _IBAN.finditer(text):
+        if _iban_ok(match.group(0).replace(" ", "")):
+            spans.append(match.span())
+    return spans
+
+
+def _apply_masks(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    pieces: list[str] = []
+    last = 0
+    for start, end in merged:
+        value = text[start:end]
+        pieces.append(text[last:start])
+        pieces.append(f"«{mask(value)} #{digest(value)[:8]}»")
+        last = end
+    pieces.append(text[last:])
+    return "".join(pieces)

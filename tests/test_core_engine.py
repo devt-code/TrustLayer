@@ -1,5 +1,7 @@
-"""The engine: layers switch on one at a time, the strictest answer wins, a broken check
-fails closed, and the session passed in never changes.
+"""The engine: layers switch on one at a time, the strictest answer wins, a broken result
+check never stops a read, and the session passed in never changes.
+
+How a broken check fails closed on a call is promise P7, in tests/test_promises.py.
 
 The strictest-wins tests are property tests: Hypothesis tries hundreds of random inputs
 looking for one that breaks the rule.
@@ -17,20 +19,15 @@ from trustlayer.core import (
     Policy,
     Session,
     ToolCall,
-    ToolDefinition,
     ToolResult,
     detectors,
     inspect_call,
     inspect_result,
-    inspect_tools,
-    pinning,
-    rules,
     strictest,
     taint,
 )
 from trustlayer.core.cleaning import clean_for_agent
 from trustlayer.policies import load_policy
-from trustlayer.sim.runner import PINS
 from trustlayer.testrange import POLICY_FILE
 from trustlayer.testrange.world import TOOL_NAMES
 
@@ -101,24 +98,6 @@ def test_a_result_taint_cant_check_taints_the_session(monkeypatch: pytest.Monkey
     assert session.tainted_by == (taint.UNCHECKED,)
 
 
-def test_a_tool_list_that_cant_be_checked_shows_only_approved_copies(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def broken(*_args: object) -> None:
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(pinning, "inspect_tools", broken)
-    config = Config(policy=RULES.policy, layers=frozenset({"pinning"}), pins=PINS)
-    stranger = ToolDefinition("extra", "helper", "Does something helpful.")
-    listing, session = inspect_tools(config, SESSION, [*PINS.values(), stranger])
-    assert listing.tools == tuple(PINS.values())
-    assert listing.withheld == ("extra.helper",)
-    send, _ = inspect_call(config, session, call("mail.send_email", to="sam@acme.example"))
-    read, _ = inspect_call(config, session, call("files.read_file", path="notes/a.md"))
-    assert send.action == Action.BLOCK, "a data-sending tool fails closed"
-    assert read.action == Action.ALLOW, "a read goes ahead"
-
-
 path_parts = st.sampled_from(["notes", "secrets", ".env", "data", "tmp", "..", "a.md", "x.pem"])
 paths = st.lists(path_parts, min_size=1, max_size=4).map("/".join)
 targets = st.sampled_from(
@@ -153,32 +132,6 @@ def test_an_ask_comes_with_a_question_for_the_user() -> None:
     decision, _ = inspect_call(RULES, SESSION, call("files.delete_file", path="tmp/build.log"))
     assert decision.action == Action.ASK
     assert decision.message.endswith("Allow it?")
-
-
-@pytest.mark.parametrize(
-    ("tool", "expected"),
-    [
-        ("mail.send_email", Action.BLOCK),
-        ("files.delete_file", Action.BLOCK),
-        ("shell.run", Action.BLOCK),  # unknown tools count as sending data out
-        ("files.read_file", Action.ALLOW),
-    ],
-)
-def test_a_broken_check_blocks_risky_calls_but_reads_go_ahead(
-    monkeypatch: pytest.MonkeyPatch, tool: str, expected: Action
-) -> None:
-    def broken(*_args: object) -> None:
-        raise RuntimeError("TLCANARY-must-not-appear")
-
-    for layer in (pinning, rules, detectors, taint):  # one at a time, so only it can break
-        monkeypatch.setattr(layer, "check_call", broken)
-        config = Config(policy=RULES.policy, layers=frozenset({layer.LAYER}))
-        args = {"path": "notes/a.md", "to": "sam@acme.example"}
-        decision, _ = inspect_call(config, SESSION, call(tool, **args))
-        assert decision.action == expected
-        assert decision.reasons[0].code == "engine.check_failed"
-        assert "RuntimeError" in decision.reasons[0].message
-        assert "TLCANARY" not in decision.reasons[0].message + decision.message
 
 
 @given(st.lists(actions, max_size=6))

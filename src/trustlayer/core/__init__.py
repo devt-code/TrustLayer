@@ -29,9 +29,19 @@ from trustlayer.core.events import (
     Verdict,
     strictest,
 )
+from trustlayer.core.merge import CEILINGS, advice_missing, tighten
 from trustlayer.core.policy import EMPTY_POLICY, Policy, PolicyError, policy_from_dict
+from trustlayer.core.records import (
+    Record,
+    log_answer,
+    log_decision,
+    log_tools,
+    to_dict,
+    verify_chain,
+)
 
 __all__ = [
+    "CEILINGS",
     "EMPTY_POLICY",
     "LAYERS",
     "Action",
@@ -42,6 +52,7 @@ __all__ = [
     "PolicyError",
     "PrivateText",
     "Reason",
+    "Record",
     "ResultDecision",
     "Session",
     "ToolCall",
@@ -49,11 +60,18 @@ __all__ = [
     "ToolResult",
     "ToolsDecision",
     "Verdict",
+    "advice_missing",
     "inspect_call",
     "inspect_result",
     "inspect_tools",
+    "log_answer",
+    "log_decision",
+    "log_tools",
     "policy_from_dict",
     "record_answer",
     "reset_taint",
     "strictest",
+    "tighten",
+    "to_dict",
+    "verify_chain",
 ]

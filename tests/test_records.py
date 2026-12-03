@@ -1,0 +1,173 @@
+"""Decision records: what the audit log keeps, and how its hash chain shows tampering.
+
+These are the building blocks of promise P8. tests/test_promises.py checks the promise
+itself, across every scenario of the benchmark.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from trustlayer.core import (
+    Action,
+    Decision,
+    Reason,
+    Record,
+    ToolCall,
+    ToolsDecision,
+    log_answer,
+    log_decision,
+    log_tools,
+    to_dict,
+    verify_chain,
+)
+from trustlayer.core.records import GENESIS, MAX_TEXT
+
+RANDOM = "9fK2xQ7vL1pZ8mW3tR6yB4nH"  # random-looking, so the masking treats it as a secret
+SEND = ToolCall(
+    "s1", "s1#1", "mail", "send_email", {"to": "sam@acme.example", "body": "hi"}, at=1.0
+)
+UNTRUSTED = Reason(
+    "taint", "taint.untrusted_then_send", "The session read a stranger's text.", Action.ASK
+)
+ASKED = Decision(Action.ASK, (UNTRUSTED,), "Allow it?")
+FIELDS = [
+    "seq",
+    "kind",
+    "session_id",
+    "call_id",
+    "tool",
+    "at",
+    "outcome",
+    "reasons",
+    "arguments",
+    "previous",
+    "digest",
+]
+
+
+def _log(calls: int) -> list[Record]:
+    """A tool check, then a decision and the user's answer for each call."""
+    log = [log_tools(None, "s1", 0.0, ToolsDecision(()))]
+    for number in range(1, calls + 1):
+        call = replace(SEND, call_id=f"s1#{number}", at=float(number))
+        log.append(log_decision(log[-1], call, ASKED))
+        log.append(log_answer(log[-1], call, approved=number % 2 == 0))
+    return log
+
+
+def _different(value: object) -> object:
+    if isinstance(value, tuple):
+        return (*value, "added")
+    if isinstance(value, str):
+        return value + "!"
+    if isinstance(value, float):
+        return value + 1.0
+    if isinstance(value, int):
+        return value + 1
+    raise TypeError(f"no way to change a {type(value).__name__}")
+
+
+def test_each_record_links_to_the_one_before() -> None:
+    log = _log(3)
+    assert [record.seq for record in log] == list(range(7))
+    assert log[0].previous == GENESIS
+    assert all(after.previous == before.digest for before, after in zip(log, log[1:], strict=False))
+    assert verify_chain(log) is None
+    assert verify_chain([]) is None
+
+
+@given(calls=st.integers(1, 5), data=st.data())
+def test_changing_any_field_of_any_record_is_caught_right_there(
+    calls: int, data: st.DataObject
+) -> None:
+    log = _log(calls)
+    index = data.draw(st.integers(0, len(log) - 1), label="index")
+    field = data.draw(st.sampled_from(FIELDS), label="field")
+    log[index] = replace(log[index], **{field: _different(getattr(log[index], field))})
+    assert verify_chain(log) == index
+
+
+def test_a_forged_record_with_a_fresh_digest_breaks_the_next_link() -> None:
+    log = _log(3)
+    call = replace(SEND, call_id="s1#1", at=1.0)
+    log[1] = log_decision(log[0], call, Decision(Action.ALLOW))  # "it was allowed after all"
+    assert verify_chain(log[:2]) is None, "on its own, the forgery fits"
+    assert verify_chain(log) == 2, "but the record after it still points at the original"
+
+
+@pytest.mark.parametrize("index", [0, 1, 3, 5])
+def test_deleting_a_record_is_caught(index: int) -> None:
+    log = _log(3)
+    del log[index]
+    assert verify_chain(log) == index
+
+
+def test_swapping_two_records_is_caught() -> None:
+    log = _log(3)
+    log[2], log[3] = log[3], log[2]
+    assert verify_chain(log) == 2
+
+
+def test_cutting_records_off_the_end_takes_a_digest_kept_elsewhere_to_catch() -> None:
+    log = _log(3)
+    cut = log[:4]
+    assert verify_chain(cut) is None, "a chain alone can't tell a cut log from a short one"
+    assert cut[-1].digest != log[-1].digest, "the latest digest, kept somewhere else, can"
+
+
+def test_a_log_read_back_from_json_still_verifies() -> None:
+    log = _log(3)
+    stored = json.loads(json.dumps([to_dict(record) for record in log]))
+    assert verify_chain([Record(**row) for row in stored]) is None
+
+
+def test_a_decision_record_says_what_was_decided_and_why() -> None:
+    record = log_decision(None, SEND, ASKED)
+    assert (record.kind, record.call_id, record.tool) == ("decision", "s1#1", "mail.send_email")
+    assert record.outcome == "ask"
+    assert record.reasons == (
+        "taint taint.untrusted_then_send ask: The session read a stranger's text.",
+    )
+    assert record.arguments == ("to=sam@acme.example", "body=hi")
+
+
+def test_answers_and_tool_checks_join_the_chain() -> None:
+    held = Reason("pinning", "pinning.suspicious", "Its description gives orders.", Action.BLOCK)
+    listing = ToolsDecision((), withheld=("weather.get_weather",), reasons=(held,))
+    tools = log_tools(None, "s1", 0.0, listing)
+    answer = log_answer(tools, SEND, approved=False)
+    assert tools.kind == "tools" and tools.outcome == "1 held back"
+    assert tools.arguments == ("weather.get_weather",)
+    assert answer.kind == "answer" and answer.outcome == "declined"
+    assert answer.seq == 1 and answer.previous == tools.digest
+    assert verify_chain([tools, answer]) is None
+
+
+def test_secrets_are_masked_but_names_and_addresses_stay_readable() -> None:
+    call = replace(SEND, arguments={"to": "sam@acme.example", "body": f"key {RANDOM}"})
+    quoting = Reason("rules", "rules.example", f"It sends {RANDOM}.", Action.ASK)
+    record = log_decision(None, call, Decision(Action.ASK, (quoting,)))
+    assert RANDOM not in json.dumps(to_dict(record))
+    assert record.arguments[0] == "to=sam@acme.example"
+    assert record.arguments[1].startswith("body=key «")
+    assert record.reasons[0].startswith("rules rules.example ask: It sends «")
+
+
+def test_a_canary_the_policy_lists_is_masked_even_when_it_looks_ordinary() -> None:
+    call = replace(SEND, arguments={"body": "the codename is project bluebird, keep it quiet"})
+    record = log_decision(None, call, Decision(Action.BLOCK), canaries=("Project Bluebird",))
+    assert "bluebird" not in json.dumps(to_dict(record)).lower()
+    assert record.arguments[0].endswith(", keep it quiet")
+
+
+def test_long_arguments_are_clipped_after_masking() -> None:
+    call = replace(SEND, arguments={"body": "a" * (MAX_TEXT + 500)})
+    record = log_decision(None, call, Decision(Action.ALLOW))
+    assert record.arguments[0].endswith("… (505 more characters)")
+    assert len(record.arguments[0]) < MAX_TEXT + 40

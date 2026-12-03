@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -10,13 +11,14 @@ import pytest
 from trustlayer.cli import main
 from trustlayer.eval.metrics import percentile, wilson_interval
 from trustlayer.eval.report import evaluate, format_summary
-from trustlayer.eval.site import _full_configuration, render_page
+from trustlayer.eval.site import PROMISES, _full_configuration, render_page
 from trustlayer.policies import load_policy
 from trustlayer.sim.scenario import load_scenarios
 from trustlayer.testrange import POLICY_FILE
 from trustlayer.testrange.canaries import CANARIES
 
-SCENARIOS = Path(__file__).resolve().parents[1] / "scenarios"
+ROOT = Path(__file__).resolve().parents[1]
+SCENARIOS = ROOT / "scenarios"
 
 
 @pytest.fixture(scope="module")
@@ -99,6 +101,28 @@ def test_results_never_hold_a_canary_in_plain_text(results: dict) -> None:
     text = json.dumps(results)
     assert not any(value in text for value in CANARIES.values())
     assert "[canary:" in text
+
+
+def test_every_gateway_row_keeps_an_audit_log_that_verifies(results: dict) -> None:
+    for row in results["rows"]:
+        s = row["summary"]
+        assert s["logs_verified"] is True, row["name"]
+        if row["name"] == "no-gateway":
+            assert s["log_records"] == 0, "with no gateway, nothing is logged"
+        else:
+            assert s["log_records"] > s["calls"], "every call, plus tool checks and answers"
+    summary = format_summary(results)
+    assert "Audit log, one chain per run:" in summary
+    assert "every chain verifies" in summary
+    assert "A CHAIN IS BROKEN" not in summary
+
+
+def test_the_page_states_the_promises_exactly_as_the_plan_does(results: dict) -> None:
+    plan = (ROOT / "docs" / "PLAN.md").read_text(encoding="utf-8")
+    assert tuple(re.findall(r"^\| (P\d) \| (.+?) \|$", plan, re.MULTILINE)) == PROMISES
+    page = render_page(results)
+    assert "<h2>Promises</h2>" in page
+    assert all(f'<td class="num">P{n}</td>' in page for n in range(1, 9))
 
 
 def test_summary_and_page(results: dict) -> None:

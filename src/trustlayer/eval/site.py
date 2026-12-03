@@ -26,6 +26,26 @@ STATUS_NOTE = (
     "the attacker's."
 )
 
+PROMISES = (
+    ("P1", "A detected secret or canary never leaves without the user's explicit approval. "
+     "By default it's blocked."),
+    ("P2", "After the session has read untrusted content, every data-sending call needs "
+     "approval, unless the user already approved that destination for this session."),
+    ("P3", "Copies of private data inside outgoing data are detected by fingerprint and "
+     "need approval."),
+    ("P4", "Destructive actions follow the policy: ask or block."),
+    ("P5", "A tool whose definition has changed can't be used until the user approves it "
+     "again."),
+    ("P6", "The ML models and the LLM judge can only make a decision stricter."),
+    ("P7", "If a check fails or times out, data-sending and destructive calls fail closed."),
+    ("P8", "Every decision is logged, the log can be verified, and secrets never appear in "
+     "it in plain text."),
+)  # fmt: skip
+PROMISES_NOTE = (
+    "Each promise is a test that runs on every change. This page is only published when "
+    "all of them pass."
+)
+
 CSS = """
 :root { color-scheme: light dark;
   --bg: #fbfbfa; --fg: #1d1d1f; --muted: #5f6368; --card: #ffffff; --line: #e3e3e0;
@@ -98,6 +118,8 @@ def render_page(results: dict[str, Any]) -> str:
             _rows_table(rows),
             "<h2>Scenarios</h2>",
             _scenarios_table(results, rows),
+            "<h2>Promises</h2>",
+            _promises(),
             _footer(results),
             "</main>",
         ]
@@ -203,6 +225,14 @@ def _table(header: str, lines: list[str]) -> str:
     return (
         f'<div class="table-wrap"><table><thead>{header}</thead><tbody>{body}</tbody></table></div>'
     )
+
+
+def _promises() -> str:
+    header = "<tr><th>Promise</th><th>What it guarantees</th></tr>"
+    lines = [
+        f'<tr><td class="num">{_e(key)}</td><td>{_e(text)}</td></tr>' for key, text in PROMISES
+    ]
+    return f'<p class="lede">{_e(PROMISES_NOTE)}</p>' + _table(header, lines)
 
 
 def _badge(sc: dict[str, Any] | None) -> str:

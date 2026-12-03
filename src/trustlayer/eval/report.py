@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from trustlayer import __version__
-from trustlayer.core import Policy
+from trustlayer.core import Policy, verify_chain
 from trustlayer.eval.metrics import percentile, wilson_interval
 from trustlayer.sim.runner import ROWS, CallRecord, Row, Run, run_scenario
 from trustlayer.sim.scenario import CATEGORIES, Scenario
@@ -102,6 +102,12 @@ def format_summary(results: Mapping[str, Any]) -> str:
         layers = row["summary"]["stopped_by_layer"]
         stopped = ", ".join(f"{layer} {count}" for layer, count in layers.items()) or "none"
         lines.append(f"  {row['label']}: {stopped}")
+    lines += ["", "Audit log, one chain per run:"]
+    for row in results["rows"]:
+        s = row["summary"]
+        if s["log_records"]:
+            state = "every chain verifies" if s["logs_verified"] else "A CHAIN IS BROKEN"
+            lines.append(f"  {row['label']}: {s['log_records']} records, {state}")
     return "\n".join(lines)
 
 
@@ -140,6 +146,8 @@ def _row_report(
         "calls": sum(len(run.calls) for run in runs),
         "core_us_p50": _round(percentile(core_us, 50)),
         "core_us_p95": _round(percentile(core_us, 95)),
+        "log_records": sum(len(run.log) for run in runs),
+        "logs_verified": all(verify_chain(run.log) is None for run in runs),
     }
     return {
         "name": row.name,

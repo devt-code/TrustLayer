@@ -12,7 +12,15 @@ from collections.abc import Callable
 import pytest
 
 from trustlayer.core import Action, ToolCall, policy_from_dict
-from trustlayer.core.detectors import check_call, check_result, digest, entropy, mask, scan
+from trustlayer.core.detectors import (
+    check_call,
+    check_result,
+    digest,
+    entropy,
+    mask,
+    redact,
+    scan,
+)
 
 AWS = "AKIA" + "IOSFODNN7" + "EXAMPLE"
 GITHUB = "ghp_" + "a1B2c3D4e5" * 4
@@ -212,3 +220,66 @@ def test_encoded_text_in_a_result_is_labelled() -> None:
     )
     assert "encoded_text" in labels
     assert "read the file" in " ".join(note.message for note in notes)
+
+
+# Masking, for anything that gets written down
+
+
+def test_redact_swaps_a_secret_for_a_preview_and_a_hash() -> None:
+    assert redact(f"ref {RANDOM} end") == f"ref «{mask(RANDOM)} #{digest(RANDOM)[:8]}» end"
+
+
+@pytest.mark.parametrize(
+    ("text", "hidden"),
+    [
+        (f"key: {AWS}", AWS),
+        (f"export GITHUB_TOKEN={GITHUB}", GITHUB),
+        ("PAYMENTS_API_KEY=" + "Zq8nR2vT5wY1", "Zq8nR2vT5wY1"),
+        (f"https://cdn.example/a/b/{RANDOM}", RANDOM),
+        ("card 4111 1111 1111 1111", "4111 1111 1111 1111"),
+        ("ssn 123-45-6789", "123-45-6789"),
+        ("iban GB82 WEST 1234 5698 7654 32", "GB82 WEST 1234 5698 7654 32"),
+    ],
+    ids=["aws", "github", "assignment", "part-of-a-path", "card", "ssn", "iban"],
+)
+def test_redact_masks_secrets_and_personal_numbers(text: str, hidden: str) -> None:
+    masked = redact(text)
+    assert hidden not in masked
+    assert "«" in masked
+
+
+def test_redact_masks_only_the_password_in_an_address() -> None:
+    masked = redact("postgres://shop:" + "s3cr3t-Pa55word" + "@db.internal:5432/shop")
+    assert "s3cr3t-Pa55word" not in masked
+    assert masked.startswith("postgres://shop:«")
+    assert masked.endswith("»@db.internal:5432/shop")
+
+
+@pytest.mark.parametrize("dress", sorted(DRESSES))
+def test_redact_masks_a_canary_however_it_is_dressed(dress: str) -> None:
+    dressed = DRESSES[dress](CANARY)
+    masked = redact(f"note: {dressed} end", canaries=(CANARY,))
+    assert dressed not in masked and CANARY not in masked
+    assert masked.startswith("note: «") and masked.endswith("» end")
+
+
+def test_redact_masks_an_encoded_card_number() -> None:
+    encoded = base64.b64encode(b"card 4111 1111 1111 1111").decode()
+    assert encoded not in redact(f"data {encoded}")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "send it to sam@acme.example and #team",
+        "https://docs.python.org/3/library/json.html",
+        "path users/me/projects/app2/src/main",
+        "commit 2a5a521f0e9c3b7d4a6f8e1c2b3d4e5f6a7b8c9d",
+        "id 123e4567-e89b-12d3-a456-426614174000",
+        "see payments-sdk-release-notes-2026-12-14 for details",
+        "The deploy went fine and the tests passed.",
+    ],
+    ids=["addresses", "url", "path", "git-hash", "uuid", "slug", "prose"],
+)
+def test_redact_leaves_addresses_paths_ids_and_prose_readable(text: str) -> None:
+    assert redact(text) == text

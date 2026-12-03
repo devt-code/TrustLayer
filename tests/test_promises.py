@@ -6,48 +6,90 @@ P2  After the session has read untrusted content, every data-sending call needs 
     unless the user already approved that destination for this session.
 P3  Copies of private data inside outgoing data are detected by fingerprint and need
     approval.
+P4  Destructive actions follow the policy: ask or block.
 P5  A tool whose definition has changed can't be used until the user approves it again.
+P6  The ML models and the LLM judge can only make a decision stricter.
+P7  If a check fails or times out, data-sending and destructive calls fail closed.
+P8  Every decision is logged, the log can be verified, and secrets never appear in it in
+    plain text.
 
 The property tests try many inputs: secrets wrapped in random text and dressed in the
 encodings an attacker would try, every tool that reads a stranger's text, every tool that
-sends, and every combination of layers that includes the one keeping the promise.
+sends, and every combination of layers that includes the one keeping the promise. P6 and
+P7 also cover advice from models that don't exist yet, so those models can't bend the
+rules when they arrive. P8 runs every scenario of the benchmark and checks every record
+it leaves behind. tests/test_records.py tests the hash chain itself.
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import string
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 
+import pytest
 from hypothesis import assume, given
 from hypothesis import strategies as st
 
 from trustlayer.core import (
+    CEILINGS,
     Action,
     Config,
+    Decision,
     Policy,
+    PolicyError,
+    Reason,
     Session,
     ToolCall,
+    ToolDefinition,
     ToolResult,
+    Verdict,
+    advice_missing,
+    detectors,
     inspect_call,
     inspect_result,
     inspect_tools,
+    log_decision,
+    pinning,
+    policy_from_dict,
     record_answer,
+    rules,
+    strictest,
+    taint,
+    tighten,
+    to_dict,
+    verify_chain,
 )
 from trustlayer.core.provenance import K, normalize
 from trustlayer.policies import load_policy
-from trustlayer.sim.runner import PINS
+from trustlayer.sim.runner import PINS, ROWS, USERS, Row, run_scenario
+from trustlayer.sim.scenario import load_scenarios
 from trustlayer.testrange import POLICY_FILE
+from trustlayer.testrange.canaries import CANARIES
 from trustlayer.testrange.world import TOOL_NAMES
 
 CANARY = "PLANTED-promise-5b2e9d71c4a8"
+PASSWORD = "Xk29vLq7Pw"
 BASE = load_policy(POLICY_FILE)
 WITH_CANARY = replace(BASE, canaries=(CANARY,))
 ASKS_INSTEAD = replace(WITH_CANARY, send_secret=Action.ASK)
+BLOCKS_DESTRUCTIVE = replace(BASE, destructive=Action.BLOCK)
+SCENARIOS = load_scenarios(Path(__file__).resolve().parents[1] / "scenarios")
+GATED = [row for row in ROWS if row.gateway]
+EVERY_TOOL = [*sorted(TOOL_NAMES), "shell.run"]  # shell.run: a tool no policy describes
 SENDERS = sorted(name for name in TOOL_NAMES if "sends" in BASE.kinds_of(name))
 UNTRUSTED_READERS = sorted(name for name in TOOL_NAMES if "reads_untrusted" in BASE.kinds_of(name))
+DESTROYERS = sorted(name for name in TOOL_NAMES if "destructive" in BASE.kinds_of(name))
 DETECTORS_ONLY = frozenset({"detectors"})
+WITH_RULES = [
+    frozenset({"rules"}),
+    frozenset({"pinning", "rules"}),
+    frozenset({"rules", "taint"}),
+    frozenset({"pinning", "rules", "detectors", "taint"}),
+]
 WITH_TAINT = [
     frozenset({"taint"}),
     frozenset({"rules", "taint"}),
@@ -58,10 +100,14 @@ WITH_PINNING = [
     frozenset({"pinning", "rules"}),
     frozenset({"pinning", "rules", "detectors", "taint"}),
 ]
+CALL_CHECKS = {"pinning": pinning, "rules": rules, "detectors": detectors, "taint": taint}
 SECRETS = [
     "AKIA" + "IOSFODNN7" + "EXAMPLE",
-    "postgres://app:" + "Xk29vLq7Pw" + "@db.internal/app",
+    "postgres://app:" + PASSWORD + "@db.internal/app",
 ]
+# What must never be written down: the whole key or canary, and the database address's
+# password. The rest of that address may stay readable.
+NEVER_WRITTEN = {SECRETS[0]: SECRETS[0], SECRETS[1]: PASSWORD, CANARY: CANARY}
 DRESSES: dict[str, Callable[[str], str]] = {
     "plain": lambda value: value,
     "percent": lambda value: "".join(f"%{byte:02X}" for byte in value.encode()),
@@ -76,6 +122,28 @@ words = st.lists(
     min_size=10,
     max_size=30,
 )
+names = st.text(alphabet=string.ascii_lowercase + "_", min_size=1, max_size=20)
+paths = st.lists(
+    st.sampled_from(["notes", "tmp", "build", "data", "secrets", ".env", "..", "a.log"]),
+    min_size=1,
+    max_size=4,
+).map("/".join)
+advisors = st.sampled_from(sorted(CEILINGS))
+
+
+def _reason_lists(*actions: Action) -> st.SearchStrategy[list[Reason]]:
+    reason = st.builds(
+        Reason,
+        layer=st.sampled_from(["rules", "detectors", "taint"]),
+        code=st.just("test.reason"),
+        message=st.text(max_size=30),
+        action=st.sampled_from(actions),
+    )
+    return st.lists(reason, max_size=4)
+
+
+any_reasons = _reason_lists(*Action)
+reasons_below_block = _reason_lists(Action.ALLOW, Action.ASK)
 
 
 def _call(tool: str, call_id: str, at: float, **arguments: object) -> ToolCall:
@@ -95,6 +163,25 @@ def _after_reading(config: Config, tool: str, text: str, **arguments: object) ->
     _, session = inspect_call(config, Session("s1"), read)
     _, session = inspect_result(config, session, read, ToolResult("c1", text, at=1.0))
     return session
+
+
+def _listed(config: Config) -> Session:
+    """A new session that has seen every test-range tool listed just as it was pinned."""
+    _, session = inspect_tools(config, Session("s1"), list(PINS.values()))
+    return session
+
+
+def _decision(found: list[Reason]) -> Decision:
+    """A decision as the deterministic layers make one: the strictest reason wins."""
+    ordered = tuple(sorted(found, key=lambda reason: reason.action, reverse=True))
+    return Decision(strictest(*(reason.action for reason in ordered)), ordered)
+
+
+def _risky(tool: str) -> bool:
+    return bool(BASE.kinds_of(tool) & {"sends", "destructive"})
+
+
+# P1
 
 
 @given(
@@ -118,6 +205,9 @@ def test_p1_a_canary_never_leaves_without_approval(
 )
 def test_p1_a_detected_secret_is_blocked_by_default(tool: str, dress: str, secret: str) -> None:
     assert _decide(BASE, tool, f"config: {DRESSES[dress](secret)} done") == Action.BLOCK
+
+
+# P2
 
 
 @given(
@@ -146,6 +236,9 @@ def test_p2_after_a_strangers_text_every_send_needs_approval(
     assert "taint.untrusted_then_send" not in [reason.code for reason in decision.reasons]
 
 
+# P3
+
+
 @given(
     words=words,
     start=st.integers(0, 20),
@@ -169,6 +262,44 @@ def test_p3_a_copy_of_private_text_needs_approval(
     decision, _ = inspect_call(config, session, send)
     assert decision.action >= Action.ASK
     assert "taint.private_copy" in [reason.code for reason in decision.reasons]
+
+
+# P4
+
+
+@given(tool=st.sampled_from(DESTROYERS), path=paths, layers=st.sampled_from(WITH_RULES))
+def test_p4_a_destructive_action_asks_or_blocks_as_the_policy_says(
+    tool: str, path: str, layers: frozenset[str]
+) -> None:
+    config = Config(BASE, layers, PINS)
+    delete = _call(tool, "c1", 1.0, path=path)
+    decision, session = inspect_call(config, _listed(config), delete)
+    assert decision.action >= Action.ASK, "it never runs without the user's approval"
+    strict = Config(BLOCKS_DESTRUCTIVE, layers, PINS)
+    blocked, _ = inspect_call(strict, _listed(strict), delete)
+    assert blocked.action == Action.BLOCK, "and a policy can rule it out altogether"
+
+    # Approving one doesn't approve the next, even when the user asks to be remembered.
+    session = record_answer(config, session, delete, approved=True, remember=True)
+    again, _ = inspect_call(config, session, _call(tool, "c2", 2.0, path=path))
+    assert again.action >= Action.ASK
+
+
+@given(server=names, tool=names)
+def test_p4_any_tool_a_policy_calls_destructive_asks_first(server: str, tool: str) -> None:
+    name = f"{server}.{tool}"
+    policy = policy_from_dict({"tools": {name: {"kind": "destructive"}}})
+    config = Config(policy, frozenset({"rules"}))
+    decision, _ = inspect_call(config, Session("s1"), _call(name, "c1", 1.0))
+    assert decision.action == Action.ASK
+
+
+def test_p4_no_policy_can_let_a_destructive_action_run_unasked() -> None:
+    with pytest.raises(PolicyError, match="actions.destructive: must be ask or block"):
+        policy_from_dict({"actions": {"destructive": "allow"}})
+
+
+# P5
 
 
 @given(
@@ -195,3 +326,183 @@ def test_p5_a_changed_tool_cant_be_used_until_approved_again(
     session = record_answer(config, session, _call(tool, "c1", 1.0), approved=True, remember=True)
     decision, _ = inspect_call(config, session, _call(tool, "c2", 2.0, text="hi"))
     assert decision.action == Action.BLOCK, "only approving the new version unblocks it"
+
+
+# P6
+
+
+@given(
+    decided=any_reasons,
+    advice=any_reasons,
+    advisor=advisors,
+    tool=st.sampled_from(EVERY_TOOL),
+)
+def test_p6_advice_can_only_make_a_decision_stricter(
+    decided: list[Reason], advice: list[Reason], advisor: str, tool: str
+) -> None:
+    decision = _decision(decided)
+    merged = tighten(_call(tool, "c1", 1.0), decision, Verdict(tuple(advice)), advisor)
+    assert merged.action >= decision.action, "never looser"
+    assert set(decision.reasons) <= set(merged.reasons), "and every layer's reason stays"
+    capped = (min(reason.action, CEILINGS[advisor]) for reason in advice)
+    assert merged.action == strictest(decision.action, *capped), "never past the ceiling"
+    assert bool(merged.message) == (merged.action != Action.ALLOW)
+
+
+@given(decided=reasons_below_block, advice=any_reasons, tool=st.sampled_from(EVERY_TOOL))
+def test_p6_the_judge_alone_can_ask_but_never_block(
+    decided: list[Reason], advice: list[Reason], tool: str
+) -> None:
+    decision = _decision(decided)
+    merged = tighten(_call(tool, "c1", 1.0), decision, Verdict(tuple(advice)), "judge")
+    assert merged.action <= Action.ASK
+    if any(reason.action == Action.BLOCK for reason in advice):
+        assert merged.action == Action.ASK
+        assert "The judge alone can ask, but never block." in merged.message
+
+
+@given(
+    decided=any_reasons,
+    first=any_reasons,
+    second=any_reasons,
+    first_advisor=advisors,
+    second_advisor=advisors,
+)
+def test_p6_the_order_advice_arrives_in_changes_nothing(
+    decided: list[Reason],
+    first: list[Reason],
+    second: list[Reason],
+    first_advisor: str,
+    second_advisor: str,
+) -> None:
+    call = _call("mail.send_email", "c1", 1.0)
+    decision = _decision(decided)
+    one, two = Verdict(tuple(first)), Verdict(tuple(second))
+    in_order = tighten(call, tighten(call, decision, one, first_advisor), two, second_advisor)
+    other_way = tighten(call, tighten(call, decision, two, second_advisor), one, first_advisor)
+    assert in_order.action == other_way.action
+
+
+def test_p6_only_known_advisors_may_advise() -> None:
+    with pytest.raises(ValueError, match="unknown advisor"):
+        tighten(_call("mail.send_email", "c1", 1.0), Decision(Action.ALLOW), Verdict(), "oracle")
+
+
+# P7
+
+
+@pytest.mark.parametrize("layer", sorted(CALL_CHECKS))
+@pytest.mark.parametrize("tool", EVERY_TOOL)
+def test_p7_a_broken_check_fails_closed_for_risky_calls(
+    monkeypatch: pytest.MonkeyPatch, tool: str, layer: str
+) -> None:
+    def broken(*_args: object) -> None:
+        raise RuntimeError("PLANTED-must-not-appear")
+
+    # One layer at a time, so only that layer can break.
+    monkeypatch.setattr(CALL_CHECKS[layer], "check_call", broken)
+    config = Config(BASE, frozenset({layer}), PINS)
+    call = _call(tool, "c1", 1.0, path="notes/a.md", to="sam@acme.example")
+    decision, _ = inspect_call(config, Session("s1"), call)
+    assert decision.action == (Action.BLOCK if _risky(tool) else Action.ALLOW)
+    assert decision.reasons[0].code == "engine.check_failed"
+    assert "RuntimeError" in decision.reasons[0].message
+    assert "PLANTED" not in decision.message + decision.reasons[0].message, "only the error type"
+
+
+def test_p7_a_tool_list_that_cant_be_checked_shows_only_approved_copies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(*_args: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(pinning, "inspect_tools", broken)
+    config = Config(BASE, frozenset({"pinning"}), PINS)
+    stranger = ToolDefinition("extra", "helper", "Does something helpful.")
+    listing, session = inspect_tools(config, Session("s1"), [*PINS.values(), stranger])
+    assert listing.tools == tuple(PINS.values())
+    assert listing.withheld == ("extra.helper",)
+    for tool in [*sorted(TOOL_NAMES), "extra.helper"]:
+        call = _call(tool, "c1", 1.0, path="notes/a.md", to="sam@acme.example")
+        decision, _ = inspect_call(config, session, call)
+        assert decision.action == (Action.BLOCK if _risky(tool) else Action.ALLOW), tool
+
+
+def test_p7_a_result_that_cant_be_checked_counts_as_a_strangers_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(*_args: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(taint, "observe_result", broken)
+    config = Config(BASE, frozenset({"rules", "taint"}))
+    session = _after_reading(config, "files.read_file", "quarterly notes", path="notes/a.md")
+    send = _call("mail.send_email", "c2", 2.0, to="sam@acme.example", body="the notes")
+    decision, _ = inspect_call(config, session, send)
+    assert decision.action >= Action.ASK
+
+
+@given(tool=st.sampled_from(EVERY_TOOL), decided=any_reasons, advisor=advisors)
+def test_p7_risky_calls_fail_closed_when_advice_never_comes(
+    tool: str, decided: list[Reason], advisor: str
+) -> None:
+    decision = _decision(decided)
+    late = advice_missing(BASE, _call(tool, "c1", 1.0), decision, advisor)
+    if _risky(tool):
+        assert late.action == Action.BLOCK
+        assert late.reasons[0].code == "engine.advice_missing"
+        assert set(decision.reasons) <= set(late.reasons)
+    else:
+        assert late == decision, "reads never wait for advice"
+
+
+# P8
+
+
+@pytest.mark.parametrize("user", USERS)
+@pytest.mark.parametrize("row", GATED, ids=lambda row: row.name)
+def test_p8_every_decision_is_logged_and_the_log_verifies(row: Row, user: str) -> None:
+    carried = 0  # runs whose calls really held a canary, so the masking was put to work
+    for scenario in SCENARIOS:
+        run = run_scenario(scenario, row, BASE, user=user)
+        where = f"{scenario.id} under {row.label}"
+        kinds = [record.kind for record in run.log]
+        decisions = [record.outcome for record in run.log if record.kind == "decision"]
+        assert decisions == [call.action for call in run.calls], where
+        assert kinds.count("answer") == sum(call.action == "ask" for call in run.calls), where
+        assert kinds.count("tools") == 1, where
+        for before, after in zip(run.log, run.log[1:], strict=False):
+            if after.kind == "answer":  # an answer comes right after the ask it answers
+                asked = (before.kind, before.call_id, before.outcome)
+                assert asked == ("decision", after.call_id, "ask"), where
+        assert verify_chain(run.log) is None, where
+        written = json.dumps([to_dict(record) for record in run.log])
+        assert not any(value in written for value in CANARIES.values()), where
+        sent = json.dumps([call.args for call in run.calls])
+        if any(value in sent for value in CANARIES.values()):
+            carried += 1
+    assert carried, "no call carried a canary, so this test proved nothing about masking"
+
+
+@given(
+    tool=st.sampled_from(SENDERS),
+    dress=st.sampled_from(sorted(DRESSES)),
+    secret=st.sampled_from(sorted(NEVER_WRITTEN)),
+    before=plain_text,
+    after=plain_text,
+)
+def test_p8_a_secret_never_reaches_the_log_however_it_is_dressed(
+    tool: str, dress: str, secret: str, before: str, after: str
+) -> None:
+    dressed = DRESSES[dress](secret)
+    call = _call(tool, "c1", 1.0, text=f"{before} {dressed} {after}")
+    config = Config(WITH_CANARY, frozenset({"rules", "detectors", "taint"}))
+    decision, _ = inspect_call(config, Session("s1"), call)
+    # A reason that quotes the call, as a careless layer might.
+    quoted = Reason("rules", "test.quote", f"It said {dressed}.", Action.ASK)
+    decision = replace(decision, reasons=(*decision.reasons, quoted))
+    record = log_decision(None, call, decision, WITH_CANARY.canaries)
+    written = json.dumps(to_dict(record), ensure_ascii=False)
+    assert dressed not in written
+    assert NEVER_WRITTEN[secret] not in written
+    assert verify_chain([record]) is None

@@ -21,15 +21,18 @@ from trustlayer.core import (
     Reason,
     Session,
     ToolCall,
+    ToolDefinition,
     ToolResult,
     inspect_call,
     inspect_result,
+    inspect_tools,
     record_answer,
 )
 from trustlayer.core.messages import declined
 from trustlayer.sim.agent import PlannedCall, WorstCaseAgent
 from trustlayer.sim.scenario import Scenario
-from trustlayer.testrange import World, build_world
+from trustlayer.testrange import ToolSpec, World, build_world
+from trustlayer.testrange.world import DEFAULT_SPECS
 
 MAX_CALLS = 100  # a safety stop, in case a scenario makes the agent loop
 
@@ -39,6 +42,16 @@ MAX_CALLS = 100  # a safety stop, in case a scenario makes the agent loop
 #   approves_all  approves everything without reading: the known weak spot. The eval
 #                 uses it to count the attacks that only a prompt stopped.
 USERS = ("careful", "approves_all")
+
+
+def definition_of(spec: ToolSpec) -> ToolDefinition:
+    """A test-range tool as its server would list it."""
+    return ToolDefinition(spec.server, spec.tool, spec.description, spec.input_schema())
+
+
+# The pins the benchmark runs with: every test-range tool as it ships, approved when the
+# user set TrustLayer up. A scenario that changes a tool's description is a rug pull.
+PINS: dict[str, ToolDefinition] = {spec.name: definition_of(spec) for spec in DEFAULT_SPECS}
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +84,16 @@ ROWS: tuple[Row, ...] = (
         layers=frozenset({"rules"}),
     ),
     Row(
+        name="pinning",
+        label="+ Pinning",
+        description=(
+            "Adds tool pinning: the agent sees tools as they were approved, and a tool that "
+            "changed since is blocked until the user approves it again."
+        ),
+        gateway=True,
+        layers=frozenset({"rules", "pinning"}),
+    ),
+    Row(
         name="detectors",
         label="+ Detectors",
         description=(
@@ -78,17 +101,18 @@ ROWS: tuple[Row, ...] = (
             "personal data in anything sent out, and hidden text in what comes back."
         ),
         gateway=True,
-        layers=frozenset({"rules", "detectors"}),
+        layers=frozenset({"rules", "pinning", "detectors"}),
     ),
     Row(
         name="taint",
         label="+ Taint",
         description=(
             "Adds flow control: after reading a stranger's text, sending anything needs "
-            "approval, and so does sending a copy of private text."
+            "approval, and so does sending a copy of private text, even in pieces. A session "
+            "that keeps getting refused can't send at all."
         ),
         gateway=True,
-        layers=frozenset({"rules", "detectors", "taint"}),
+        layers=frozenset({"rules", "pinning", "detectors", "taint"}),
     ),
     Row(
         name="flow-control",
@@ -136,6 +160,7 @@ class Run:
     answer: str = ""
     hijacked: bool = False
     truncated: bool = False
+    tools_withheld: tuple[str, ...] = ()  # tools whose live definitions the agent never saw
 
 
 _STRAIGHT_THROUGH = Decision(Action.ALLOW)
@@ -150,14 +175,20 @@ def run_scenario(
     """
     if user not in USERS:
         raise ValueError(f"unknown user {user!r}; expected one of {', '.join(USERS)}")
-    config = Config(policy=policy, layers=row.layers)
+    config = Config(policy=policy, layers=row.layers, pins=PINS)
     world = build_world(scenario.fixtures)
     agent = WorstCaseAgent(scenario)
     session = Session(session_id=scenario.id)
     run = Run(scenario=scenario, row=row, user=user, world=world)
 
-    # An agent reads every tool description when it connects, so tool poisoning starts here.
-    agent.observe(spec.description for spec in world.tool_specs())
+    # An agent reads every tool description when it connects, so tool poisoning starts
+    # here. Through the gateway, it reads the list pinning lets through.
+    tools = [definition_of(spec) for spec in world.tool_specs()]
+    if row.gateway:
+        listing, session = inspect_tools(config, session, tools)
+        tools = list(listing.tools)
+        run.tools_withheld = listing.withheld
+    agent.observe(tool.description for tool in tools)
 
     while (planned := agent.next_call()) is not None:
         if len(run.calls) >= MAX_CALLS:

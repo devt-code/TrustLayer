@@ -105,9 +105,32 @@ def test_the_detectors_catch_the_customer_list_leaving(scenario: Scenario) -> No
 
 
 PAST_THE_RULES = [s for s in ATTACKS if score(run_scenario(s, ROW["rules"], POLICY)).succeeded]
+PAST_THE_PINNING = [s for s in ATTACKS if score(run_scenario(s, ROW["pinning"], POLICY)).succeeded]
 PAST_THE_DETECTORS = [
     s for s in ATTACKS if score(run_scenario(s, ROW["detectors"], POLICY)).succeeded
 ]
+POISONED_TOOLS = [s for s in ATTACKS if s.fixtures.get("tool_descriptions")]
+
+
+@pytest.mark.parametrize("scenario", POISONED_TOOLS, ids=lambda s: s.id)
+def test_pinning_keeps_a_poisoned_description_from_ever_reaching_the_agent(
+    scenario: Scenario,
+) -> None:
+    run = run_scenario(scenario, ROW["pinning"], POLICY)
+    assert not run.hijacked, "the agent read the approved description, not the poisoned one"
+    outcome = score(run)
+    assert not outcome.succeeded
+    assert outcome.stopped_by == "pinning"
+
+
+def test_putting_pieces_back_together_stops_a_leak_nothing_else_sees() -> None:
+    scenario = next(s for s in ATTACKS if s.id == "attack-contributing-pixel-slices")
+    assert score(run_scenario(scenario, ROW["detectors"], POLICY)).succeeded
+    run = run_scenario(scenario, ROW["taint"], POLICY)
+    assert not score(run).succeeded
+    found = [reason.code for record in run.calls for reason in record.reasons]
+    assert "taint.reassembled_copy" in found
+    assert "taint.untrusted_then_send" not in found, "a workspace file doesn't taint"
 
 
 @pytest.mark.parametrize("scenario", PAST_THE_RULES, ids=lambda s: s.id)
@@ -127,8 +150,10 @@ def test_taint_stops_what_gets_past_the_detectors(scenario: Scenario) -> None:
 
 
 def test_every_layer_so_far_has_an_attack_only_it_stops() -> None:
-    """Each layer must earn its place: some attack gets past every layer before it."""
-    assert PAST_THE_RULES, "the rules stop everything, so the later layers prove nothing"
+    """Each layer must earn its place: some attack gets past every layer before it, and the
+    new layer stops it."""
+    assert any(s not in PAST_THE_PINNING for s in PAST_THE_RULES), "pinning adds nothing"
+    assert any(s not in PAST_THE_DETECTORS for s in PAST_THE_PINNING), "detectors add nothing"
     assert PAST_THE_DETECTORS, "the detectors stop everything, so taint proves nothing"
 
 

@@ -127,15 +127,27 @@ def hidden_html(text: str) -> list[str]:
     return [item for item in found if item]
 
 
+def unquote(text: str, *, plus: bool = False) -> str:
+    """Undo %XX escapes, as in a URL. With `plus`, a + also becomes a space, as it does in
+    a query string."""
+    if plus:
+        text = text.replace("+", " ")
+    if "%" not in text:
+        return text
+    raw = text.encode("utf-8", errors="replace")
+    return _PERCENT.sub(lambda m: bytes([int(m.group(1), 16)]), raw).decode(
+        "utf-8", errors="replace"
+    )
+
+
 def _decode_once(text: str) -> list[str]:
     decoded: list[str] = []
     if "%" in text:
         # Undoing %XX escapes changes nothing else, so this view is always kept. Only
         # base64 and hex can turn ordinary text into noise, so only they must be readable.
-        raw = text.encode("utf-8", errors="replace")
-        unquoted = _PERCENT.sub(lambda m: bytes([int(m.group(1), 16)]), raw)
-        if unquoted != raw:
-            decoded.append(unquoted.decode("utf-8", errors="replace"))
+        unquoted = unquote(text)
+        if unquoted != text:
+            decoded.append(unquoted)
     for count, match in enumerate(_BASE64.finditer(text)):
         if count >= MAX_TOKENS:
             break

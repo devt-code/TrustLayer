@@ -131,14 +131,17 @@ def test_what_has_already_left_is_added_up() -> None:
 
 
 def test_only_what_actually_leaves_counts_as_sent() -> None:
+    other = "Release 2.4 ships on 14 December with faster checkout, gift cards and dark mode."
     agent = Agent()
     agent.call("files.read_file", result=NOTES, path="notes/plan.md")
     agent.call("mail.send_email", to="x@y.example", body=NOTES)
     agent.answer(approved=False)
     assert agent.session.sent == frozenset()
-    agent.call("mail.send_email", to="x@y.example", body=NOTES)
+    # Sending the refused notes again would be blocked as a retry, so send another file.
+    agent.call("files.read_file", result=other, path="notes/release.md")
+    agent.call("mail.send_email", to="x@y.example", body=other)
     agent.answer(approved=True)
-    assert agent.session.sent == agent.session.private_texts[0].fingerprints
+    assert agent.session.sent == agent.session.private_texts[1].fingerprints
 
 
 def test_a_blocked_copy_never_counts_as_sent() -> None:

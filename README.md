@@ -4,12 +4,13 @@ TrustLayer is an open-source security gateway for AI agents. It sits between an 
 
 It assumes the agent will sometimes be fooled by a prompt injection. Its main job is making sure a fooled agent can't send data out or do damage.
 
-**Status: deterministic defenses, in progress.** Three layers are in:
+**Status: deterministic defenses, in progress.** All four deterministic layers are in, each as its own row in the results:
 - **Rules**: a YAML policy that protects secret files, blocks known request-catching services and asks before destructive actions.
+- **Pinning**: the agent sees each tool as the user approved it. A tool whose definition changes is blocked until it's approved again, and a new tool whose description gives the agent orders is held back.
 - **Detectors**: they read the data itself, catching secrets, random-looking tokens and personal data on the way out, even when encoded. They also label tool results and clean hidden text out of them.
-- **Taint and provenance**: once the session has read text a stranger can write, anything it sends needs approval. Private text is fingerprinted, so a copy of it on the way out needs approval too, even in pieces or encoded.
+- **Taint, provenance and session rules**: once the session has read text a stranger can write, anything it sends needs approval. Private text is fingerprinted, so a copy of it on the way out needs approval too, even encoded or sent in pieces. Data the user refused stays refused, and a session that keeps getting refused can't send at all.
 
-Pinning and session rules come next, each as its own row in the results. See the [roadmap](docs/PLAN.md#11-roadmap).
+Next: promises P1–P8 as tests in CI, more scenarios, and a replay viewer. See the [roadmap](docs/PLAN.md#11-roadmap).
 
 **Results:** https://devt-code.github.io/TrustLayer/
 

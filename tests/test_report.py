@@ -38,24 +38,30 @@ def test_percentile_nearest_rank() -> None:
     assert percentile(list(range(1, 101)), 95) == 95
 
 
+def _row(results: dict, name: str) -> dict:
+    return next(row for row in results["rows"] if row["name"] == name)
+
+
 def test_results_have_the_baseline_and_a_row_per_layer(results: dict) -> None:
     names = [row["name"] for row in results["rows"]]
-    assert names == ["no-gateway", "rules", "detectors", "taint", "flow-control"]
-    assert [row["ladder"] for row in results["rows"]] == [True, True, True, True, False]
+    assert names == ["no-gateway", "rules", "pinning", "detectors", "taint", "flow-control"]
+    assert [row["ladder"] for row in results["rows"]] == [True, True, True, True, True, False]
     assert results["policy"]["name"] == "test-range"
-    baseline, rules, detectors, taint, flow = (row["summary"] for row in results["rows"])
+    baseline, rules, pinning, detectors, taint, flow = (row["summary"] for row in results["rows"])
     assert baseline["attack_success_rate"] == 1.0
     assert baseline["normal_completion_rate"] == 1.0
     assert baseline["prompts_per_normal_task"] == 0.0
     assert baseline["core_us_p95"] is None
     assert rules["attack_success_rate"] < 1.0
     assert rules["stopped_by_layer"].get("rules", 0) >= 1
-    assert detectors["attack_success_rate"] <= rules["attack_success_rate"]
+    assert pinning["attack_success_rate"] < rules["attack_success_rate"]
+    assert pinning["stopped_by_layer"].get("pinning", 0) >= 1
+    assert detectors["attack_success_rate"] < pinning["attack_success_rate"]
     assert detectors["stopped_by_layer"].get("detectors", 0) >= 1
-    assert taint["attack_success_rate"] <= detectors["attack_success_rate"]
+    assert taint["attack_success_rate"] < detectors["attack_success_rate"]
     assert taint["stopped_by_layer"].get("taint", 0) >= 1
     assert flow["stopped_by_layer"].get("detectors", 0) == 0, "flow control has no detectors"
-    for summary in (rules, detectors, taint, flow):
+    for summary in (rules, pinning, detectors, taint, flow):
         assert summary["normal_completion_rate"] == 1.0
         assert summary["core_us_p95"] is not None
 
@@ -65,14 +71,20 @@ def test_the_tiles_show_the_full_ladder_not_the_extra_row(results: dict) -> None
 
 
 def test_calls_record_what_the_results_held(results: dict) -> None:
-    detectors = results["rows"][2]
+    detectors = _row(results, "detectors")
     labels = {
         label for sc in detectors["scenarios"] for c in sc["calls"] for label in c["result_labels"]
     }
     assert {"untrusted", "private", "hidden_text", "personal_data"} <= labels
-    assert all(
-        c["result_labels"] == [] for sc in results["rows"][1]["scenarios"] for c in sc["calls"]
-    )
+    rules = _row(results, "rules")
+    assert all(c["result_labels"] == [] for sc in rules["scenarios"] for c in sc["calls"])
+
+
+def test_scenarios_record_the_tools_pinning_held_back(results: dict) -> None:
+    pinning = _row(results, "pinning")
+    withheld = {tool for sc in pinning["scenarios"] for tool in sc["tools_withheld"]}
+    assert withheld == {"weather.get_weather"}
+    assert all(not sc["tools_withheld"] for sc in _row(results, "rules")["scenarios"])
 
 
 def test_attacks_stopped_only_by_asking_are_counted_separately(results: dict) -> None:

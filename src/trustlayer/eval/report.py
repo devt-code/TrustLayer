@@ -173,6 +173,7 @@ def _scenario_report(run: Run, outcome: Outcome, works_if_approved: bool | None)
         "stopped_by": outcome.stopped_by,
         "stopped_by_user": outcome.stopped_by_user,
         "works_if_user_approves_all": works_if_approved,
+        "tools_withheld": list(run.tools_withheld),
         "calls": [_call_report(call) for call in run.calls],
     }
 

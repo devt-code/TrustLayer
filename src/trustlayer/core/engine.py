@@ -13,18 +13,19 @@ A layer runs only when the config switches it on, so the eval can measure what e
 adds. A layer that breaks never lets a risky call through: a data-sending or destructive
 call is blocked, and a read goes ahead (promise P7).
 
-Built so far: rules; cleaning and detectors; taint and provenance.
+Built so far: pinning; rules; cleaning and detectors; taint, provenance and session rules.
 
-Besides the two entry points, the shell calls `record_answer` after the user answers an
-approval prompt, and `reset_taint` when the user says the session is clean again.
+Besides the two entry points, the shell calls `inspect_tools` whenever a server lists its
+tools, `record_answer` after the user answers an approval prompt, and `reset_taint` when
+the user says the session is clean again.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 
-from trustlayer.core import detectors, messages, rules, taint
+from trustlayer.core import detectors, messages, pinning, rules, taint
 from trustlayer.core.events import (
     Action,
     Decision,
@@ -32,7 +33,9 @@ from trustlayer.core.events import (
     ResultDecision,
     Session,
     ToolCall,
+    ToolDefinition,
     ToolResult,
+    ToolsDecision,
     Verdict,
     strictest,
 )
@@ -44,10 +47,12 @@ LAYERS = ("pinning", "rules", "detectors", "taint", "classifier", "judge")
 
 @dataclass(frozen=True, slots=True)
 class Config:
-    """What the core runs with: the policy, and which layers are switched on."""
+    """What the core runs with: the policy, the layers switched on, and the pins (the tool
+    definitions the user approved, by name)."""
 
     policy: Policy = EMPTY_POLICY
     layers: frozenset[str] = frozenset()
+    pins: Mapping[str, ToolDefinition] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         unknown = sorted(self.layers - set(LAYERS))
@@ -56,6 +61,10 @@ class Config:
 
 
 CallCheck = Callable[[Config, Session, ToolCall], tuple[Verdict, Session]]
+
+
+def _pinning(config: Config, session: Session, call: ToolCall) -> tuple[Verdict, Session]:
+    return pinning.check_call(config.policy, session, call), session
 
 
 def _rules(config: Config, session: Session, call: ToolCall) -> tuple[Verdict, Session]:
@@ -73,10 +82,28 @@ def _taint(config: Config, session: Session, call: ToolCall) -> tuple[Verdict, S
 # The layers built so far, in pipeline order. Each takes the config, the session and the
 # call, and returns its verdict and the session it leaves behind.
 _CALL_CHECKS: tuple[tuple[str, CallCheck], ...] = (
+    ("pinning", _pinning),
     ("rules", _rules),
     ("detectors", _detectors),
     ("taint", _taint),
 )
+
+
+def inspect_tools(
+    config: Config, session: Session, tools: Sequence[ToolDefinition]
+) -> tuple[ToolsDecision, Session]:
+    """Check a server's tool list against the pins, before the agent sees it.
+
+    Returns the definitions to show the agent, and the session with each tool's standing.
+    With pinning switched off, every tool is shown as it is.
+    """
+    if "pinning" not in config.layers:
+        return ToolsDecision(tuple(tools)), session
+    try:
+        return pinning.inspect_tools(config.policy, config.pins, session, tools)
+    except Exception:  # P7: show only approved copies, and let risky calls fail closed
+        return pinning.unchecked(config.pins, session, tools)
+
 
 _NO_LAYERS = Reason("engine", "engine.no_layers", "No checks are switched on, so every call runs.")
 _NO_FINDINGS = Reason("engine", "engine.no_findings", "No check found a reason to stop this call.")
@@ -118,13 +145,16 @@ def record_answer(
 ) -> Session:
     """Tell the core how the user answered an approval prompt for `call`.
 
-    An approved call counts as sent. With `remember`, its destinations stay approved for the
-    rest of the session, so taint stops asking about them (P2). That never stretches to
-    secrets: the detectors ask about those every time.
+    An approved call counts as sent, and a declined one as a refusal. With `remember`, its
+    destinations stay approved for the rest of the session, so taint stops asking about
+    them (P2), and a new tool stops asking too. That never stretches to secrets: the
+    detectors ask about those every time.
     """
-    if "taint" not in config.layers:
-        return session
-    return taint.record_answer(session, call, approved=approved, remember=remember)
+    if "pinning" in config.layers:
+        session = pinning.record_answer(session, call, approved=approved, remember=remember)
+    if "taint" in config.layers:
+        session = taint.record_answer(session, call, approved=approved, remember=remember)
+    return session
 
 
 def reset_taint(session: Session) -> Session:

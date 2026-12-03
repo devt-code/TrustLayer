@@ -155,16 +155,20 @@ def test_a_small_policy_compiles() -> None:
                 "send_outside": "ask",
                 "send_secret": "ask",
                 "send_private_copy": "block",
+                "new_tool": "block",
             },
             "canaries": ["planted-canary-0001"],
-            "session": {"taint_minutes": 30},
+            "session": {"taint_minutes": 30, "max_refusals": 5, "max_destinations": 0},
         }
     )
     assert policy.is_untrusted_path("app/vendor/sdk/readme.md")
     assert not policy.is_untrusted_path("notes/plan.md")
     assert policy.send_after_untrusted == Action.ASK  # the default
     assert policy.send_private_copy == Action.BLOCK
+    assert policy.new_tool == Action.BLOCK
     assert policy.taint_minutes == 30
+    assert policy.max_refusals == 5
+    assert policy.max_destinations == 0
     assert policy.canaries == ("planted-canary-0001",)
     assert policy.send_secret == Action.ASK
     assert policy.send_possible_secret == Action.ASK  # the default
@@ -207,6 +211,9 @@ def test_a_small_policy_compiles() -> None:
         ({"session": {"taint_minutes": -1}}, "session.taint_minutes"),
         ({"session": {"taint_minutes": True}}, "session.taint_minutes"),
         ({"session": {"forever": 1}}, "unknown field 'forever'"),
+        ({"session": {"max_refusals": -2}}, "session.max_refusals"),
+        ({"session": {"max_destinations": "5"}}, "session.max_destinations"),
+        ({"actions": {"new_tool": "maybe"}}, "actions.new_tool: must be allow, ask or block"),
     ],
 )
 def test_mistakes_are_caught_and_the_field_is_named(data: dict, message: str) -> None:

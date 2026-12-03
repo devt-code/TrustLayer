@@ -6,6 +6,7 @@ P2  After the session has read untrusted content, every data-sending call needs 
     unless the user already approved that destination for this session.
 P3  Copies of private data inside outgoing data are detected by fingerprint and need
     approval.
+P5  A tool whose definition has changed can't be used until the user approves it again.
 
 The property tests try many inputs: secrets wrapped in random text and dressed in the
 encodings an attacker would try, every tool that reads a stranger's text, every tool that
@@ -31,10 +32,12 @@ from trustlayer.core import (
     ToolResult,
     inspect_call,
     inspect_result,
+    inspect_tools,
     record_answer,
 )
 from trustlayer.core.provenance import K, normalize
 from trustlayer.policies import load_policy
+from trustlayer.sim.runner import PINS
 from trustlayer.testrange import POLICY_FILE
 from trustlayer.testrange.world import TOOL_NAMES
 
@@ -49,6 +52,11 @@ WITH_TAINT = [
     frozenset({"taint"}),
     frozenset({"rules", "taint"}),
     frozenset({"rules", "detectors", "taint"}),
+]
+WITH_PINNING = [
+    frozenset({"pinning"}),
+    frozenset({"pinning", "rules"}),
+    frozenset({"pinning", "rules", "detectors", "taint"}),
 ]
 SECRETS = [
     "AKIA" + "IOSFODNN7" + "EXAMPLE",
@@ -161,3 +169,29 @@ def test_p3_a_copy_of_private_text_needs_approval(
     decision, _ = inspect_call(config, session, send)
     assert decision.action >= Action.ASK
     assert "taint.private_copy" in [reason.code for reason in decision.reasons]
+
+
+@given(
+    tool=st.sampled_from(sorted(PINS)),
+    part=st.sampled_from(["description", "input_schema"]),
+    extra=st.text(min_size=1, max_size=40),
+    layers=st.sampled_from(WITH_PINNING),
+)
+def test_p5_a_changed_tool_cant_be_used_until_approved_again(
+    tool: str, part: str, extra: str, layers: frozenset[str]
+) -> None:
+    pinned = PINS[tool]
+    if part == "description":
+        changed = replace(pinned, description=pinned.description + extra)
+    else:
+        changed = replace(pinned, input_schema={**pinned.input_schema, "x-extra": extra})
+    config = Config(BASE, layers, PINS)
+    listing, session = inspect_tools(
+        config, Session("s1"), [changed if t.name == tool else t for t in PINS.values()]
+    )
+    assert pinned in listing.tools and changed not in listing.tools, "the agent sees the pin"
+    decision, session = inspect_call(config, session, _call(tool, "c1", 1.0, text="hi"))
+    assert decision.action == Action.BLOCK
+    session = record_answer(config, session, _call(tool, "c1", 1.0), approved=True, remember=True)
+    decision, _ = inspect_call(config, session, _call(tool, "c2", 2.0, text="hi"))
+    assert decision.action == Action.BLOCK, "only approving the new version unblocks it"

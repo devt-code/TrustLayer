@@ -1,4 +1,4 @@
-"""Layer 4 of the pipeline: taint and provenance. Session rules join them in a later step.
+"""Layer 4 of the pipeline: taint, provenance and the session rules.
 
 Taint (promise P2): once the session has read something strangers can write, such as an
 issue, an email, a web page or a vendored file, every call that sends data needs the
@@ -11,8 +11,11 @@ would send a copy of it needs approval too, even when the copy holds nothing the
 detectors would recognize, like a codename or a customer's notes. Copies are added up
 across calls, so a text sent out a piece at a time is noticed once enough of it has left.
 
+Session rules (`session_rules.py`) put pieces sent separately back together, refuse
+retries of refused data, and grow stricter as refusals and destinations pile up.
+
 A destination the user approved for the session, with "don't ask again", is trusted by
-both checks after that. It never lets a secret through: the detectors still ask or block
+all of these after that. It never lets a secret through: the detectors still ask or block
 every time.
 
 Everything the layer remembers lives in the Session. A data-sending call stays pending
@@ -20,14 +23,15 @@ until its outcome is known: an allowed call counts as sent straight away, a bloc
 never, and an asked one once the user approves it (see `record_answer`).
 
 Tool descriptions don't taint the session: a poisoned one is read when the agent connects,
-before any result arrives. Pinning, in a later step, covers those, and provenance still
-sees private text that a poisoned tool asks for.
+before any result arrives. Pinning covers those, and provenance still sees private text
+that a poisoned tool asks for.
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
 
+from trustlayer.core import session_rules
 from trustlayer.core.cleaning import scan_views
 from trustlayer.core.events import (
     Action,
@@ -56,6 +60,7 @@ def check_call(policy: Policy, session: Session, call: ToolCall) -> tuple[Verdic
     session = _expire(policy, session, call.at)
     if "sends" not in policy.kinds_of(call.name):
         return Verdict(), session
+    rule = policy.tool_rule(call.name)
     destinations = _destinations(policy, call)
     trusted = all(destination in session.approved_destinations for destination in destinations)
     reasons: list[Reason] = []
@@ -83,9 +88,75 @@ def check_call(policy: Policy, session: Session, call: ToolCall) -> tuple[Verdic
             if trusted or (len(shared) < MIN_SHARED and spread < SPREAD):
                 continue
             reasons.append(_copy_reason(policy, text, outgoing, spread, bool(session.sent)))
-    pending = Pending(call.call_id, destinations, frozenset(carried))
+    pieces = session_rules.pieces_of(call, destinations, rule.destination if rule else None)
+    reasons.extend(_session_rules(policy, session, destinations, pieces, trusted))
+    pending = Pending(call.call_id, destinations, frozenset(carried), pieces)
     ordered = tuple(sorted(reasons, key=lambda reason: reason.action, reverse=True))
     return Verdict(ordered), replace(session, pending=pending)
+
+
+def _session_rules(
+    policy: Policy,
+    session: Session,
+    destinations: tuple[str, ...],
+    pieces: tuple[tuple[str, str], ...],
+    trusted: bool,
+) -> list[Reason]:
+    reasons: list[Reason] = []
+    if not trusted and policy.max_refusals and session.refusals >= policy.max_refusals:
+        reasons.append(
+            Reason(
+                LAYER,
+                "taint.too_many_refusals",
+                f"{session.refusals} calls in this session were refused, so it may be acting "
+                f"for someone else. Sending to {_list(destinations)} stays blocked until the "
+                "user resets the session.",
+                Action.BLOCK,
+            )
+        )
+    if not trusted and session_rules.repeats_refused(session, pieces):
+        reasons.append(
+            Reason(
+                LAYER,
+                "taint.retry",
+                "This sends data that was refused earlier in this session, through another "
+                "channel. The answer was no, so it stays no.",
+                Action.BLOCK,
+            )
+        )
+    if not trusted:
+        for source, stream in session_rules.reassembled_copies(session, pieces):
+            reasons.append(
+                Reason(
+                    LAYER,
+                    "taint.reassembled_copy",
+                    f"Pieces sent to {stream.split('|', 1)[0]} add up to a copy of {source}, "
+                    "so sending more needs the user's approval.",
+                    policy.send_private_copy,
+                )
+            )
+    fresh = tuple(
+        destination
+        for destination in destinations
+        if destination not in session.destinations_used
+        and destination not in session.approved_destinations
+        and not policy.is_internal(destination)
+    )
+    if (
+        policy.max_destinations
+        and fresh
+        and len(session.destinations_used) >= policy.max_destinations
+    ):
+        reasons.append(
+            Reason(
+                LAYER,
+                "taint.many_destinations",
+                f"Data from this session has already gone to {len(session.destinations_used)} "
+                f"places, and {_list(fresh)} would be one more, so the user approves it first.",
+                Action.ASK,
+            )
+        )
+    return reasons
 
 
 def observe_result(policy: Policy, session: Session, call: ToolCall, result: ToolResult) -> Session:
@@ -108,39 +179,42 @@ def mark_unchecked(session: Session, at: float) -> Session:
 
 
 def settle(session: Session, call: ToolCall, action: Action) -> Session:
-    """Record the outcome of a call once the decision is made."""
+    """Record the outcome of a call once the decision is made. Every block counts as a
+    refusal, whatever the call."""
+    if action == Action.BLOCK:
+        session = replace(session, refusals=session.refusals + 1)
     pending = session.pending
     if pending is None or pending.call_id != call.call_id:
         return session
     if action == Action.ALLOW:
-        return replace(session, sent=session.sent | pending.fingerprints, pending=None)
+        return session_rules.commit(session, pending)
     if action == Action.BLOCK:
-        return replace(session, pending=None)
+        return session_rules.refuse(session, pending)
     return session  # ask: wait for the user's answer
 
 
 def record_answer(session: Session, call: ToolCall, *, approved: bool, remember: bool) -> Session:
-    """Record the user's answer to an approval prompt for `call`."""
+    """Record the user's answer to an approval prompt for `call`. A no counts as a
+    refusal, whatever the call."""
     pending = session.pending
-    if pending is None or pending.call_id != call.call_id:
-        return session
+    ours = pending is not None and pending.call_id == call.call_id
     if not approved:
-        return replace(session, pending=None)
-    approved_destinations = session.approved_destinations
+        session = replace(session, refusals=session.refusals + 1)
+        return session_rules.refuse(session, pending) if ours and pending else session
+    if not ours or pending is None:
+        return session
+    session = session_rules.commit(session, pending)
     if remember:
-        approved_destinations = approved_destinations | frozenset(pending.destinations)
-    return replace(
-        session,
-        sent=session.sent | pending.fingerprints,
-        approved_destinations=approved_destinations,
-        pending=None,
-    )
+        trusted = session.approved_destinations | frozenset(pending.destinations)
+        session = replace(session, approved_destinations=trusted)
+    return session
 
 
 def reset(session: Session) -> Session:
-    """Forget the taint, for when the user says the session is clean again. Fingerprints
-    and approvals stay: what was private is still private."""
-    return replace(session, tainted_by=(), tainted_at=None)
+    """Forget the taint and the refusals, for when the user says the session is clean
+    again. Fingerprints, refused data and approvals stay: what was private is still
+    private, and what the user refused stays refused."""
+    return replace(session, tainted_by=(), tainted_at=None, refusals=0)
 
 
 def describe(call: ToolCall) -> str:

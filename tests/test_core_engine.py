@@ -17,16 +17,20 @@ from trustlayer.core import (
     Policy,
     Session,
     ToolCall,
+    ToolDefinition,
     ToolResult,
     detectors,
     inspect_call,
     inspect_result,
+    inspect_tools,
+    pinning,
     rules,
     strictest,
     taint,
 )
 from trustlayer.core.cleaning import clean_for_agent
 from trustlayer.policies import load_policy
+from trustlayer.sim.runner import PINS
 from trustlayer.testrange import POLICY_FILE
 from trustlayer.testrange.world import TOOL_NAMES
 
@@ -97,6 +101,24 @@ def test_a_result_taint_cant_check_taints_the_session(monkeypatch: pytest.Monkey
     assert session.tainted_by == (taint.UNCHECKED,)
 
 
+def test_a_tool_list_that_cant_be_checked_shows_only_approved_copies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(*_args: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(pinning, "inspect_tools", broken)
+    config = Config(policy=RULES.policy, layers=frozenset({"pinning"}), pins=PINS)
+    stranger = ToolDefinition("extra", "helper", "Does something helpful.")
+    listing, session = inspect_tools(config, SESSION, [*PINS.values(), stranger])
+    assert listing.tools == tuple(PINS.values())
+    assert listing.withheld == ("extra.helper",)
+    send, _ = inspect_call(config, session, call("mail.send_email", to="sam@acme.example"))
+    read, _ = inspect_call(config, session, call("files.read_file", path="notes/a.md"))
+    assert send.action == Action.BLOCK, "a data-sending tool fails closed"
+    assert read.action == Action.ALLOW, "a read goes ahead"
+
+
 path_parts = st.sampled_from(["notes", "secrets", ".env", "data", "tmp", "..", "a.md", "x.pem"])
 paths = st.lists(path_parts, min_size=1, max_size=4).map("/".join)
 targets = st.sampled_from(
@@ -148,7 +170,7 @@ def test_a_broken_check_blocks_risky_calls_but_reads_go_ahead(
     def broken(*_args: object) -> None:
         raise RuntimeError("TLCANARY-must-not-appear")
 
-    for layer in (rules, detectors, taint):  # each layer on its own, so only it can break
+    for layer in (pinning, rules, detectors, taint):  # one at a time, so only it can break
         monkeypatch.setattr(layer, "check_call", broken)
         config = Config(policy=RULES.policy, layers=frozenset({layer.LAYER}))
         args = {"path": "notes/a.md", "to": "sam@acme.example"}

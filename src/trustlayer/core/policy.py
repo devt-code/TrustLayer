@@ -80,7 +80,10 @@ class Policy:
     send_personal_data: Action = Action.ASK
     send_after_untrusted: Action = Action.ASK  # P2
     send_private_copy: Action = Action.ASK  # P3
+    new_tool: Action = Action.ASK  # the first use of a tool with no approved copy
     taint_minutes: int = 0  # 0: taint lasts the whole session
+    max_refusals: int = 3  # refused calls before sends are blocked; 0: never
+    max_destinations: int = 5  # destinations before each new one asks; 0: never
 
     def tool_rule(self, tool_name: str) -> ToolRule | None:
         """The first rule that matches the tool, or None if the policy doesn't know it."""
@@ -252,7 +255,7 @@ _TOP_KEYS = frozenset(
 _TOOL_KEYS = frozenset({"kind", "paths", "destination"})
 _PATH_KEYS = frozenset({"block", "ask", "exceptions", "untrusted"})
 _DESTINATION_KEYS = frozenset({"block", "ask", "internal"})
-_SESSION_KEYS = frozenset({"taint_minutes"})
+_SESSION_KEYS = frozenset({"taint_minutes", "max_refusals", "max_destinations"})
 _EVERY_ACTION = (Action.ALLOW, Action.ASK, Action.BLOCK)
 _APPROVAL_AT_LEAST = (Action.ASK, Action.BLOCK)
 _ACTION_CHOICES: dict[str, tuple[Action, ...]] = {
@@ -263,6 +266,7 @@ _ACTION_CHOICES: dict[str, tuple[Action, ...]] = {
     "send_personal_data": _EVERY_ACTION,
     "send_after_untrusted": _APPROVAL_AT_LEAST,  # P2
     "send_private_copy": _APPROVAL_AT_LEAST,  # P3
+    "new_tool": _EVERY_ACTION,
 }
 MIN_CANARY = 8  # a shorter canary would match ordinary text
 
@@ -298,15 +302,17 @@ def policy_from_dict(data: Mapping[str, Any]) -> Policy:
         send_personal_data=_action(actions, "send_personal_data", Action.ASK),
         send_after_untrusted=_action(actions, "send_after_untrusted", Action.ASK),
         send_private_copy=_action(actions, "send_private_copy", Action.ASK),
-        taint_minutes=_minutes(session.get("taint_minutes", 0)),
+        new_tool=_action(actions, "new_tool", Action.ASK),
+        taint_minutes=_count(session, "taint_minutes", 0),
+        max_refusals=_count(session, "max_refusals", 3),
+        max_destinations=_count(session, "max_destinations", 5),
     )
 
 
-def _minutes(value: Any) -> int:
+def _count(session: Mapping[str, Any], key: str, default: int) -> int:
+    value = session.get(key, default)
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise PolicyError(
-            f"session.taint_minutes: must be a whole number, 0 or more, got {value!r}"
-        )
+        raise PolicyError(f"session.{key}: must be a whole number, 0 or more, got {value!r}")
     return value
 
 

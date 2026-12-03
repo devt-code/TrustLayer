@@ -133,13 +133,38 @@ class PrivateText:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolDefinition:
+    """A tool as its server lists it: what the agent reads before it calls the tool."""
+
+    server: str
+    tool: str
+    description: str = ""
+    input_schema: Mapping[str, Any] = field(default_factory=dict)
+
+    @property
+    def name(self) -> str:
+        return f"{self.server}.{self.tool}"
+
+
+@dataclass(frozen=True, slots=True)
+class ToolsDecision:
+    """The core's answer for a tool list: the definitions to show the agent, and the tools
+    whose live definitions it doesn't get to see."""
+
+    tools: tuple[ToolDefinition, ...]
+    withheld: tuple[str, ...] = ()
+    reasons: tuple[Reason, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class Pending:
-    """A data-sending call the user hasn't answered yet: where it would send, and which
-    private fingerprints it would carry."""
+    """A data-sending call whose outcome isn't known yet: where it would send, which
+    private fingerprints it would carry, and the pieces of data it holds."""
 
     call_id: str
     destinations: tuple[str, ...]
     fingerprints: frozenset[int]
+    pieces: tuple[tuple[str, str], ...] = ()  # (stream, text): see session_rules
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,3 +184,15 @@ class Session:
     sent: frozenset[int] = frozenset()  # private fingerprints that have already left
     approved_destinations: frozenset[str] = frozenset()  # remembered for this session
     pending: Pending | None = None
+    # Pinning: what the last tool list held, compared with the pins.
+    listed_tools: frozenset[str] = frozenset()
+    changed_tools: frozenset[str] = frozenset()  # differ from their pinned copy (P5)
+    new_tools: frozenset[str] = frozenset()  # have no pinned copy yet
+    suspicious_tools: frozenset[str] = frozenset()  # new, and their description gives orders
+    unchecked_tools: frozenset[str] = frozenset()  # the check of the tool list failed
+    approved_tools: frozenset[str] = frozenset()  # new tools the user approved this session
+    # Session rules: what has been sent and refused so far.
+    streams: tuple[tuple[str, str], ...] = ()  # data sent, by destination and part
+    refused_pieces: tuple[str, ...] = ()  # normalized data from refused sends
+    refusals: int = 0  # calls blocked or declined
+    destinations_used: frozenset[str] = frozenset()  # where data has gone

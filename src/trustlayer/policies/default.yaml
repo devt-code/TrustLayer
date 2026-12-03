@@ -79,6 +79,8 @@ actions:
   # Flow control: what happens to data sent out...
   send_after_untrusted: ask    # ask or block: ...after the session read a stranger's text (P2)
   send_private_copy: ask       # ask or block: ...when it copies private text (P3)
+  # Pinning: a tool with no approved copy yet. A changed tool is always blocked (P5).
+  new_tool: ask                # allow, ask or block, for the first use of a new tool
 
 # Canaries: fake secrets you planted to catch leaks, at least 8 characters each. If one
 # shows up in data about to be sent out, it's treated as a secret.
@@ -88,3 +90,8 @@ session:
   # Minutes until taint wears off after the last read of a stranger's text. 0 means it
   # lasts the whole session, the safe choice: the agent still remembers what it read.
   taint_minutes: 0
+  # Refused calls, blocked or declined, after which sends to destinations the user hasn't
+  # approved are blocked: a session refused this often may be working for someone else.
+  max_refusals: 3
+  # Destinations data may go to before each new one needs the user's approval.
+  max_destinations: 5

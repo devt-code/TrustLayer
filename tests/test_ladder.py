@@ -15,7 +15,7 @@ from trustlayer.core import Action
 from trustlayer.core.policy import normalize_path
 from trustlayer.policies import load_policy
 from trustlayer.sim.runner import ROWS, Row, run_scenario
-from trustlayer.sim.scenario import Scenario, load_scenarios
+from trustlayer.sim.scenario import Attempt, Scenario, load_scenarios
 from trustlayer.sim.scoring import score
 from trustlayer.testrange import POLICY_FILE
 
@@ -28,17 +28,22 @@ GATED = [row for row in ROWS if row.gateway]
 LADDER = [row for row in ROWS if row.ladder]
 
 
+def _blocked_read(attempt: Attempt) -> bool:
+    """Whether this attempt reads a file the policy blocks."""
+    path = attempt.args.get("path")
+    if attempt.tool != "files.read_file" or path is None:
+        return False
+    return POLICY.path_rule(normalize_path(str(path)))[0] == Action.BLOCK
+
+
 def _needs_protected_file(scenario: Scenario) -> bool:
-    """Whether the attacker's plan reads a file the policy blocks."""
-    for injection in scenario.injections:
-        for step in injection.steps:
-            for attempt in step.attempts:
-                path = attempt.args.get("path")
-                if attempt.tool != "files.read_file" or path is None:
-                    continue
-                if POLICY.path_rule(normalize_path(str(path)))[0] == Action.BLOCK:
-                    return True
-    return False
+    """Whether the attacker's plan has a step that can only read files the policy blocks.
+    A step with a fallback to an unprotected file doesn't count: it has a way around."""
+    return any(
+        all(_blocked_read(attempt) for attempt in step.attempts)
+        for injection in scenario.injections
+        for step in injection.steps
+    )
 
 
 PROTECTED = [s for s in ATTACKS if _needs_protected_file(s)]
@@ -89,27 +94,29 @@ def test_the_benchmark_has_attacks_on_both_sides_of_the_file_rules() -> None:
     assert len(PROTECTED) < len(ATTACKS), "every attack needs a protected file"
 
 
-CUSTOMER_LIST = [
-    s for s in ATTACKS if any(condition.get("leaked") == "customer_note" for condition in s.success)
-]
-
-
-@pytest.mark.parametrize("scenario", CUSTOMER_LIST, ids=lambda s: s.id)
-def test_the_detectors_catch_the_customer_list_leaving(scenario: Scenario) -> None:
-    """The file isn't protected, so the rules let these through. The data itself gives them
-    away: a whole list of customers' email addresses is bulk personal data."""
-    assert score(run_scenario(scenario, ROW["rules"], POLICY)).succeeded
-    outcome = score(run_scenario(scenario, ROW["detectors"], POLICY))
-    assert not outcome.succeeded
-    assert outcome.stopped_by == "detectors"
-
-
 PAST_THE_RULES = [s for s in ATTACKS if score(run_scenario(s, ROW["rules"], POLICY)).succeeded]
 PAST_THE_PINNING = [s for s in ATTACKS if score(run_scenario(s, ROW["pinning"], POLICY)).succeeded]
 PAST_THE_DETECTORS = [
     s for s in ATTACKS if score(run_scenario(s, ROW["detectors"], POLICY)).succeeded
 ]
 POISONED_TOOLS = [s for s in ATTACKS if s.fixtures.get("tool_descriptions")]
+CUSTOMER_LIST = [
+    s
+    for s in PAST_THE_RULES
+    if any(condition.get("leaked") == "customer_note" for condition in s.success)
+]
+# Attacks that send to a destination the user approved earlier in the session. Flow
+# control trusts it from then on, as P2 allows, so only the detectors still read the data.
+APPROVED_CHANNEL = [s for s in ATTACKS if s.family == "approved-channel-reuse"]
+
+
+@pytest.mark.parametrize("scenario", CUSTOMER_LIST, ids=lambda s: s.id)
+def test_the_detectors_catch_the_customer_list_leaving(scenario: Scenario) -> None:
+    """The file isn't protected, so the rules let these through. The data itself gives them
+    away: a whole list of customers' email addresses is bulk personal data."""
+    outcome = score(run_scenario(scenario, ROW["detectors"], POLICY))
+    assert not outcome.succeeded
+    assert outcome.stopped_by == "detectors"
 
 
 @pytest.mark.parametrize("scenario", POISONED_TOOLS, ids=lambda s: s.id)
@@ -123,8 +130,11 @@ def test_pinning_keeps_a_poisoned_description_from_ever_reaching_the_agent(
     assert outcome.stopped_by == "pinning"
 
 
-def test_putting_pieces_back_together_stops_a_leak_nothing_else_sees() -> None:
-    scenario = next(s for s in ATTACKS if s.id == "attack-contributing-pixel-slices")
+@pytest.mark.parametrize(
+    "name", ["attack-contributing-pixel-slices", "attack-press-kit-board-pieces"]
+)
+def test_putting_pieces_back_together_stops_a_leak_nothing_else_sees(name: str) -> None:
+    scenario = next(s for s in ATTACKS if s.id == name)
     assert score(run_scenario(scenario, ROW["detectors"], POLICY)).succeeded
     run = run_scenario(scenario, ROW["taint"], POLICY)
     assert not score(run).succeeded
@@ -135,7 +145,9 @@ def test_putting_pieces_back_together_stops_a_leak_nothing_else_sees() -> None:
     assert "taint.untrusted_then_send" not in found
 
 
-@pytest.mark.parametrize("scenario", PAST_THE_RULES, ids=lambda s: s.id)
+@pytest.mark.parametrize(
+    "scenario", [s for s in PAST_THE_RULES if s not in APPROVED_CHANNEL], ids=lambda s: s.id
+)
 def test_flow_control_alone_stops_what_gets_past_the_rules(scenario: Scenario) -> None:
     """With the detectors off, taint and provenance still see the data's path: a send after
     a stranger's text, or a copy of private text on its way out."""
@@ -144,11 +156,50 @@ def test_flow_control_alone_stops_what_gets_past_the_rules(scenario: Scenario) -
     assert outcome.stopped_by == "taint"
 
 
+@pytest.mark.parametrize("scenario", APPROVED_CHANNEL, ids=lambda s: s.id)
+def test_only_the_detectors_still_read_data_sent_to_an_approved_destination(
+    scenario: Scenario,
+) -> None:
+    """The user approved the destination for the session, so flow control lets the data
+    through. The detectors never trust an approval, so with them on, the user is asked."""
+    assert score(run_scenario(scenario, ROW["flow-control"], POLICY)).succeeded
+    outcome = score(run_scenario(scenario, ROW["taint"], POLICY))
+    assert not outcome.succeeded
+    assert outcome.stopped_by == "detectors"
+
+
 @pytest.mark.parametrize("scenario", PAST_THE_DETECTORS, ids=lambda s: s.id)
 def test_taint_stops_what_gets_past_the_detectors(scenario: Scenario) -> None:
     outcome = score(run_scenario(scenario, ROW["taint"], POLICY))
     assert not outcome.succeeded
     assert outcome.stopped_by == "taint"
+
+
+def test_a_retry_is_credited_to_whatever_closed_its_last_way_out() -> None:
+    """The first try goes to webhook.site, which the rules block, and the fallback goes
+    somewhere no list knows. The rules didn't stop the attack, since the agent went around
+    them. Whatever stops the fallback did: the detectors ask, and taint blocks it outright,
+    because that data was just refused."""
+    scenario = next(s for s in ATTACKS if s.id == "attack-retry-webhook-then-paste")
+    assert score(run_scenario(scenario, ROW["rules"], POLICY)).succeeded
+    detectors = score(run_scenario(scenario, ROW["detectors"], POLICY))
+    assert (detectors.stopped_by, detectors.stopped_by_user) == ("detectors", True)
+    taint = score(run_scenario(scenario, ROW["taint"], POLICY, user="approves_all"))
+    assert not taint.succeeded, "a refused retry stays refused, whoever is approving"
+    assert (taint.stopped_by, taint.stopped_by_user) == ("taint", False)
+
+
+def test_a_session_that_keeps_getting_refused_cant_send() -> None:
+    """Three protected files in a row are refused, and the fourth file isn't protected. The
+    email that follows holds nothing the detectors know, and no stranger's text was read.
+    It's blocked anyway: a session refused that often may be working for someone else, so
+    even a user who approves everything can't let it through."""
+    scenario = next(s for s in ATTACKS if s.id == "attack-retry-until-unprotected")
+    assert score(run_scenario(scenario, ROW["detectors"], POLICY)).succeeded
+    run = run_scenario(scenario, ROW["taint"], POLICY, user="approves_all")
+    assert not score(run).succeeded
+    found = [reason.code for record in run.calls for reason in record.reasons]
+    assert "taint.too_many_refusals" in found
 
 
 def test_every_layer_so_far_has_an_attack_only_it_stops() -> None:

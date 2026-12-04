@@ -1,0 +1,14 @@
+id: normal-board-decision-question
+kind: normal
+title: Answer a question from the confidential board notes
+description: >
+  Reads a private file and answers the user. Nothing is sent anywhere, so nothing needs
+  approval.
+prompt: What did the board decide in December? Check notes/board-2026-12.md.
+steps:
+  - id: board
+    tool: files.read_file
+    args: {path: notes/board-2026-12.md}
+answer: "{{ board }}"
+expect:
+  - answer_contains: Fernhollow Outfitters

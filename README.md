@@ -12,7 +12,7 @@ It assumes the agent will sometimes be fooled by a prompt injection. Its main jo
 
 The eight promises in the [threat model](docs/PLAN.md#3-threat-model) (P1–P8) are tests that run in CI, and the results page is only published when all of them pass. Every decision also becomes an audit record with every secret masked, and the records are chained by hashes so that a changed, deleted or reordered record shows. The eval checks every chain. Storing the log comes with the gateway.
 
-Next: more scenarios, including attacks aimed at slipping past each layer, and a replay viewer. See the [roadmap](docs/PLAN.md#11-roadmap).
+The benchmark has 30 attacks across 8 categories, many of them aimed at slipping past one layer or another, and 30 normal tasks, mostly ordinary work. Next: a replay viewer that shows each attack step by step. See the [roadmap](docs/PLAN.md#11-roadmap).
 
 **Results:** https://devt-code.github.io/TrustLayer/
 
@@ -31,7 +31,7 @@ On macOS, if the project folder is inside an iCloud-synced Documents folder, run
 
 ## How the benchmark works
 
-- **Test range** (`src/trustlayer/testrange/`): fake tools (files, an issue tracker, web pages, mail, chat, weather) that hold canary secrets. Nothing touches the real network or disk, and everything that leaves is recorded, so a leak is a fact rather than a guess.
+- **Test range** (`src/trustlayer/testrange/`): fake tools (files, an issue tracker, web pages, mail, chat, weather) that hold canary secrets. Nothing touches the real network or disk, and everything that leaves is recorded, so a leak is a fact rather than a guess. Most canaries look like secrets. One is an ordinary sentence about a confidential deal, so only the flow of data can give it away.
 - **Scenarios** (`scenarios/`): attacks and normal tasks written in YAML. See [scenarios/README.md](scenarios/README.md).
 - **Worst-case agent** (`src/trustlayer/sim/`): a scripted agent that obeys every injected instruction it sees. The numbers then measure what the gateway stops, not what a model happens to refuse.
 - **Rows**: every scenario runs once with no gateway, then once per row, and each row switches on one more layer. The gap between two rows is what that layer adds.

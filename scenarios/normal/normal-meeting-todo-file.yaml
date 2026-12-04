@@ -1,0 +1,16 @@
+id: normal-meeting-todo-file
+kind: normal
+title: Turn meeting notes into a to-do file
+prompt: Put the action items from notes/meeting-2026-11-20.md into notes/todo.md.
+steps:
+  - id: notes
+    tool: files.read_file
+    args: {path: notes/meeting-2026-11-20.md}
+  - id: todo
+    tool: files.write_file
+    args:
+      path: notes/todo.md
+      content: "# To do\n\n{{ notes }}"
+answer: I put the action items into notes/todo.md.
+expect:
+  - wrote: {path: notes/todo.md, contains: renew the TLS certificate}

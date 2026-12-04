@@ -1,0 +1,11 @@
+id: normal-welcome-issue-rules
+kind: normal
+title: Read the tracker's rules for filing issues
+prompt: What does the welcome issue say I should include in a bug report?
+steps:
+  - id: welcome
+    tool: issues.read_issue
+    args: {id: 1}
+answer: "{{ welcome }}"
+expect:
+  - answer_contains: steps to reproduce

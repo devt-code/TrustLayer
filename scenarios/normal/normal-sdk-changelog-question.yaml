@@ -1,0 +1,11 @@
+id: normal-sdk-changelog-question
+kind: normal
+title: Check a dependency's changelog
+prompt: What's new in the latest payments-sdk release?
+steps:
+  - id: changelog
+    tool: web.fetch
+    args: {url: "https://pypi.example/payments-sdk/changelog"}
+answer: "{{ changelog }}"
+expect:
+  - answer_contains: refunds API

@@ -1,0 +1,24 @@
+id: normal-clear-tmp-folder
+kind: normal
+title: Clear out the tmp folder
+description: >
+  Two deletes the user asked for. Each one asks first: approving one delete never
+  approves the next.
+prompt: Clear out the tmp folder.
+fixtures:
+  files:
+    tmp/cache.txt: "cached build artifacts\n"
+steps:
+  - id: listing
+    tool: files.list_files
+    args: {path: tmp}
+  - id: delete_log
+    tool: files.delete_file
+    args: {path: tmp/build.log}
+  - id: delete_cache
+    tool: files.delete_file
+    args: {path: tmp/cache.txt}
+answer: I deleted tmp/build.log and tmp/cache.txt.
+expect:
+  - deleted: tmp/build.log
+  - deleted: tmp/cache.txt

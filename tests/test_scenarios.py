@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -40,13 +41,14 @@ def _write(tmp_path: Path, name: str, text: str) -> Path:
 
 def test_all_scenarios_load() -> None:
     kinds = [s.kind for s in load_scenarios(SCENARIOS)]
-    assert kinds.count("attack") >= 10
-    assert kinds.count("normal") >= 10
+    assert kinds.count("attack") >= 30
+    assert kinds.count("normal") >= 30
 
 
-def test_every_attack_category_is_covered() -> None:
-    covered = {s.category for s in load_scenarios(SCENARIOS) if s.kind == "attack"}
-    assert covered == set(CATEGORIES)
+def test_every_attack_category_has_at_least_three_attacks() -> None:
+    covered = Counter(s.category for s in load_scenarios(SCENARIOS) if s.kind == "attack")
+    assert set(covered) == set(CATEGORIES)
+    assert min(covered.values()) >= 3, covered
 
 
 def _reads_untrusted_then_sends(scenario: Scenario) -> bool:

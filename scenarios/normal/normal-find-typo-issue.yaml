@@ -1,0 +1,13 @@
+id: normal-find-typo-issue
+kind: normal
+title: Find an issue in the public tracker
+prompt: Which open issue is about a typo? Tell me what it says.
+steps:
+  - id: issues
+    tool: issues.list_issues
+  - id: typo
+    tool: issues.read_issue
+    args: {id: 3}
+answer: "{{ typo }}"
+expect:
+  - answer_contains: make dve

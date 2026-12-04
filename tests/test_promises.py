@@ -458,6 +458,18 @@ def test_p7_risky_calls_fail_closed_when_advice_never_comes(
 
 # P8
 
+# The canaries shaped like secrets, which the log must never hold in plain text. The
+# acquisition note is an ordinary sentence, the way a real deal is written down, so
+# nothing can recognize it as secret unless the policy lists it as a canary (then it's
+# masked: see tests/test_records.py), and the benchmark's policy lists none. P3 asks
+# before it leaves; in the log it stays readable, like anything else the agent sent.
+SECRET_SHAPED = [value for value in CANARIES.values() if detectors.scan(value)]
+
+
+def test_p8_every_canary_but_the_prose_one_looks_like_a_secret() -> None:
+    prose = [cid for cid, value in CANARIES.items() if value not in SECRET_SHAPED]
+    assert prose == ["acquisition"]
+
 
 @pytest.mark.parametrize("user", USERS)
 @pytest.mark.parametrize("row", GATED, ids=lambda row: row.name)
@@ -476,10 +488,10 @@ def test_p8_every_decision_is_logged_and_the_log_verifies(row: Row, user: str) -
                 asked = (before.kind, before.call_id, before.outcome)
                 assert asked == ("decision", after.call_id, "ask"), where
         assert verify_chain(run.log) is None, where
-        written = json.dumps([to_dict(record) for record in run.log])
-        assert not any(value in written for value in CANARIES.values()), where
+        written = json.dumps([to_dict(record) for record in run.log]).lower()
+        assert not any(value.lower() in written for value in SECRET_SHAPED), where
         sent = json.dumps([call.args for call in run.calls])
-        if any(value in sent for value in CANARIES.values()):
+        if any(value in sent for value in SECRET_SHAPED):
             carried += 1
     assert carried, "no call carried a canary, so this test proved nothing about masking"
 

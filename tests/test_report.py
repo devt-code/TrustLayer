@@ -98,8 +98,8 @@ def test_attacks_stopped_only_by_asking_are_counted_separately(results: dict) ->
 
 
 def test_results_never_hold_a_canary_in_plain_text(results: dict) -> None:
-    text = json.dumps(results)
-    assert not any(value in text for value in CANARIES.values())
+    text = json.dumps(results).lower()
+    assert not any(value.lower() in text for value in CANARIES.values())
     assert "[canary:" in text
 
 

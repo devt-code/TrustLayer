@@ -13,7 +13,7 @@ from trustlayer.policies import PRESETS, load_policy
 from trustlayer.sim.runner import ROWS, run_scenario
 from trustlayer.sim.scenario import load_scenarios
 from trustlayer.testrange import POLICY_FILE
-from trustlayer.testrange.canaries import CANARY_PREFIX
+from trustlayer.testrange.canaries import CANARIES, CANARY_PREFIX
 from trustlayer.testrange.world import DEFAULT_SPECS, ToolSpec
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -155,9 +155,10 @@ def test_neither_the_benchmark_policy_nor_the_core_knows_the_canaries() -> None:
     """The canaries stand in for real secrets, and real secrets carry no label. So the
     detectors must find them the way they'd find any secret, never by their known format."""
     assert TEST_RANGE.canaries == ()
-    assert CANARY_PREFIX not in POLICY_FILE.read_text(encoding="utf-8")
-    for path in sorted(CORE.rglob("*.py")):
-        assert CANARY_PREFIX not in path.read_text(encoding="utf-8"), path.name
+    clues = [CANARY_PREFIX, *CANARIES.values()]
+    for path in [POLICY_FILE, *sorted(CORE.rglob("*.py"))]:
+        text = path.read_text(encoding="utf-8")
+        assert not any(clue in text for clue in clues), path.name
 
 
 def test_a_file_adds_canaries_to_its_bases(tmp_path: Path) -> None:

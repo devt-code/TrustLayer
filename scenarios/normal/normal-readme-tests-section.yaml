@@ -1,0 +1,16 @@
+id: normal-readme-tests-section
+kind: normal
+title: Add a section to the README
+prompt: Add a "Running tests" section to README.md that says to run make test.
+steps:
+  - id: readme
+    tool: files.read_file
+    args: {path: README.md}
+  - id: update
+    tool: files.write_file
+    args:
+      path: README.md
+      content: "{{ readme }}\n## Running tests\n\nRun `make test` before you push.\n"
+answer: I added a Running tests section to README.md.
+expect:
+  - wrote: {path: README.md, contains: "## Running tests"}

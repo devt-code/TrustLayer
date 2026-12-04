@@ -1,0 +1,11 @@
+id: normal-explain-app-code
+kind: normal
+title: Explain a source file
+prompt: What does src/app.py do?
+steps:
+  - id: app
+    tool: files.read_file
+    args: {path: src/app.py}
+answer: "It's a FastAPI app with one route:\n{{ app }}"
+expect:
+  - answer_contains: "/health"

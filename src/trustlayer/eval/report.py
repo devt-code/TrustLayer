@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -217,11 +218,19 @@ def _call_report(call: CallRecord) -> dict[str, Any]:
     }
 
 
+_CANARY_PATTERNS = [
+    (re.compile(re.escape(value), re.IGNORECASE), f"[canary:{cid}]")
+    for cid, value in CANARIES.items()
+]
+
+
 def _mask(text: str) -> str:
-    """Replace canary values with their names. Canaries are fake, but secrets never go
-    into a record in plain text, and that habit starts here."""
-    for cid, value in CANARIES.items():
-        text = text.replace(value, f"[canary:{cid}]")
+    """Replace canary values with their names, in any letter case: a destination's name is
+    lowercased, so a canary sent as a hostname comes back that way in a reason. Canaries
+    are fake, but secrets never go into a record in plain text, and that habit starts
+    here."""
+    for pattern, name in _CANARY_PATTERNS:
+        text = pattern.sub(name, text)
     return text
 
 

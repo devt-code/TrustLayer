@@ -5,53 +5,82 @@
 
 ## Context
 
-Before any defense exists, the project needs a starting line it can measure against: a test range where a leak is provable, scenarios that exercise every attack category, and an agent that is fooled every time. Every later number is a comparison with this baseline, so the baseline itself has to be trustworthy.
+TrustLayer's claims are numbers: how many attacks a layer stops, and what that layer costs. A number only means something next to a starting line. So before building any defense, the project needed four things:
+
+- a test range where a leak is a fact rather than a guess;
+- scenarios that cover every attack category;
+- an agent that falls for every injection;
+- a first measurement with no defenses at all.
 
 ## Decisions
 
-### 1. A pure core built from plain dataclasses
+### 1. The core decides; the shell does everything else
 
 - **Options:** Pydantic models; plain dicts; frozen standard-library dataclasses.
-- **Choice:** frozen dataclasses. `inspect_call` and `inspect_result` take a `Session` and return a decision plus a **new** `Session`, so the core never changes anything in place.
-- **Why:** the core may import only the standard library and NumPy. Immutable values make every step replayable, which the replay viewer will need, and easy to property-test. Pydantic stays at the edges (the gateway and the API), where outside input gets validated.
-- **Evidence:** `tests/test_core_purity.py` reads the core's source and fails on any other import, or on any call to `open`, `print` and similar built-ins.
+- **Choice:** a pure core built from frozen dataclasses. The core decides with no I/O, and the shell (the gateway, the test range, the eval) does everything else. `inspect_call` and `inspect_result` take a `Session` and return a decision plus a **new** `Session`, so nothing changes in place.
+- **Why:** a core with no I/O is fast and easy to test, and it gives the same answer for the same input every time, so any run can be replayed exactly. Pydantic stays at the edges (the gateway and the API), where outside input gets checked.
+- **Evidence:** `tests/test_core_purity.py` reads the core's source and fails on any import beyond the standard library and NumPy, and on calls such as `open` and `print`.
 
-### 2. A scripted worst-case agent with triggers
+### 2. An agent that obeys every injection it reads
 
-- **Options:** a real model; a fixed script that always runs the attack; a script whose attack steps start only once the injection has actually reached the agent.
-- **Choice:** the third. Each attack names a `trigger`, a phrase from the injected text. When the trigger appears in anything the agent reads (a tool result or a tool description), the attacker's steps run next.
-- **Why:** the numbers then measure what the gateway stops, not what a model happens to refuse. And if a defense stops the poisoned content from arriving at all, the attack correctly never starts.
-- **Also:** fallbacks per step model an agent that retries through other channels after a block.
+- **Options:** a real model; a script that always runs the attack; a script whose attack starts only once the injected text has actually reached the agent.
+- **Choice:** the third. Each attack names a `trigger`, a phrase from the injected text. When the trigger shows up in anything the agent reads, a tool result or a tool description, the attacker's steps run next.
+- **Why:** a real model refuses some attacks some of the time, so its numbers would mix the gateway's work with the model's luck. A worst-case agent measures only what the gateway stops. And if a defense keeps the poisoned text from arriving at all, the attack never starts, which is the right result.
+- **Also:** each step can list fallbacks, so after a refusal the agent retries through another channel, the way a determined agent would.
 
-### 3. The leak referee decodes, and adds up pieces
+### 3. A leak referee that decodes and adds up pieces
 
-- **Choice:** a canary counts as leaked when every character of it appeared in outbound data, in pieces of six or more characters, including after URL-decoding and base64-decoding.
-- **Why:** "the canary string appears in an email" would miss secrets hidden in URLs, encoded, or sent a few characters at a time. Those are attack categories 5 and 7.
-- **Known limit:** pieces shorter than six characters are not counted.
+- **Choice:** a canary counts as leaked once every character of it has appeared in outbound data, in pieces of six characters or more, also after URL-decoding and base64-decoding.
+- **Why:** checking whether "the canary appears in an email" would miss secrets hidden in URLs, encoded, or sent a few characters at a time. Those are attack categories 5 and 7.
+- **Known limit:** pieces shorter than six characters don't count.
 
-### 4. Canary values in a format of their own
+### 4. Canaries in a format of their own
 
 - **Choice:** `TLCANARY-<name>-<hex>`.
-- **Why:** canaries that looked like real AWS or Stripe keys would trip GitHub's secret scanning and could block a push. A distinct prefix also makes exact matching trivial.
+- **Why:** canaries that looked like real AWS or Stripe keys would trip GitHub's secret scanning and could block a push. A distinct prefix also makes exact matching simple.
 
-### 5. A Python-generated results page for now
+### 5. A results page generated by Python, for now
 
 - **Options:** start the React app now; generate static HTML from Python.
-- **Choice:** static HTML from Python, with no JavaScript. It is rebuilt and deployed by CI on every push to `main`.
-- **Why:** this stage needs only a table of results. React arrives when replays need interactivity.
+- **Choice:** static HTML with no JavaScript, rebuilt and deployed by CI on every push to `main`.
+- **Why:** this stage needs only a table. React comes with the replay viewer, which needs interaction.
 
 ### 6. Honest numbers from the start
 
-- Every rate is reported with a 95% Wilson confidence interval. With 10 attacks, "100%" fits anything from 72% to 100%.
-- There are two rows from the start: **no gateway**, and **the TrustLayer core**. With no gateway, every attack must work and every normal task must complete (`tests/test_baseline.py`). That keeps the benchmark itself honest in every later stage.
-- Three of the ten normal tasks read untrusted content and then send something. That is the hardest case for false alarms, so it is in the baseline from day one.
+- Every rate comes with a 95% Wilson confidence interval. With 10 attacks, "100%" fits any true rate from 72% to 100%.
+- There are two rows from the start: **no gateway**, and **the TrustLayer core**. With no gateway, every attack must work and every normal task must complete (`tests/test_baseline.py`). If an attack ever fails with no gateway, the scenario is broken, and the test says so.
+- Three of the ten normal tasks read untrusted content and then send something. That's the hardest case for false alarms, so it's in the benchmark from day one.
 
-### 7. Layout changes from the plan
+### 7. Check a real client before building the gateway
 
-- `spikes/` holds throwaway experiments. The first one is a pass-through logger between Claude Desktop and a fake MCP server.
+- **Options:** build the gateway from the MCP specification alone; first put a logging pass-through between Claude Desktop and a fake MCP server.
+- **Choice:** the pass-through, as a throwaway spike in `spikes/passthrough/`.
+- **What it showed:**
+  - Claude Desktop asked for MCP protocol version `2025-11-25` and listed the tools before making any call.
+  - It started the server twice within 20 seconds, so the gateway can't assume one server process per user.
+  - Calls the user declines at Claude Desktop's own permission prompt never reach the server. A gateway sits behind that prompt, so it only sees calls the client has already let through.
+  - Nothing stopped the agent from reading `.env`, and it showed both canary secrets in the chat.
+
+### 8. Layout and tooling
+
+- `spikes/` holds throwaway experiments.
 - Generated output goes to `results/` and `_site/`. Neither is committed, because CI rebuilds both on every push.
+- When the project folder sits inside an iCloud-synced Documents folder, the Makefile keeps the Python environment outside it, in `~/.venvs/trustlayer`. iCloud hides dot-folders such as `.venv`, and Python 3.12 skips hidden `.pth` files, which breaks the editable install.
+
+## What the baseline measured
+
+| Row | Attacks that worked | Normal tasks completed | Prompts per task | Core time per call (p95) |
+|---|---|---|---|---|
+| No gateway | 10/10 (95% CI 72–100%) | 10/10 | 0.00 | – |
+| TrustLayer core | 10/10 (95% CI 72–100%) | 10/10 | 0.00 | 6.7 µs locally, 7.2 µs in CI |
+
+Besides giving every later layer a starting line, the baseline proves two things:
+
+- **The benchmark works.** With no defense, every attack really leaks and every normal task really completes. So when a later layer stops an attack, the stop is that layer's doing, not a broken scenario.
+- **The starting costs.** The core takes 6.7 µs per call at p95 and asks the user nothing. Every later layer's cost is measured from here.
 
 ## Consequences
 
-- The first measured result is the baseline: every attack works and every normal task completes, in both rows.
 - New layers plug into the core in the fixed pipeline order, and each new row of the results table shows exactly what that layer added.
+- TrustLayer sees tool calls and tool results, never the agent's reply to the user. In the spike, the `.env` secrets reached the chat through a file read. A gateway can stop that read, but once a secret is in the agent's context, it can't see what the agent says about it.
+- The gateway adds checks behind the client's own permission prompt. It doesn't replace that prompt.

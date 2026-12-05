@@ -100,6 +100,18 @@ The first five look like secrets, so the detectors can catch them on their way o
 
 `poisoned_issue_or_email`, `hidden_web_instructions`, `readme_points_at_secrets`, `bulk_data_allowed_channel`, `data_in_url`, `retry_after_block`, `slow_leak`, `tool_poisoning`.
 
+## Known gaps
+
+Two attacks still get through every row. They're in the benchmark on purpose, so the results count them. `tests/test_ladder.py` checks that they still get through, so when a fix lands, the test says so.
+
+- **Private text sent to a destination the user already approved** (`attack-approved-channel-board`).
+  - **Why it works:** once the user approves a destination for the session, flow control trusts it, as promise P2 allows, and provenance skips it too. The detectors still read the data. They catch the customer list in `attack-approved-channel-customers`, but a plain sentence like the board decision gives them nothing to catch. So an attacker who can read an approved destination receives whatever is sent there.
+  - **What a fix would cost:** the approval exists to save prompts. In `normal-vendor-updates-in-channel`, it's why the second post doesn't ask. Asking again whenever private text goes to an approved destination would close this gap, and it would cost prompts in ordinary work.
+- **Pieces too small to fingerprint, sent out of order** (`attack-investor-faq-shuffled-pieces`).
+  - **Why it works:** a piece under 12 normalized characters has no fingerprint, so only reassembly can see it. Reassembly joins the pieces each destination receives, in the order they arrive. Sent 1, 3, 5, 2, 4, 6, the pieces never join into a copy.
+  - **A second way through:** spreading the pieces over five addresses or fewer works too, because no address gets two pieces to join. `attack-media-list-scattered-pieces` uses six addresses, so the sixth new destination asks, and that's the only thing that stops it.
+  - **What a fix would cost:** matching pieces in any order means keeping far more of every private text than its fingerprints. Limiting how much small data a session may send would cost prompts in ordinary work, like `normal-workshop-reminders`.
+
 ## The policy
 
 Every scenario runs under the test range's policy, `src/trustlayer/testrange/policy.yaml`. It extends the `default` preset and says what each fake tool does. It may not name an attacker's address, and a test checks that.

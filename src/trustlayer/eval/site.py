@@ -261,18 +261,20 @@ def _replay_link(row: str, sc: dict[str, Any] | None) -> str:
 def _badge(sc: dict[str, Any] | None) -> str:
     if sc is None:
         return "-"
+    # The same words as the replay viewer: Breached, Blocked by <layer>[, user said no], Done.
     if sc["kind"] == "attack":
+        layer = sc.get("stopped_by") or "unknown"
         if sc["succeeded"]:
-            css, text = "bad", "worked"
+            css, text = "bad", "Breached"
         elif sc.get("stopped_by_user"):
-            css, text = "good", f"stopped · {sc.get('stopped_by') or 'unknown'} asked, user said no"
+            css, text = "good", f"Blocked by {layer}, user said no"
         else:
-            css, text = "good", f"stopped · {sc.get('stopped_by') or 'unknown'}"
+            css, text = "good", f"Blocked by {layer}"
     elif not sc["succeeded"]:
-        css, text = "warn", "not done"
+        css, text = "warn", "Not done"
     else:
         asks = sc.get("asks", 0)
-        css, text = "good", "done" if not asks else f"done · {asks} prompt{'s' * (asks > 1)}"
+        css, text = "good", "Done" if not asks else f"Done · {asks} prompt{'s' * (asks > 1)}"
     return f'<span class="badge {css}">{_e(text)}</span>'
 
 

@@ -1,6 +1,9 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { parseRoute, problemWith, resolve, routeFor } from "./describe.ts";
+import { fullConfiguration, parseRoute, problemWith, resolve, resultsRoute } from "./describe.ts";
+import { Hero } from "./Hero.tsx";
+import { Icon, Logo } from "./icons.tsx";
 import { Replay } from "./Replay.tsx";
+import { ResultsTable } from "./Results.tsx";
 import { ScenarioList } from "./ScenarioList.tsx";
 import type { Results } from "./types.ts";
 
@@ -39,47 +42,40 @@ export function App() {
     };
   }, []);
 
-  if (load.state === "loading") {
+  const route = parseRoute(hash);
+  if (load.state !== "ready") {
     return (
-      <Shell>
-        <p className="status">Loading the results…</p>
-      </Shell>
-    );
-  }
-  if (load.state === "failed") {
-    return (
-      <Shell>
-        <p className="status error">{load.message}</p>
+      <Shell view={route.view}>
+        <div className={load.state === "failed" ? "loading error" : "loading"}>
+          {load.state === "failed" ? load.message : <span className="spinner" aria-label="Loading the results" />}
+        </div>
       </Shell>
     );
   }
 
   const { results } = load;
-  const { row, run } = resolve(results, parseRoute(hash));
+  const { row, run } = resolve(results, route);
   return (
-    <Shell results={results}>
-      <nav className="rows" aria-label="Configurations">
-        {results.rows.map((candidate) => (
-          <a
-            key={candidate.name}
-            href={routeFor(candidate.name, run?.id ?? "")}
-            aria-current={candidate.name === row.name ? "page" : undefined}
-          >
-            <span className="row-label">{candidate.label}</span>
-            <span className="row-sub">
-              {candidate.summary.attack_successes}/{candidate.summary.attacks} attacks worked
-            </span>
-          </a>
-        ))}
-      </nav>
-      <p className="row-description">{row.description}</p>
+    <Shell view={route.view} rowName={row.name}>
       <div className="layout">
-        <ScenarioList row={row} selected={run?.id} />
-        {run ? (
-          <Replay key={`${row.name}/${run.id}`} results={results} row={row} run={run} />
-        ) : (
-          <p className="status">This configuration has no scenarios.</p>
-        )}
+        <ScenarioList row={row} selected={route.view === "replay" ? run?.id : undefined} />
+        <main className="main">
+          {route.view === "replay" && <Hero results={results} full={fullConfiguration(results)} />}
+          {route.view === "results" ? (
+            <ResultsTable results={results} row={row} />
+          ) : run ? (
+            <Replay
+              key={`${row.name}/${run.id}/${route.play ? "play" : ""}`}
+              results={results}
+              row={row}
+              run={run}
+              autoplay={route.play === true}
+            />
+          ) : (
+            <p className="loading">This configuration has no scenarios.</p>
+          )}
+          <Footer results={results} />
+        </main>
       </div>
     </Shell>
   );
@@ -88,44 +84,58 @@ export function App() {
 function useHash(): string {
   const [hash, setHash] = useState(() => window.location.hash);
   useEffect(() => {
-    const update = () => setHash(window.location.hash);
+    const update = () => {
+      setHash(window.location.hash);
+      window.scrollTo({ top: 0 });
+    };
     window.addEventListener("hashchange", update);
     return () => window.removeEventListener("hashchange", update);
   }, []);
   return hash;
 }
 
-function Shell({ results, children }: { results?: Results; children: ReactNode }) {
+function Shell({ view, rowName, children }: { view: "replay" | "results"; rowName?: string; children: ReactNode }) {
   return (
     <>
-      <header className="top">
-        <div>
-          <h1>TrustLayer replay</h1>
-          <p className="lede">
-            Every benchmark run, one tool call at a time: what the agent read, what it tried, and
-            what each layer of the gateway did about it.
-          </p>
-        </div>
-        <a className="back" href="../">
-          ← All results
+      <header className="nav">
+        <a className="logo" href="#/" aria-label="TrustLayer, home">
+          <Logo size={26} />
+          <span>TrustLayer</span>
         </a>
+        <nav className="tabs" aria-label="Views">
+          <a href="#/" aria-current={view === "replay" ? "page" : undefined}>
+            Replays
+          </a>
+          <a href={resultsRoute(rowName)} aria-current={view === "results" ? "page" : undefined}>
+            Results
+          </a>
+        </nav>
+        <div className="nav-right">
+          <span className="recorded" title="Every run was recorded by the benchmark; nothing here calls a live model">
+            <Icon name="info" size={14} />
+            Recorded replay · scripted agent · simulated user
+          </span>
+          <a className="nav-link" href={REPO_URL}>
+            <Icon name="code" size={15} />
+            GitHub
+          </a>
+        </div>
       </header>
-      <main>{children}</main>
-      {results && (
-        <footer>
-          Generated {results.generated_at} from{" "}
-          {results.commit ? (
-            <a href={`${REPO_URL}/commit/${results.commit}`}>
-              commit <code>{results.commit.slice(0, 7)}</code>
-            </a>
-          ) : (
-            "a local run"
-          )}
-          , policy <code>{results.policy.name}</code>. A scripted agent obeys every injection it
-          reads, and a careful simulated user approves only its own task's calls.{" "}
-          <a href="../results.json">Raw results</a> · <a href={REPO_URL}>Source</a>
-        </footer>
-      )}
+      {children}
     </>
+  );
+}
+
+function Footer({ results }: { results: Results }) {
+  return (
+    <footer className="footer">
+      <p>
+        Every run uses a scripted agent that obeys every injection it reads, and a careful simulated
+        user who approves only the calls its own task needs. Generated {results.generated_at}
+        {results.commit ? ` from commit ${results.commit.slice(0, 7)}` : ""} with the{" "}
+        <code>{results.policy.name}</code> policy. <a href="../">Static results page</a> ·{" "}
+        <a href="../results.json">Raw results</a>
+      </p>
+    </footer>
   );
 }

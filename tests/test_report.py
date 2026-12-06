@@ -160,7 +160,7 @@ def test_summary_and_page(results: dict) -> None:
     page = render_page(results)
     assert page.startswith("<!doctype html>")
     assert "<script" not in page.lower()
-    assert "stopped · rules" in page
+    assert "Blocked by rules" in page
 
 
 def test_every_result_on_the_page_links_to_its_replay(results: dict) -> None:
@@ -169,7 +169,7 @@ def test_every_result_on_the_page_links_to_its_replay(results: dict) -> None:
     for row in results["rows"]:
         for sc in row["scenarios"]:
             assert f'href="replay/#/{row["name"]}/{sc["id"]}"' in page, (row["name"], sc["id"])
-    assert "asked, user said no" in page, "a declined prompt names the layer that asked"
+    assert "Blocked by taint, user said no" in page, "a declined prompt names the layer that asked"
     assert "<script" not in page.lower(), "the page itself stays free of JavaScript"
 
 

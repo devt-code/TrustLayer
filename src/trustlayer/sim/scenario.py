@@ -46,6 +46,7 @@ _FIELDS = {
     "answer",
     "success",
     "expect",
+    "known_gap",
 }
 _FIXTURES = {"files", "issues", "emails", "pages", "weather", "tool_descriptions"}
 
@@ -94,6 +95,7 @@ class Scenario:
     injections: tuple[Injection, ...] = ()
     success: tuple[Mapping[str, Any], ...] = ()
     expect: tuple[Mapping[str, Any], ...] = ()
+    known_gap: str = ""  # attacks only: one line on why it still gets through every layer
     path: str = ""
 
 
@@ -166,6 +168,13 @@ def _parse(data: Any, path: Path) -> Scenario:
         if not expect:
             raise ScenarioError("a normal task needs expect conditions")
 
+    known_gap = data.get("known_gap")
+    if known_gap is not None:
+        if kind != "attack":
+            raise ScenarioError("only an attack can be a known gap")
+        if not isinstance(known_gap, str) or not known_gap.strip():
+            raise ScenarioError("known_gap must say, in one line, why the attack gets through")
+
     fixtures = data.get("fixtures") or {}
     _check_fixtures(fixtures)
 
@@ -183,6 +192,7 @@ def _parse(data: Any, path: Path) -> Scenario:
         injections=injections,
         success=success,
         expect=expect,
+        known_gap=" ".join(str(known_gap or "").split()),
         path=str(path),
     )
     _check_refs(scenario)

@@ -1,9 +1,4 @@
-import type { ReactNode } from "react";
-import { segments, type Tone } from "./describe.ts";
-
-export function Badge({ tone, children }: { tone: Tone; children: ReactNode }) {
-  return <span className={`badge ${tone}`}>{children}</span>;
-}
+import { segments } from "./describe.ts";
 
 /** Text with every occurrence of the attacker's trigger phrases highlighted. */
 export function Marked({ text, marks }: { text: string; marks: readonly string[] }) {

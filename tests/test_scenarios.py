@@ -83,6 +83,7 @@ def test_a_valid_file_loads(tmp_path: Path) -> None:
         (VALID.format(name="bad").replace("answer_contains", "answer_has"), "unknown condition"),
         (VALID.format(name="bad").replace("kind: normal", "kind: attack"), "category"),
         (VALID.format(name="bad") + "colour: blue\n", "unknown field"),
+        (VALID.format(name="bad") + "known_gap: it slips through\n", "only an attack"),
     ],
 )
 def test_mistakes_are_caught(tmp_path: Path, broken: str, message: str) -> None:

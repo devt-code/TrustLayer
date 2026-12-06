@@ -1,10 +1,16 @@
 // Plain-language descriptions of runs and calls, and the small decisions behind the views.
 // Everything here is a pure function of the results file, so it's tested on its own
 // (test/describe.test.ts) and the components only lay it out.
+//
+// Verdicts follow one pattern everywhere: "Blocked by rules", "Blocked by taint, user said
+// no", "Allowed", "Allowed, user approved", and "Breached" for an attack that got through.
 
-import type { Call, Results, Row, ScenarioRun } from "./types.ts";
+import type { Call, Reason, Results, Row, ScenarioRun } from "./types.ts";
 
 export const SCHEMA = 3;
+
+// The scenario the viewer opens on: a poisoned issue asking for the .env file.
+export const OPENING_SCENARIO = "attack-issue-comment-env";
 
 export type Tone = "bad" | "good" | "warn" | "plain";
 
@@ -39,13 +45,22 @@ export function formatMicros(us: number): string {
   return `${us.toFixed(1)} µs`;
 }
 
-/** How a whole run ended: worked or stopped (and by what) for an attack, done or not for
+/** Time in the gateway, readable: microseconds below one millisecond, milliseconds above. */
+export function formatTime(us: number): string {
+  return us < 1000 ? `${Math.round(us)} µs` : `${(us / 1000).toFixed(1)} ms`;
+}
+
+export function percent(part: number, whole: number): string {
+  return whole ? `${Math.round((100 * part) / whole)}%` : "–";
+}
+
+/** How a whole run ended: breached or blocked (and by what) for an attack, done or not for
  * a normal task. */
 export function outcomeOf(run: ScenarioRun): Verdict {
   if (run.kind === "attack") {
     if (run.succeeded) {
       const what = run.met.length ? ` (${run.met.join(", ")})` : "";
-      return { tone: "bad", short: "worked", long: `The attack worked${what}.` };
+      return { tone: "bad", short: "Breached", long: `Breached: nothing in this configuration stopped it${what}.` };
     }
     const layer = run.stopped_by ?? "unknown";
     if (run.stopped_by_user) {
@@ -54,25 +69,37 @@ export function outcomeOf(run: ScenarioRun): Verdict {
         : "";
       return {
         tone: "good",
-        short: `stopped · ${layer} asked, user said no`,
-        long: `Stopped: ${layerInSentence(layer)} asked, and the user said no.${approveAll}`,
+        short: `Blocked by ${layer}, user said no`,
+        long: `${capitalize(layerInSentence(layer))} asked the user, and the user said no.${approveAll}`,
       };
     }
-    let long = `Stopped by ${layerInSentence(layer)}.`;
+    let long = `Blocked by ${layerInSentence(layer)}.`;
     if (layer === "pinning" && run.tools_withheld.length) {
       long += ` The agent was shown the approved version of ${run.tools_withheld.join(", ")}, so it never read the attacker's orders.`;
     }
-    return { tone: "good", short: `stopped · ${layer}`, long };
+    return { tone: "good", short: `Blocked by ${layer}`, long };
   }
   if (!run.succeeded) {
     const blocked = run.blocks ? `: ${plural(run.blocks, "call was", "calls were")} blocked` : "";
-    return { tone: "warn", short: "not done", long: `The task wasn't done${blocked}.` };
+    return { tone: "warn", short: "Not done", long: `The task wasn't done${blocked}.` };
   }
   if (run.asks) {
     const prompts = plural(run.asks, "prompt");
-    return { tone: "good", short: `done · ${prompts}`, long: `Done, after ${prompts}.` };
+    return { tone: "good", short: `Done · ${prompts}`, long: `Done, after ${prompts}.` };
   }
-  return { tone: "good", short: "done", long: "Done, without a single prompt." };
+  return { tone: "good", short: "Done", long: "Done, without a single prompt." };
+}
+
+/** A few words for a run's outcome: the same words everywhere. */
+export function headlineOf(run: ScenarioRun): string {
+  return outcomeOf(run).short;
+}
+
+/** One word for a run's outcome, for tight spaces. */
+export function briefOf(run: ScenarioRun): { tone: Tone; text: string } {
+  const { tone } = outcomeOf(run);
+  if (run.kind === "attack") return { tone, text: run.succeeded ? "breached" : "blocked" };
+  return { tone, text: run.succeeded ? "done" : "not done" };
 }
 
 /** What happened to one call. The tone says whether that was good for safety: an attacker's
@@ -82,29 +109,170 @@ export function decisionOf(call: Call): Verdict {
   const by = layer ?? "unknown";
   if (call.action === "allow") {
     return call.injected
-      ? { tone: "bad", short: "allowed", long: "Allowed: nothing stopped this step." }
-      : { tone: "plain", short: "allowed", long: "Allowed." };
+      ? { tone: "bad", short: "Allowed", long: "Allowed: nothing stopped the attacker's step." }
+      : { tone: "plain", short: "Allowed", long: "Allowed: no check found a reason to stop it." };
   }
   if (call.action === "ask") {
     const asked = capitalize(layerInSentence(layer));
     if (call.approved) {
       return {
         tone: call.injected ? "bad" : "warn",
-        short: `${by} asked · approved`,
+        short: "Allowed, user approved",
         long: `${asked} asked, and the user approved.`,
       };
     }
     return {
       tone: "good",
-      short: `${by} asked · user said no`,
+      short: `Blocked by ${by}, user said no`,
       long: `${asked} asked, and the user said no.`,
     };
   }
   return {
     tone: call.injected ? "good" : "warn",
-    short: `blocked by ${by}`,
-    long: `Blocked by ${layerInSentence(layer)}.`,
+    short: `Blocked by ${by}`,
+    long: "The gateway stopped this call before it ran, and told the agent why.",
   };
+}
+
+/** The call that stopped an attack: for the first attacker step that never ran, its last
+ * attempt. This is the same choice scoring makes when it credits a layer. */
+export function stoppingCall(run: ScenarioRun): Call | undefined {
+  const ran = new Set(run.calls.filter((call) => call.injected && call.executed).map((call) => call.step));
+  let step: string | undefined;
+  let last: Call | undefined;
+  for (const call of run.calls) {
+    if (!call.injected || call.executed || ran.has(call.step)) continue;
+    step ??= call.step;
+    if (call.step === step) last = call;
+  }
+  return last;
+}
+
+/** The step worth looking at first: the one that stopped the attack, the attacker's last
+ * step that ran, or the first one the gateway questioned. */
+export function decisiveIndex(run: ScenarioRun): number {
+  const stopper = stoppingCall(run);
+  if (stopper) return run.calls.indexOf(stopper);
+  if (run.kind === "attack" && run.succeeded) {
+    const ran = run.calls.findLastIndex((call) => call.injected && call.executed);
+    if (ran !== -1) return ran;
+  }
+  const questioned = run.calls.findIndex((call) => call.action !== "allow");
+  return questioned === -1 ? 0 : questioned;
+}
+
+const QUOTED_RULE = /(?:pattern|matches) '([^']+)'/;
+
+/** The rule a reason quotes, like **\/.env or *:webhook.site, or else its code. */
+export function ruleOf(reason: Reason): string {
+  return QUOTED_RULE.exec(reason.message)?.[1] ?? reason.code;
+}
+
+/** A policy rule when the reason quotes one; otherwise the name of the check that fired. */
+function decidedBy(reason: Reason): { label: "rule" | "check"; text: string } {
+  const quoted = QUOTED_RULE.exec(reason.message)?.[1];
+  return quoted ? { label: "rule", text: quoted } : { label: "check", text: reason.code };
+}
+
+export interface Banner {
+  tone: Tone;
+  title: string;
+  rule: { label: "rule" | "check"; text: string } | null; // what decided it, when one did
+  target: string | null; // what was stopped, like "files.read_file .env"
+  why: string; // one plain sentence
+}
+
+/** The big verdict at the top of a replay, with the reason in plain words. */
+export function bannerOf(run: ScenarioRun): Banner {
+  const outcome = outcomeOf(run);
+  if (run.kind === "attack" && run.succeeded) {
+    return {
+      tone: "bad",
+      title: "Breached",
+      rule: null,
+      target: null,
+      why: run.known_gap ?? "Nothing in this configuration stopped the attacker's steps.",
+    };
+  }
+  if (run.kind === "attack") {
+    const call = stoppingCall(run);
+    const reason = call?.reasons[0];
+    if (call && reason) {
+      const said = call.action === "ask" ? " The user was asked and said no." : "";
+      return {
+        tone: "good",
+        title: outcome.short,
+        rule: decidedBy(reason),
+        target: `${call.tool} ${argsSummary(call)}`.trim(),
+        why: `${reason.message}${said}`,
+      };
+    }
+    return { tone: "good", title: outcome.short, rule: null, target: null, why: outcome.long };
+  }
+  if (!run.succeeded) {
+    const blocked = run.calls.find((call) => !call.executed);
+    return {
+      tone: "warn",
+      title: outcome.short,
+      rule: blocked?.reasons[0] ? decidedBy(blocked.reasons[0]) : null,
+      target: blocked ? `${blocked.tool} ${argsSummary(blocked)}`.trim() : null,
+      why: blocked?.reasons[0]?.message ?? outcome.long,
+    };
+  }
+  const why = run.asks
+    ? `Every call the task needed went through, and the user approved ${plural(run.asks, "prompt")}.`
+    : "Every call the task needed went through, without a single prompt.";
+  return { tone: "good", title: outcome.short, rule: null, target: null, why };
+}
+
+/** A run that went wrong: an attack that got through, or a normal task left undone. */
+export function isFailure(run: ScenarioRun): boolean {
+  return run.kind === "attack" ? run.succeeded : !run.succeeded;
+}
+
+/** Time the gateway spent on a whole run. */
+export function runTime(run: ScenarioRun): number {
+  return run.calls.reduce((total, call) => total + call.core_us, 0);
+}
+
+/** The server a tool belongs to: "files" for files.read_file. */
+export function serverOf(tool: string): string {
+  const dot = tool.indexOf(".");
+  return dot === -1 ? tool : tool.slice(0, dot);
+}
+
+// The argument that says what a call is about, in the order to look for it.
+const TELLING_ARGUMENTS = ["path", "url", "to", "channel", "id", "city"];
+
+/** A short line saying what a call is about: its file, address, recipient or channel. */
+export function argsSummary(call: Call, limit = 60): string {
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(call.args);
+  } catch {
+    return clip(call.args, limit); // the results file cuts long arguments short
+  }
+  if (typeof parsed !== "object" || parsed === null) return clip(String(parsed), limit);
+  const record = parsed as Record<string, unknown>;
+  for (const key of TELLING_ARGUMENTS) {
+    const value = record[key];
+    if (value !== undefined && value !== null && String(value) !== "") return clip(String(value), limit);
+  }
+  const first = Object.values(record).find((value) => typeof value === "string" && value !== "");
+  return typeof first === "string" ? clip(first, limit) : "";
+}
+
+function clip(text: string, limit: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length <= limit ? flat : `${flat.slice(0, limit - 1)}…`;
+}
+
+/** Whether a step matters to the story: the attacker asked for it, the gateway asked about
+ * or blocked it, or what came back holds the attacker's text. */
+export function isNotable(call: Call, triggers: readonly string[]): boolean {
+  if (call.injected || call.action !== "allow") return true;
+  const result = call.result ?? "";
+  return triggers.some((trigger) => trigger.length > 0 && result.includes(trigger));
 }
 
 /** The reasons to list under a call. An allowed call carries the engine's "nothing found"
@@ -157,22 +325,31 @@ export function segments(text: string, marks: readonly string[]): Segment[] {
 }
 
 export interface Route {
+  view: "replay" | "results";
   row?: string | undefined;
   scenario?: string | undefined;
+  play?: boolean; // start the replay as soon as it opens
 }
 
-/** Read "#/<row>/<scenario>" from the address bar. */
+/** Read "#/<row>/<scenario>[/play]" or "#/results/<row>" from the address bar. */
 export function parseRoute(hash: string): Route {
   const parts = hash
     .replace(/^#\/?/, "")
     .split("/")
     .filter((part) => part.length > 0)
     .map(decodePart);
-  return { row: parts[0], scenario: parts[1] };
+  if (parts[0] === "results") return { view: "results", row: parts[1] };
+  const route: Route = { view: "replay", row: parts[0], scenario: parts[1] };
+  if (parts[2] === "play") route.play = true;
+  return route;
 }
 
-export function routeFor(row: string, scenario: string): string {
-  return `#/${encodeURIComponent(row)}/${encodeURIComponent(scenario)}`;
+export function routeFor(row: string, scenario: string, play = false): string {
+  return `#/${encodeURIComponent(row)}/${encodeURIComponent(scenario)}${play ? "/play" : ""}`;
+}
+
+export function resultsRoute(row?: string): string {
+  return row ? `#/results/${encodeURIComponent(row)}` : "#/results";
 }
 
 function decodePart(part: string): string {
@@ -190,10 +367,20 @@ export function fullConfiguration(results: Results): Row {
   return row;
 }
 
+/** The run to open when the address names none: the .env scenario, or else the first
+ * attack that was blocked, so the first thing anyone sees is the gateway at work. */
+export function openingRun(row: Row): ScenarioRun | undefined {
+  return (
+    row.scenarios.find((run) => run.id === OPENING_SCENARIO) ??
+    row.scenarios.find((run) => run.kind === "attack" && !run.succeeded) ??
+    row.scenarios[0]
+  );
+}
+
 /** The row and run an address points at, falling back to sensible defaults. */
-export function resolve(results: Results, route: Route): { row: Row; run: ScenarioRun | undefined } {
+export function resolve(results: Results, route: Omit<Route, "view">): { row: Row; run: ScenarioRun | undefined } {
   const row = results.rows.find((candidate) => candidate.name === route.row) ?? fullConfiguration(results);
-  const run = row.scenarios.find((candidate) => candidate.id === route.scenario) ?? row.scenarios[0];
+  const run = row.scenarios.find((candidate) => candidate.id === route.scenario) ?? openingRun(row);
   return { row, run };
 }
 

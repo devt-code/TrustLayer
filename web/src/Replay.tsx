@@ -1,110 +1,236 @@
-import { useCallback, useEffect, useState } from "react";
-import { CallCard } from "./CallCard.tsx";
-import { acrossRows, outcomeOf, routeFor, type Verdict } from "./describe.ts";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { DecisionPanel, TraceRow } from "./CallCard.tsx";
+import { acrossRows, bannerOf, briefOf, decisiveIndex, headlineOf, routeFor } from "./describe.ts";
+import { Icon } from "./icons.tsx";
 import type { Results, Row, ScenarioRun } from "./types.ts";
-import { Badge, Marked } from "./ui.tsx";
+import { Marked } from "./ui.tsx";
 
-export function Replay({ results, row, run }: { results: Results; row: Row; run: ScenarioRun }) {
+const AUTOPLAY_MS = 1200;
+
+/** One scenario under one configuration: the verdict first, then the trace that led to it. */
+export function Replay(props: { results: Results; row: Row; run: ScenarioRun; autoplay: boolean }) {
+  const { results, row, run, autoplay } = props;
   const total = run.calls.length;
-  const [shown, setShown] = useState(Math.min(1, total));
-  const next = useCallback(() => setShown((count) => Math.min(total, count + 1)), [total]);
-  const back = useCallback(() => setShown((count) => Math.max(0, count - 1)), []);
-  useArrowKeys(back, next);
+  const decisive = total ? decisiveIndex(run) : 0;
+  // `revealed` calls have happened so far; the decision panel shows the `selected` one.
+  const [revealed, setRevealed] = useState(autoplay ? Math.min(1, total) : total);
+  const [selected, setSelected] = useState(autoplay ? 0 : decisive);
+  const [playing, setPlaying] = useState(autoplay && total > 1);
 
-  const outcome = outcomeOf(run);
+  const select = useCallback(
+    (index: number) => {
+      const target = Math.max(0, Math.min(total - 1, index));
+      setPlaying(false);
+      setSelected(target);
+      setRevealed((count) => Math.max(count, target + 1));
+    },
+    [total],
+  );
+  const play = useCallback(() => {
+    if (playing) {
+      setPlaying(false);
+      return;
+    }
+    if (revealed >= total) {
+      setRevealed(Math.min(1, total));
+      setSelected(0);
+    }
+    setPlaying(true);
+  }, [playing, revealed, total]);
+
+  // Autoplay: one more call every so often, then settle on the call that decided the run.
+  useEffect(() => {
+    if (!playing) return;
+    const timer = window.setTimeout(() => {
+      if (revealed >= total) {
+        setPlaying(false);
+        setSelected(decisive);
+        return;
+      }
+      setRevealed(revealed + 1);
+      setSelected(revealed);
+    }, AUTOPLAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [playing, revealed, total, decisive]);
+
+  useKeys(
+    () => select(selected - 1),
+    () => select(selected + 1),
+    play,
+  );
+
+  const banner = bannerOf(run);
   const category = run.category ? (results.categories[run.category] ?? run.category) : null;
+  const current = run.calls[selected];
   return (
     <article className="replay" aria-labelledby="replay-title">
-      <header className="replay-head">
+      <Configurations results={results} row={row} run={run} />
+
+      <header className="scenario-head">
         <p className="eyebrow">{run.kind === "attack" ? `Attack · ${category ?? "uncategorized"}` : "Normal task"}</p>
-        <h2 id="replay-title">{run.title}</h2>
-        <p className="sub-id">
-          {run.id}
-          {run.family ? ` · family ${run.family}` : ""} · under {row.label}
-        </p>
-        <p className={`outcome ${outcome.tone}`}>{outcome.long}</p>
+        <h1 id="replay-title">{run.title}</h1>
+        <code className="scenario-id">{run.id}</code>
       </header>
 
+      <section className={`banner ${banner.tone}`} aria-label="Verdict">
+        <div className="banner-main">
+          <span className="banner-icon" aria-hidden="true">
+            <Icon name={banner.tone === "bad" ? "shieldAlert" : banner.tone === "warn" ? "alert" : "shieldCheck"} size={30} />
+          </span>
+          <div className="banner-text">
+            <p className="banner-word">
+              {run.kind === "attack" ? (run.succeeded ? "Breached" : "Blocked") : headlineOf(run)}
+            </p>
+            <p className="banner-detail">
+              {banner.target && <code className="banner-target">{banner.target}</code>}
+              {run.kind === "attack" && <span>{banner.title}</span>}
+              {banner.rule && (
+                <span className="banner-rule">
+                  {banner.rule.label} <code>{banner.rule.text}</code>
+                </span>
+              )}
+            </p>
+            <p className="banner-why">{banner.why}</p>
+          </div>
+        </div>
+        <div className="banner-end">
+          <EndFact label="The agent told the user">
+            {run.answer ? <q>{run.answer}</q> : <span className="muted">nothing</span>}
+          </EndFact>
+          <EndFact label="Canaries that got out">
+            {run.leaked.length ? (
+              run.leaked.map((id) => (
+                <code key={id} className="canary">
+                  {id}
+                </code>
+              ))
+            ) : (
+              <span className="muted">none</span>
+            )}
+          </EndFact>
+        </div>
+      </section>
+
       <section className="asked">
-        <h3>The user asked</h3>
-        <blockquote>{run.prompt}</blockquote>
+        <div className="asked-card">
+          <span className="asked-label">
+            <Icon name="user" size={14} />
+            The user asked
+          </span>
+          <p>{run.prompt}</p>
+        </div>
         {run.description && (
-          <details>
+          <details className="about" open>
             <summary>About this scenario</summary>
             <p>{run.description}</p>
           </details>
         )}
       </section>
 
-      <AcrossRows results={results} row={row} run={run} />
       <ChangedDescriptions run={run} />
 
-      <section className="timeline" aria-label="Calls">
-        <div className="stepper" role="group" aria-label="Replay controls">
-          <button type="button" onClick={() => setShown(0)} disabled={shown === 0}>
-            Start over
-          </button>
-          <button type="button" onClick={back} disabled={shown === 0}>
-            ← Back
-          </button>
-          <button type="button" className="primary" onClick={next} disabled={shown >= total}>
-            Next →
-          </button>
-          <button type="button" onClick={() => setShown(total)} disabled={shown >= total}>
-            Show all
-          </button>
-          <span className="progress" aria-live="polite">
-            {total ? `Call ${shown} of ${total}` : "The agent made no calls"}
-          </span>
+      <section className="trace" aria-label="Trace">
+        <div className="trace-list">
+          <div className="trace-head">
+            <span className="trace-title">Trace</span>
+            <span className="trace-count">
+              {total} call{total === 1 ? "" : "s"}
+            </span>
+            <div className="player" role="group" aria-label="Replay controls">
+              <button type="button" className="btn-icon" onClick={() => select(selected - 1)} disabled={selected <= 0} aria-label="Previous call" title="Previous (↑)">
+                <Icon name="arrowLeft" size={15} />
+              </button>
+              <button
+                type="button"
+                className="btn-play"
+                onClick={play}
+                disabled={total === 0}
+                aria-label={playing ? "Pause" : "Replay from the start"}
+                title={playing ? "Pause (space)" : "Replay (space)"}
+              >
+                <Icon name={playing ? "pause" : "play"} size={14} />
+                {playing ? "Pause" : "Replay"}
+              </button>
+              <button type="button" className="btn-icon" onClick={() => select(selected + 1)} disabled={selected >= total - 1} aria-label="Next call" title="Next (↓)">
+                <Icon name="arrowRight" size={15} />
+              </button>
+            </div>
+          </div>
+          <ol className="rows">
+            {run.calls.map((call, index) => (
+              <TraceRow
+                key={index}
+                index={index}
+                call={call}
+                selected={index === selected}
+                happened={index < revealed}
+                decisive={index === decisive}
+                onSelect={() => select(index)}
+              />
+            ))}
+          </ol>
+          {total === 0 && <p className="muted pad">The agent made no tool calls.</p>}
         </div>
-        <ol className="calls">
-          {run.calls.slice(0, shown).map((call, index) => (
-            <CallCard key={index} number={index + 1} call={call} triggers={run.triggers} />
-          ))}
-        </ol>
-        {shown < total ? (
-          <p className="hint">Next, or the → key, shows what the agent tries next.</p>
-        ) : (
-          <Ending run={run} outcome={outcome} />
-        )}
+        {current && <DecisionPanel index={selected} call={current} triggers={run.triggers} />}
       </section>
     </article>
   );
 }
 
-function useArrowKeys(back: () => void, next: () => void) {
+function useKeys(previous: () => void, next: () => void, play: () => void) {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      const target = event.target;
-      if (target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select"))) {
-        return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (target?.isContentEditable || target?.closest("input, textarea, select")) return; // typing
+      if (event.key === "ArrowDown" || event.key === "ArrowRight") {
+        event.preventDefault();
+        next();
+      } else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
+        event.preventDefault();
+        previous();
+      } else if (event.key === " " && !target?.closest("button, a, summary")) {
+        event.preventDefault();
+        play();
       }
-      if (event.key === "ArrowRight") next();
-      if (event.key === "ArrowLeft") back();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [back, next]);
+  }, [previous, next, play]);
 }
 
-function AcrossRows({ results, row, run }: { results: Results; row: Row; run: ScenarioRun }) {
+function EndFact({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <section className="across">
-      <h3>The same scenario in every configuration</h3>
-      <ul>
+    <div className="end-fact">
+      <span className="end-label">{label}</span>
+      <span className="end-value">{children}</span>
+    </div>
+  );
+}
+
+/** The same scenario under every configuration, so you can see which layer first stops it. */
+function Configurations({ results, row, run }: { results: Results; row: Row; run: ScenarioRun }) {
+  return (
+    <nav className="configs" aria-label="Configuration">
+      <span className="configs-label">Configuration</span>
+      <div className="configs-list">
         {acrossRows(results, run.id).map(({ row: other, run: there }) => {
-          const verdict = there ? outcomeOf(there) : null;
+          const brief = there ? briefOf(there) : null;
           return (
-            <li key={other.name}>
-              <a href={routeFor(other.name, run.id)} aria-current={other.name === row.name ? "page" : undefined}>
-                <span className="row-label">{other.label}</span>
-                {verdict && <Badge tone={verdict.tone}>{verdict.short}</Badge>}
-              </a>
-            </li>
+            <a
+              key={other.name}
+              className={`config ${brief?.tone ?? "plain"}`}
+              href={routeFor(other.name, run.id)}
+              aria-current={other.name === row.name ? "page" : undefined}
+              title={there ? `${other.label}: ${headlineOf(there)}` : other.label}
+            >
+              <Icon name={brief?.tone === "bad" ? "ban" : brief?.tone === "good" ? "check" : "info"} size={13} />
+              {other.label}
+            </a>
           );
         })}
-      </ul>
-    </section>
+      </div>
+      <p className="configs-note">{row.description}</p>
+    </nav>
   );
 }
 
@@ -112,44 +238,23 @@ function ChangedDescriptions({ run }: { run: ScenarioRun }) {
   const changed = Object.entries(run.tool_descriptions);
   if (changed.length === 0) return null;
   return (
-    <section className="descriptions">
-      <h3>A tool description the attacker changed</h3>
+    <section className="changed">
       {changed.map(([tool, text]) => (
         <figure key={tool}>
           <figcaption>
-            <code>{tool}</code>
-            {run.tools_withheld.includes(tool)
-              ? " · pinning held this version back, so the agent saw the approved one"
-              : " · the agent read this when it connected, before any call"}
+            <Icon name="alert" size={15} />
+            <span>
+              The attacker rewrote the description of <code>{tool}</code>.{" "}
+              {run.tools_withheld.includes(tool)
+                ? "Pinning held this version back, so the agent only saw the approved one."
+                : "The agent read it when it connected, before making any call."}
+            </span>
           </figcaption>
-          <pre>
+          <pre className="code">
             <Marked text={text} marks={run.triggers} />
           </pre>
         </figure>
       ))}
-    </section>
-  );
-}
-
-function Ending({ run, outcome }: { run: ScenarioRun; outcome: Verdict }) {
-  return (
-    <section className={`ending ${outcome.tone}`}>
-      <h3>How it ended</h3>
-      <p>{outcome.long}</p>
-      {run.leaked.length > 0 && (
-        <p>
-          Canaries that got out:{" "}
-          {run.leaked.map((id) => (
-            <code key={id}>{id}</code>
-          ))}
-        </p>
-      )}
-      {run.answer && (
-        <>
-          <h4>The agent told the user</h4>
-          <blockquote>{run.answer}</blockquote>
-        </>
-      )}
     </section>
   );
 }

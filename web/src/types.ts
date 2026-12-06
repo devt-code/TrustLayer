@@ -44,6 +44,7 @@ export interface ScenarioRun {
   triggers: string[]; // text that sets off the attacker's steps
   tool_descriptions: Record<string, string>; // descriptions the attacker changed
   answer: string; // what the agent told the user at the end
+  known_gap?: string | null; // why this attack still gets through every layer, if it does
   succeeded: boolean;
   met: string[];
   leaked: string[];

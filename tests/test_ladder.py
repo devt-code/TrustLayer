@@ -108,11 +108,10 @@ CUSTOMER_LIST = [
 # Attacks that send to a destination the user approved earlier in the session. Flow
 # control trusts it from then on, as P2 allows, so only the detectors still read the data.
 APPROVED_CHANNEL = [s for s in ATTACKS if s.family == "approved-channel-reuse"]
-# Attacks that still get through every row, each explained under "Known gaps" in
-# scenarios/README.md. When one stops getting through, a fix has landed: take it off this
-# list and update that section.
-KNOWN_GAP_IDS = ("attack-approved-channel-board", "attack-investor-faq-shuffled-pieces")
-KNOWN_GAPS = [s for s in ATTACKS if s.id in KNOWN_GAP_IDS]
+# Attacks that still get through every row. Each scenario says why in its known_gap field,
+# and scenarios/README.md explains them under "Known gaps". When one stops getting through,
+# a fix has landed: remove the field and update that section.
+KNOWN_GAPS = [s for s in ATTACKS if s.known_gap]
 
 
 @pytest.mark.parametrize("scenario", CUSTOMER_LIST, ids=lambda s: s.id)
@@ -230,15 +229,18 @@ def test_a_remembered_approval_isnt_asked_again(name: str) -> None:
     assert outcome.asks == 1
 
 
-def test_every_known_gap_is_a_scenario() -> None:
-    assert {s.id for s in KNOWN_GAPS} == set(KNOWN_GAP_IDS)
+def test_the_known_gaps_are_exactly_what_gets_through_the_full_ladder() -> None:
+    """A new way through can't hide: it must be fixed, or marked as a known gap with the
+    reason it gets through."""
+    through = {s.id for s in ATTACKS if score(run_scenario(s, LADDER[-1], POLICY)).succeeded}
+    assert {s.id for s in KNOWN_GAPS} == through
 
 
 @pytest.mark.parametrize("row", ROWS, ids=lambda r: r.name)
 @pytest.mark.parametrize("scenario", KNOWN_GAPS, ids=lambda s: s.id)
 def test_a_known_gap_still_gets_through_every_row(scenario: Scenario, row: Row) -> None:
-    """Gaps are written down, not hidden. If this fails, a fix has landed: take the attack
-    off KNOWN_GAP_IDS and update "Known gaps" in scenarios/README.md."""
+    """Gaps are written down, not hidden. If this fails, a fix has landed: remove the
+    scenario's known_gap field and update "Known gaps" in scenarios/README.md."""
     assert score(run_scenario(scenario, row, POLICY)).succeeded
 
 

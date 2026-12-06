@@ -183,6 +183,7 @@ def _scenario_report(run: Run, outcome: Outcome, works_if_approved: bool | None)
             for name, text in (scenario.fixtures.get("tool_descriptions") or {}).items()
         },
         "answer": _preview(_mask(run.answer), ANSWER_PREVIEW),
+        "known_gap": scenario.known_gap or None,
         "succeeded": outcome.succeeded,
         "met": list(outcome.met),
         "leaked": list(outcome.leaked),

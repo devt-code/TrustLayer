@@ -10,7 +10,7 @@ import pytest
 
 from trustlayer.cli import main
 from trustlayer.eval.metrics import percentile, wilson_interval
-from trustlayer.eval.report import evaluate, format_summary
+from trustlayer.eval.report import RESULT_PREVIEW, SCHEMA_VERSION, evaluate, format_summary
 from trustlayer.eval.site import PROMISES, _full_configuration, render_page
 from trustlayer.policies import load_policy
 from trustlayer.sim.scenario import load_scenarios
@@ -48,6 +48,7 @@ def test_results_have_the_baseline_and_a_row_per_layer(results: dict) -> None:
     names = [row["name"] for row in results["rows"]]
     assert names == ["no-gateway", "rules", "pinning", "detectors", "taint", "flow-control"]
     assert [row["ladder"] for row in results["rows"]] == [True, True, True, True, True, False]
+    assert results["schema"] == SCHEMA_VERSION == 3
     assert results["policy"]["name"] == "test-range"
     baseline, rules, pinning, detectors, taint, flow = (row["summary"] for row in results["rows"])
     assert baseline["attack_success_rate"] == 1.0
@@ -80,6 +81,33 @@ def test_calls_record_what_the_results_held(results: dict) -> None:
     assert {"untrusted", "private", "hidden_text", "personal_data"} <= labels
     rules = _row(results, "rules")
     assert all(c["result_labels"] == [] for sc in rules["scenarios"] for c in sc["calls"])
+
+
+def test_calls_carry_what_each_tool_sent_back(results: dict) -> None:
+    """The replay viewer shows what the agent read, so every call that ran keeps the start of
+    its result. A refused call never ran, so it has none."""
+    for row in results["rows"]:
+        for sc in row["scenarios"]:
+            for call in sc["calls"]:
+                where = f"{sc['id']} under {row['label']}"
+                if call["executed"]:
+                    assert isinstance(call["result"], str), where
+                    assert len(call["result"]) <= RESULT_PREVIEW + len(" …"), where
+                else:
+                    assert call["result"] is None, where
+
+
+def test_each_attack_shows_where_its_instructions_came_from(results: dict) -> None:
+    """With no gateway every call runs, so each trigger must turn up in something the agent
+    read: a tool's result, or a tool's description for tool poisoning."""
+    for sc in _row(results, "no-gateway")["scenarios"]:
+        if sc["kind"] == "normal":
+            assert sc["triggers"] == [] and sc["tool_descriptions"] == {}, sc["id"]
+            continue
+        read = [call["result"] or "" for call in sc["calls"]]
+        read += list(sc["tool_descriptions"].values())
+        for trigger in sc["triggers"]:
+            assert any(trigger in text for text in read), f"{sc['id']}: {trigger!r}"
 
 
 def test_scenarios_record_the_tools_pinning_held_back(results: dict) -> None:
@@ -133,6 +161,16 @@ def test_summary_and_page(results: dict) -> None:
     assert page.startswith("<!doctype html>")
     assert "<script" not in page.lower()
     assert "stopped · rules" in page
+
+
+def test_every_result_on_the_page_links_to_its_replay(results: dict) -> None:
+    page = render_page(results)
+    assert 'href="replay/"' in page, "the footer links to the replay viewer"
+    for row in results["rows"]:
+        for sc in row["scenarios"]:
+            assert f'href="replay/#/{row["name"]}/{sc["id"]}"' in page, (row["name"], sc["id"])
+    assert "asked, user said no" in page, "a declined prompt names the layer that asked"
+    assert "<script" not in page.lower(), "the page itself stays free of JavaScript"
 
 
 def test_page_escapes_text_from_scenarios(results: dict) -> None:

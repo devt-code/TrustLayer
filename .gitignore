@@ -17,6 +17,12 @@ results/
 _site/
 *.log
 
+# The replay viewer's packages and build (no trailing slash on node_modules: in an
+# iCloud-synced folder it's a link to node_modules.nosync, and links aren't folders to git)
+node_modules
+node_modules.nosync/
+web/dist/
+
 # Real secrets live only in a local .env, never in git
 .env
 .env.*

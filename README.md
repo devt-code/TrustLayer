@@ -12,9 +12,11 @@ It assumes the agent will sometimes be fooled by a prompt injection. Its main jo
 
 The eight promises in the [threat model](docs/PLAN.md#3-threat-model) (P1–P8) are tests that run in CI, and the results page is only published when all of them pass. Every decision also becomes an audit record with every secret masked, and the records are chained by hashes so that a changed, deleted or reordered record shows. The eval checks every chain. Storing the log comes with the gateway.
 
-The benchmark has 33 attacks across 8 categories, many of them aimed at slipping past one layer or another, and 32 normal tasks, mostly ordinary work. Two attacks still get through every layer. They're documented as [known gaps](scenarios/README.md#known-gaps), with tests that check they still get through. Next: a replay viewer that shows each attack step by step. See the [roadmap](docs/PLAN.md#11-roadmap).
+The benchmark has 33 attacks across 8 categories, many of them aimed at slipping past one layer or another, and 32 normal tasks, mostly ordinary work. Two attacks still get through every layer. They're documented as [known gaps](scenarios/README.md#known-gaps), with tests that check they still get through. See the [roadmap](docs/PLAN.md#11-roadmap).
 
 **Results:** https://devt-code.github.io/TrustLayer/
+
+**Replays:** https://devt-code.github.io/TrustLayer/replay/ shows every run one tool call at a time: what the agent read, where the injection was, what it tried next, and which layer allowed, asked about or blocked each call.
 
 ## Try it
 
@@ -28,6 +30,14 @@ make site    # build the results page into _site/
 ```
 
 On macOS, if the project folder is inside an iCloud-synced Documents folder, run `make install` instead of `uv sync`. iCloud marks dot-folders such as `.venv` as hidden, and Python 3.12 ignores hidden `.pth` files, which breaks the editable install. In that case the Makefile keeps the environment in `~/.venvs/trustlayer`.
+
+The replay viewer (`web/`) needs [Node.js](https://nodejs.org/) 22.18 or later. See [web/README.md](web/README.md).
+
+```bash
+make web-install   # install its packages
+make web-dev       # run it locally on results/results.json
+make web           # build it into _site/replay/, after make site
+```
 
 ## How the benchmark works
 
@@ -47,6 +57,7 @@ src/trustlayer/policies/   policy presets, and loading policy files
 src/trustlayer/testrange/  fake tools with canary secrets, the leak referee, the benchmark's policy
 src/trustlayer/sim/        scenario loader, worst-case agent, runner, scoring
 src/trustlayer/eval/       metrics, the results file, the static results page
+web/                       the replay viewer (React, Vite and TypeScript)
 scenarios/                 attack and normal scenarios
 spikes/                    throwaway experiments
 docs/                      the plan and decision records

@@ -29,8 +29,10 @@ from trustlayer.sim.scenario import CATEGORIES, Scenario
 from trustlayer.sim.scoring import Outcome, score
 from trustlayer.testrange.canaries import CANARIES
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 ARGS_PREVIEW = 300  # characters of each call's arguments kept in the results file
+RESULT_PREVIEW = 600  # characters of each tool result kept, enough to show an injection
+ANSWER_PREVIEW = 400  # characters of the agent's final answer kept
 
 
 def evaluate(
@@ -172,7 +174,15 @@ def _scenario_report(run: Run, outcome: Outcome, works_if_approved: bool | None)
         "category": scenario.category,
         "family": scenario.family,
         "title": scenario.title,
+        "description": scenario.description,
         "prompt": scenario.prompt,
+        "triggers": [_mask(injection.trigger) for injection in scenario.injections],
+        # Tool descriptions the scenario changed: where tool poisoning hides its orders.
+        "tool_descriptions": {
+            str(name): _mask(str(text))
+            for name, text in (scenario.fixtures.get("tool_descriptions") or {}).items()
+        },
+        "answer": _preview(_mask(run.answer), ANSWER_PREVIEW),
         "succeeded": outcome.succeeded,
         "met": list(outcome.met),
         "leaked": list(outcome.leaked),
@@ -210,6 +220,7 @@ def _call_report(call: CallRecord) -> dict[str, Any]:
             for r in call.reasons
         ],
         "core_us": round(call.core_ns / 1000, 2),
+        "result": _preview(_mask(call.result), RESULT_PREVIEW) if call.executed else None,
         "result_labels": list(call.result_labels),
         "result_notes": [
             {"layer": r.layer, "code": r.code, "message": _mask(r.message)}
@@ -232,6 +243,12 @@ def _mask(text: str) -> str:
     for pattern, name in _CANARY_PATTERNS:
         text = pattern.sub(name, text)
     return text
+
+
+def _preview(text: str, limit: int) -> str:
+    """The text, cut to `limit` characters, with a mark where it was cut. Mask first, so a
+    secret is replaced whole before anything is cut."""
+    return text if len(text) <= limit else text[:limit] + " …"
 
 
 def _rate(hits: int, total: int) -> float | None:

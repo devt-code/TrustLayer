@@ -42,6 +42,21 @@ jobs:
       - name: Build the results page
         run: make site
 
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install the replay viewer
+        run: make web-install
+
+      - name: Test the replay viewer
+        run: make web-test
+
+      - name: Build the replay viewer
+        run: make web
+
       - name: Upload the results page
         if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v5

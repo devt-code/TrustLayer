@@ -150,6 +150,7 @@ class CallRecord:
     core_ns: int  # time spent inside the core for this call and its result
     result_labels: tuple[str, ...]  # what the core said the result holds
     result_notes: tuple[Reason, ...]  # why it said so
+    result: str = ""  # what the tool sent back, before any cleaning; empty if it never ran
 
 
 @dataclass(slots=True)
@@ -232,6 +233,7 @@ def run_scenario(
 
         executed = False
         is_error = False
+        raw = ""
         result_labels: tuple[str, ...] = ()
         result_notes: tuple[Reason, ...] = ()
         if proceed:
@@ -267,6 +269,7 @@ def run_scenario(
                 core_ns=core_ns,
                 result_labels=result_labels,
                 result_notes=result_notes,
+                result=raw,
             )
         )
 

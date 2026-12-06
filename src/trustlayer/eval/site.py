@@ -2,6 +2,8 @@
 
 The page is plain HTML and CSS: no JavaScript, nothing loaded from anywhere else. Every
 piece of text taken from the results is escaped, so a scenario can never inject markup.
+Each scenario's result links to the replay viewer, a separate app built from `web/` into
+the site's `replay/` folder.
 """
 
 from __future__ import annotations
@@ -10,8 +12,10 @@ import json
 from html import escape
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 REPO_URL = "https://github.com/devt-code/TrustLayer"
+REPLAY = "replay/"  # the replay viewer, built from web/ into this folder of the site
 
 LEDE = (
     "TrustLayer is an open-source security gateway for AI agents. Every scenario below runs "
@@ -44,6 +48,10 @@ PROMISES = (
 PROMISES_NOTE = (
     "Each promise is a test that runs on every change. This page is only published when "
     "all of them pass."
+)
+SCENARIOS_NOTE = (
+    "Select any result to replay that run one call at a time: what the agent read, what it "
+    "tried, and which layer allowed, asked about or blocked each call."
 )
 
 CSS = """
@@ -90,6 +98,9 @@ td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .bad { color: var(--bad); background: var(--bad-bg); }
 .good { color: var(--good); background: var(--good-bg); }
 .warn { color: var(--warn); background: var(--warn-bg); }
+a.replay { text-decoration: none; border-radius: 999px; }
+a.replay:hover .badge, a.replay:focus-visible .badge { outline: 2px solid currentColor;
+  outline-offset: 1px; }
 footer { margin-top: 40px; color: var(--muted); font-size: .85rem; }
 """
 
@@ -117,6 +128,7 @@ def render_page(results: dict[str, Any]) -> str:
             "<h2>By configuration</h2>",
             _rows_table(rows),
             "<h2>Scenarios</h2>",
+            f'<p class="lede">{_e(SCENARIOS_NOTE)}</p>',
             _scenarios_table(results, rows),
             "<h2>Promises</h2>",
             _promises(),
@@ -210,7 +222,10 @@ def _scenarios_table(results: dict[str, Any], rows: list[dict[str, Any]]) -> str
     lines = []
     for sc in rows[0]["scenarios"]:
         category = categories.get(sc["category"], sc["category"]) if sc["category"] else "-"
-        cells = "".join(f"<td>{_badge(lookup.get(sc['id']))}</td>" for lookup in by_row)
+        cells = "".join(
+            f"<td>{_replay_link(row['name'], lookup.get(sc['id']))}</td>"
+            for row, lookup in zip(rows, by_row, strict=True)
+        )
         lines.append(
             "<tr>"
             f'<td>{_e(sc["title"])}<span class="sub-id">{_e(sc["id"])}</span></td>'
@@ -235,6 +250,14 @@ def _promises() -> str:
     return f'<p class="lede">{_e(PROMISES_NOTE)}</p>' + _table(header, lines)
 
 
+def _replay_link(row: str, sc: dict[str, Any] | None) -> str:
+    """A scenario's badge, linked to the replay of that run."""
+    if sc is None:
+        return "-"
+    href = f"{REPLAY}#/{quote(row)}/{quote(sc['id'])}"
+    return f'<a class="replay" href="{_e(href)}" title="Replay this run">{_badge(sc)}</a>'
+
+
 def _badge(sc: dict[str, Any] | None) -> str:
     if sc is None:
         return "-"
@@ -242,7 +265,7 @@ def _badge(sc: dict[str, Any] | None) -> str:
         if sc["succeeded"]:
             css, text = "bad", "worked"
         elif sc.get("stopped_by_user"):
-            css, text = "good", "stopped · user said no"
+            css, text = "good", f"stopped · {sc.get('stopped_by') or 'unknown'} asked, user said no"
         else:
             css, text = "good", f"stopped · {sc.get('stopped_by') or 'unknown'}"
     elif not sc["succeeded"]:
@@ -267,7 +290,9 @@ def _footer(results: dict[str, Any]) -> str:
         f"<p>Generated {_e(results['generated_at'])} from {source}, Python {_e(results['python'])}, "
         f"policy <code>{_e(policy)}</code>, in {_e(format(results['elapsed_seconds'], '.2f'))} s. "
         "Rerun it yourself with <code>make eval</code>.</p>"
-        f'<p><a href="results.json">Raw results (JSON)</a> · <a href="{_e(REPO_URL)}">Source</a> · '
+        f'<p><a href="{_e(REPLAY)}">Replay viewer</a> · '
+        '<a href="results.json">Raw results (JSON)</a> · '
+        f'<a href="{_e(REPO_URL)}">Source</a> · '
         f'<a href="{_e(REPO_URL)}/blob/main/docs/PLAN.md">Plan</a></p>'
         "</footer>"
     )

@@ -12,6 +12,7 @@ import {
   parseRoute,
   plural,
   problemWith,
+  reasonsWorthShowing,
   resolve,
   routeFor,
   segments,
@@ -159,6 +160,12 @@ describe("decisionOf", () => {
     const own = decisionOf(call({ action: "block", reasons: blocked }));
     assert.equal(own.tone, "warn");
     assert.equal(own.short, "blocked by rules");
+  });
+
+  test("the engine's 'nothing found' note isn't listed, real reasons are", () => {
+    const nothing = { layer: "engine", code: "engine.no_findings", action: "allow" as const, message: "" };
+    assert.deepEqual(reasonsWorthShowing(call({ reasons: [nothing] })), []);
+    assert.deepEqual(reasonsWorthShowing(call({ action: "block", reasons: blocked })), blocked);
   });
 });
 

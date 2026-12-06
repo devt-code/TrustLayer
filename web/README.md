@@ -15,8 +15,6 @@ make web-test      # type-check, then run the tests in test/
 make web           # build into _site/replay/ (run make site first)
 ```
 
-In an iCloud-synced folder, `make web-install` keeps the packages in `node_modules.nosync`, which iCloud skips, and points `node_modules` there.
-
 ## Layout
 
 ```

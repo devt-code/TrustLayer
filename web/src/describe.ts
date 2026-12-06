@@ -107,6 +107,12 @@ export function decisionOf(call: Call): Verdict {
   };
 }
 
+/** The reasons to list under a call. An allowed call carries the engine's "nothing found"
+ * note, which only repeats that it was allowed. */
+export function reasonsWorthShowing(call: Call): Call["reasons"] {
+  return call.reasons.filter((reason) => reason.code !== "engine.no_findings");
+}
+
 const LABELS: Record<string, string> = {
   untrusted: "written by a stranger",
   private: "private",

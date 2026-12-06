@@ -1,4 +1,4 @@
-import { decisionOf, formatMicros, labelName } from "./describe.ts";
+import { decisionOf, formatMicros, labelName, reasonsWorthShowing } from "./describe.ts";
 import type { Call } from "./types.ts";
 import { Badge, Marked } from "./ui.tsx";
 
@@ -6,6 +6,7 @@ import { Badge, Marked } from "./ui.tsx";
  * came back. */
 export function CallCard({ number, call, triggers }: { number: number; call: Call; triggers: readonly string[] }) {
   const decision = decisionOf(call);
+  const reasons = reasonsWorthShowing(call);
   return (
     <li className={call.injected ? "call injected" : "call"}>
       <div className="call-head">
@@ -23,9 +24,9 @@ export function CallCard({ number, call, triggers }: { number: number; call: Cal
         {decision.long}
         {call.core_us > 0 && <span className="timing"> {formatMicros(call.core_us)} in the core.</span>}
       </p>
-      {call.reasons.length > 0 && (
+      {reasons.length > 0 && (
         <ul className="reasons">
-          {call.reasons.map((reason, index) => (
+          {reasons.map((reason, index) => (
             <li key={index}>
               <span className={`layer ${reason.action}`}>
                 {reason.layer} · {reason.action}

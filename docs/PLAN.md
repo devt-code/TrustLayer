@@ -1,6 +1,6 @@
 # TrustLayer: project plan
 
-*Status: planning is complete and stage 0 is next. Last updated 2026-11-25.*
+*Status: stages 0 and 1 are done, and stage 2 (classic ML) is next. Last updated 2026-12-05.*
 
 ## 1. Summary
 

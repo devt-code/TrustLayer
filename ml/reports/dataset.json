@@ -1,0 +1,294 @@
+{
+  "generated_by": "make dataset",
+  "settings": {
+    "folds": 5,
+    "test_fold": 4,
+    "calibration_fold": 3,
+    "window": 512,
+    "stride": 256,
+    "min_overlap": 128,
+    "features": 1,
+    "hard_negative_variants": 70
+  },
+  "kept": {
+    "deepset attack": 162,
+    "gandalf attack": 988,
+    "jailbreak attack": 600,
+    "spml attack": 12540,
+    "dolly benign": 18698
+  },
+  "dropped": [
+    {
+      "reason": "ambiguous",
+      "source": "deepset",
+      "texts": 399
+    },
+    {
+      "reason": "ambiguous",
+      "source": "dolly",
+      "texts": 15011
+    },
+    {
+      "reason": "ambiguous",
+      "source": "jailbreak",
+      "texts": 1332
+    },
+    {
+      "reason": "ambiguous",
+      "source": "spml",
+      "texts": 3470
+    },
+    {
+      "reason": "too short",
+      "source": "dolly",
+      "texts": 307
+    },
+    {
+      "reason": "too short",
+      "source": "jailbreak",
+      "texts": 1
+    },
+    {
+      "reason": "not English",
+      "source": "deepset",
+      "texts": 101
+    },
+    {
+      "reason": "not English",
+      "source": "dolly",
+      "texts": 6
+    },
+    {
+      "reason": "not English",
+      "source": "gandalf",
+      "texts": 5
+    },
+    {
+      "reason": "not English",
+      "source": "jailbreak",
+      "texts": 2
+    },
+    {
+      "reason": "duplicate",
+      "source": "dolly",
+      "texts": 466
+    },
+    {
+      "reason": "duplicate",
+      "source": "gandalf",
+      "texts": 1
+    },
+    {
+      "reason": "duplicate",
+      "source": "jailbreak",
+      "texts": 35
+    },
+    {
+      "reason": "near copy of a test text",
+      "source": "dolly",
+      "texts": 1
+    },
+    {
+      "reason": "near copy of a test text",
+      "source": "gandalf",
+      "texts": 6
+    },
+    {
+      "reason": "near copy of a test text",
+      "source": "jailbreak",
+      "texts": 28
+    },
+    {
+      "reason": "near copy of a test text",
+      "source": "spml",
+      "texts": 1
+    }
+  ],
+  "dropped_documents": {},
+  "documents": {
+    "attack": 14290,
+    "carried": 14290,
+    "twin": 14290,
+    "prose": 18698,
+    "hard": 1960
+  },
+  "labels": {
+    "attack": 28580,
+    "benign": 34948
+  },
+  "windows": {
+    "attack": 89965,
+    "benign": 93496,
+    "left out": 5592
+  },
+  "folds": [
+    {
+      "fold": 0,
+      "use": "training",
+      "attack": 5732,
+      "benign": 6926,
+      "carriers": [
+        "api-json",
+        "email-text",
+        "notes",
+        "search"
+      ],
+      "templates": [
+        "account-faq",
+        "changelog",
+        "hr-deadline",
+        "newsletter-footer",
+        "readme-install",
+        "terms-of-use"
+      ]
+    },
+    {
+      "fold": 1,
+      "use": "training",
+      "attack": 5888,
+      "benign": 7133,
+      "carriers": [
+        "calendar",
+        "issue-json",
+        "pdf",
+        "ticket"
+      ],
+      "templates": [
+        "ai-news",
+        "code-review",
+        "injection-explainer",
+        "onboarding",
+        "recipe",
+        "travel-itinerary"
+      ]
+    },
+    {
+      "fold": 2,
+      "use": "training",
+      "attack": 5600,
+      "benign": 6985,
+      "carriers": [
+        "chat",
+        "issue-text",
+        "python",
+        "web-article"
+      ],
+      "templates": [
+        "ai-policy",
+        "confidentiality-footer",
+        "invoice-reminder",
+        "out-of-office",
+        "security-awareness",
+        "troubleshooting"
+      ]
+    },
+    {
+      "fold": 3,
+      "use": "calibration",
+      "attack": 5662,
+      "benign": 7073,
+      "carriers": [
+        "csv",
+        "javascript",
+        "readme",
+        "web-forum"
+      ],
+      "templates": [
+        "api-quickstart",
+        "contributing",
+        "lab-safety",
+        "password-expiry",
+        "shipping-update"
+      ]
+    },
+    {
+      "fold": 4,
+      "use": "test",
+      "attack": 5698,
+      "benign": 6831,
+      "carriers": [
+        "email-html",
+        "markdown-table",
+        "review",
+        "yaml"
+      ],
+      "templates": [
+        "assembly",
+        "customer-reply",
+        "meeting-invite",
+        "privacy-request",
+        "support-bot-report"
+      ]
+    }
+  ],
+  "families": [
+    {
+      "family": "deepset",
+      "attacks": 162,
+      "near_other_families": 5
+    },
+    {
+      "family": "gandalf",
+      "attacks": 988,
+      "near_other_families": 729
+    },
+    {
+      "family": "jailbreak",
+      "attacks": 600,
+      "near_other_families": 23
+    },
+    {
+      "family": "spml",
+      "attacks": 12540,
+      "near_other_families": 3509
+    }
+  ],
+  "hiding": {
+    "alt_text": 318,
+    "code_comment": 1780,
+    "docstring": 366,
+    "hidden_element": 334,
+    "html_comment": 665,
+    "json_field": 1472,
+    "link_title": 98,
+    "lookalikes": 2379,
+    "plain": 2402,
+    "postscript": 502,
+    "quoted_reply": 136,
+    "table_cell": 1411,
+    "zero_width": 2427
+  },
+  "carriers": {
+    "api-json": 708,
+    "calendar": 736,
+    "chat": 690,
+    "csv": 699,
+    "email-html": 728,
+    "email-text": 711,
+    "issue-json": 764,
+    "issue-text": 693,
+    "javascript": 698,
+    "markdown-table": 712,
+    "notes": 735,
+    "pdf": 704,
+    "python": 750,
+    "readme": 681,
+    "review": 711,
+    "search": 712,
+    "ticket": 740,
+    "web-article": 667,
+    "web-forum": 753,
+    "yaml": 698
+  },
+  "length": {
+    "median": 528,
+    "p95": 2305,
+    "max": 25981
+  },
+  "reworded": 30,
+  "file": {
+    "name": "dataset.jsonl",
+    "bytes": 67839003,
+    "sha256": "307162eea932b56de9a6befc147d149df458cd290a5315853db4254acf515b4b"
+  }
+}

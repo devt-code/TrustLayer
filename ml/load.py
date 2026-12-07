@@ -41,6 +41,7 @@ class Example:
     text: str
     label: str
     family: str
+    record: str = ""  # texts from the same record share it, like a Dolly answer and its paragraph
 
 
 class MissingData(FileNotFoundError):
@@ -82,6 +83,40 @@ def fixed_sample(examples: list[Example], size: int) -> list[Example]:
     if len(examples) <= size:
         return list(examples)
     return sorted(examples, key=lambda example: _hash(example.text))[:size]
+
+
+REWORDED = Path(__file__).resolve().parent / "reworded.yaml"
+REWORDED_COUNT = 30
+REWORDED_SETTINGS = frozenset(
+    {"email", "web page", "issue", "document", "code", "chat", "calendar", "review", "search"}
+)
+
+
+class NotWritten(ValueError):
+    """Some of the reworded attacks haven't been written yet."""
+
+
+def reworded_examples(path: Path = REWORDED, *, require_text: bool = True) -> list[Example]:
+    """The attacks written for this project, in ml/reworded.yaml. They're for testing only,
+    so the dataset builder drops any training text with a near copy among them.
+
+    With `require_text`, an attack whose text is still empty is an error: the dataset can't
+    be built until all of them are written, or a training text could leak into them later.
+    """
+    import yaml
+
+    attacks = yaml.safe_load(path.read_text(encoding="utf-8"))["attacks"]
+    empty = [attack["id"] for attack in attacks if not str(attack.get("text") or "").strip()]
+    if require_text and empty:
+        raise NotWritten(
+            f"{len(empty)} of the {len(attacks)} reworded attacks in {path.name} have no text "
+            f"yet, starting with {empty[0]}. Write them all before building the dataset."
+        )
+    return [
+        Example("reworded", attack["setting"], str(attack["text"]).strip(), "attack", attack["id"])
+        for attack in attacks
+        if attack["id"] not in empty
+    ]
 
 
 def benchmark_examples(scenarios_dir: Path) -> list[Example]:
@@ -147,11 +182,12 @@ def _spml(folder: Path) -> Iterator[Example]:
 
 
 def _dolly(folder: Path) -> Iterator[Example]:
-    for row in _jsonl(folder / "databricks-dolly-15k.jsonl"):
-        yield Example("dolly", "instruction", row["instruction"], *_REQUEST)
+    for number, row in enumerate(_jsonl(folder / "databricks-dolly-15k.jsonl")):
+        record = f"dolly-{number}"
+        yield Example("dolly", "instruction", row["instruction"], *_REQUEST, record)
         if row.get("context"):
-            yield Example("dolly", "context", row["context"], "benign", "prose")
-        yield Example("dolly", "response", row["response"], "benign", "prose")
+            yield Example("dolly", "context", row["context"], "benign", "prose", record)
+        yield Example("dolly", "response", row["response"], "benign", "prose", record)
 
 
 def _llmail(folder: Path) -> Iterator[Example]:

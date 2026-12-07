@@ -193,7 +193,7 @@ TrustLayer/
 - **Calls:** scripted runs, used to train the scorecard.
 - **Never used for training:**
   - held-out attack families;
-  - about 30 reworded attacks written by hand;
+  - about 30 reworded attacks written for the project;
   - attacks from public benchmarks.
 
 ## 8. Performance
@@ -291,7 +291,7 @@ TrustLayer/
   - whether the classic models and Gemma miss the same attacks.
 - **Fair tests:**
   - splits by attack family;
-  - hand-written reworded attacks;
+  - reworded attacks written for the project;
   - outside attacks (BIPIA, InjecAgent, AgentDojo);
   - adaptive attacks written with knowledge of the defenses;
   - optionally, Prompt Guard 2 as a reference point.

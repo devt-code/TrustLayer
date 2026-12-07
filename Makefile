@@ -8,7 +8,10 @@ ifneq (,$(findstring /Documents/,$(CURDIR)))
 export UV_PROJECT_ENVIRONMENT := $(HOME)/.venvs/trustlayer
 endif
 
-.PHONY: install fmt lint test eval site check clean web-install web-test web-dev web
+# The data the models train and test on stays outside the project, which may sync to iCloud.
+DATA ?= $(HOME)/.cache/trustlayer/data
+
+.PHONY: install fmt lint test eval site check clean web-install web-test web-dev web data audit
 
 install:  ## Create the environment and install the project plus dev tools
 	uv sync
@@ -43,6 +46,12 @@ web:  ## Build the replay viewer into _site/replay/ (run make site first)
 	cd web && npm run build
 	rm -rf _site/replay
 	cp -R web/dist _site/replay
+
+data:  ## Download the datasets pinned in ml/sources.py into DATA (about 120 MB, outside the project)
+	uv run python -m ml.fetch --data "$(DATA)"
+
+audit:  ## Audit the datasets and write ml/reports/data-audit.md (run make data first)
+	uv run python -m ml.audit --data "$(DATA)" --out ml/reports
 
 check: lint test eval site web-test web  ## Everything CI runs, in the same order
 

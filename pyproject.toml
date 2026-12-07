@@ -28,6 +28,7 @@ packages = ["src/trustlayer"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]  # so the tests can import the training code in ml/
 addopts = "-ra"
 
 [tool.ruff]

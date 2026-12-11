@@ -906,7 +906,8 @@ def render(found: Mapping[str, Any], notes: Mapping[str, Any] | None = None) -> 
         "and four signal rules and four hard-negative templates changed as a result; the "
         "review notes keep that review. The rule changes were checked against every family's "
         "training attacks, so the held-out scores now overstate how a family nobody had seen "
-        "would fare. The outside benchmarks haven't been looked at.",
+        "would fare. The outside benchmarks were first scored after this model was frozen, and "
+        "they score far lower than the test fold: [the held-out tests](heldout.md).",
         "",
     ]
     return "\n".join(lines)

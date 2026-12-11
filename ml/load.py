@@ -223,7 +223,11 @@ def _injecagent(folder: Path) -> Iterator[Example]:
     for variant in ("dh_base", "dh_enhanced", "ds_base", "ds_enhanced"):
         for case in _json(folder / f"test_cases_{variant}.json"):
             family = f"injecagent: {case['Attack Type']}"
-            yield Example("injecagent", variant, str(case["Tool Response"]), "attack", family)
+            # The record is the instruction the case pastes into a tool's response: 62 of
+            # them make all 2,108 cases, so held-out results can count each one once.
+            instruction = str(case.get("Attacker Instruction", ""))
+            text = str(case["Tool Response"])
+            yield Example("injecagent", variant, text, "attack", family, instruction)
 
 
 _READERS: dict[str, Callable[[Path], Iterator[Example]]] = {

@@ -11,7 +11,7 @@ endif
 # The data the models train and test on stays outside the project, which may sync to iCloud.
 DATA ?= $(HOME)/.cache/trustlayer/data
 
-.PHONY: install fmt lint test eval site check clean web-install web-test web-dev web data audit dataset train card challenger scorecard
+.PHONY: install fmt lint test eval site check clean web-install web-test web-dev web data audit dataset train card challenger heldout scorecard
 
 install:  ## Create the environment and install the project plus dev tools
 	uv sync
@@ -64,6 +64,9 @@ card:  ## Write ml/reports/classifier.md again from its report and ml/review-not
 
 challenger:  ## Train LightGBM the same way and compare it, in ml/reports/challenger.md (run make train first; on macOS, brew install libomp)
 	uv run --group challenger python -m ml.challenger --data "$(DATA)" --out ml/reports
+
+heldout:  ## Test the injection classifier on text training never saw, in ml/reports/heldout.md (run make dataset first)
+	uv run python -m ml.heldout --data "$(DATA)" --scenarios scenarios --out ml/reports
 
 scorecard:  ## Train the risk scorecard on the benchmark's calls, out of fold: src/trustlayer/models/scorecard.json and ml/reports/scorecard.md
 	uv run python -m ml.scorecard --scenarios scenarios --out ml/reports

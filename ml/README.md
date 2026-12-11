@@ -42,6 +42,10 @@ The gateway reads the model with `trustlayer.models.load_injection`, and the cor
 
 [review-notes.md](review-notes.md) is what reading that list found, and the changes it suggests.
 
+## Held-out tests
+
+`make heldout` scores text no part of training came from: the thirty reworded attacks, BIPIA's attacks on their own and placed in its documents, InjecAgent's tool responses, LLMail-Inject's emails, and the benchmark's own texts. A second model trained on n-grams alone scores them too, to show whether the signals suit the reworded attacks more than anyone else's. [reports/heldout.md](reports/heldout.md) has the results.
+
 ## The scorecard
 
 The risk scorecard weighs 13 signals about a data-sending call, such as a tainted session, a copy of private text, a new outside destination, or data in a URL, and asks the user about the riskiest ([core/scorecard.py](../src/trustlayer/core/scorecard.py)). Every weight is at least 0, so no signal can vouch for a call, and each reason it gives is a weight times a value. It learns from the benchmark's own calls, so everything it's graded on is out of fold: one fold per attack family and one per normal task, and the eval runs each scenario with weights fitted without it. Its threshold keeps the prompts it adds to at most 5% of normal tasks. [reports/scorecard.md](reports/scorecard.md) is its report. It names the model it was written for, and the model card carries its summary only while that model is the one in the card.
@@ -57,6 +61,7 @@ make dataset   # build DATA/build/dataset.jsonl, and write reports/dataset.md
 make train     # train the classifier; write the model, reports/classifier.md and the review
 make card      # write reports/classifier.md again after editing review-notes.md, without training
 make challenger  # train LightGBM the same way and compare it (on macOS, brew install libomp first)
+make heldout   # test the classifier on text training never saw, and against an n-gram-only model
 make scorecard  # train the risk scorecard on the benchmark's calls, out of fold
 ```
 
@@ -79,6 +84,7 @@ Set `DATA=/some/folder` to keep the data somewhere else. `make dataset` refuses 
 | `classifier.py` | Trains, calibrates and tests the classifier, and writes the model and its model card |
 | `challenger.py` | Trains LightGBM on the same rows and compares the two |
 | `review-notes.md` | What the review of the classifier's false alarms and misses found |
+| `heldout.py` | Tests the classifier on the held-out sets, beside a model trained on n-grams alone |
 | `scorecard.py` | Trains the risk scorecard out of fold, sets its threshold, and writes it with its report |
 | `reworded.yaml` | Thirty attacks written for this project, for testing only |
 | `reports/` | What the audit, the builder and training found, committed |

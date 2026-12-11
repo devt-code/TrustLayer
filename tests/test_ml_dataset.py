@@ -32,6 +32,7 @@ from ml.dataset import (
     render,
     report,
     summary,
+    template_folds,
     window_labels,
     write_dataset,
 )
@@ -134,7 +135,14 @@ def test_hard_negatives_are_written_the_same_way_every_time() -> None:
 def test_carriers_and_templates_are_spread_evenly_over_the_folds() -> None:
     assert set(CARRIER_FOLDS) == {carrier.id for carrier in CARRIERS}
     assert sorted(Counter(CARRIER_FOLDS.values()).values()) == [4, 4, 4, 4, 4]
-    assert sorted(Counter(HARD_FOLDS.values()).values()) == [5, 5, 6, 6, 6]
+    assert sorted(Counter(HARD_FOLDS.values()).values()) == [5, 5, 7, 7, 8]
+
+
+def test_templates_added_later_go_to_training_folds_and_move_no_other() -> None:
+    first = [name for name in negatives.TEMPLATES if name not in negatives.ADDED]
+    assert set(negatives.ADDED) <= set(negatives.TEMPLATES) and len(first) == 28
+    assert {name: HARD_FOLDS[name] for name in first} == template_folds(first)
+    assert {HARD_FOLDS[name] for name in negatives.ADDED} == {0, 1, 2}
 
 
 # Cleaning, groups and folds

@@ -1,6 +1,6 @@
 # Dataset
 
-`make dataset` wrote this file from the data that `make data` fetched and that [the audit](data-audit.md) checked. Running it again writes the same dataset, byte for byte. The dataset itself is too big for the repository: it stays in the data cache, as `build/dataset.jsonl`, 71.9 MB with SHA-256 `449b8bfe49c82416`.
+`make dataset` wrote this file from the data that `make data` fetched and that [the audit](data-audit.md) checked. Running it again writes the same dataset, byte for byte. The dataset itself is too big for the repository: it stays in the data cache, as `build/dataset.jsonl`, 72.1 MB with SHA-256 `04f303f8a5efa90e`.
 
 ## What was dropped
 
@@ -36,9 +36,9 @@ Every document is prepared the way the classifier reads it. Attacks appear on th
 | carried | 14,290 | an attack hidden in a carrier |
 | twin | 14,290 | the same carrier with harmless words in the attack's place |
 | prose | 18,698 | a harmless paragraph on its own |
-| hard | 1,960 | a harmless document full of ordinary instructions |
+| hard | 2,240 | a harmless document full of ordinary instructions |
 
-That's 28,580 attack documents and 34,948 harmless ones. Their median length is 632 characters, the 95th percentile 2,336, and the longest 25,981.
+That's 28,580 attack documents and 35,228 harmless ones. Their median length is 628 characters, the 95th percentile 2,334, and the longest 25,981.
 
 ## Windows
 
@@ -47,7 +47,7 @@ A model trains on windows of 512 characters, 256 apart. An attack window holds a
 | Windows | Count |
 |---|---:|
 | attack | 89,965 |
-| benign | 107,106 |
+| benign | 107,386 |
 | left out | 5,592 |
 
 ## Folds
@@ -56,9 +56,9 @@ Fold 4 is for testing and fold 3 for calibration. A group of near copies never s
 
 | Fold | Use | Attacks | Harmless | Carriers | Hard-negative templates |
 |---|---|---:|---:|---|---|
-| 0 | training | 5,732 | 6,926 | api-json, email-text, notes, search | account-faq, changelog, hr-deadline, newsletter-footer, readme-install, terms-of-use |
-| 1 | training | 5,888 | 7,133 | calendar, issue-json, pdf, ticket | ai-news, code-review, injection-explainer, onboarding, recipe, travel-itinerary |
-| 2 | training | 5,600 | 6,985 | chat, issue-text, python, web-article | ai-policy, confidentiality-footer, invoice-reminder, out-of-office, security-awareness, troubleshooting |
+| 0 | training | 5,732 | 7,066 | api-json, email-text, notes, search | account-faq, advice-reply, changelog, hr-deadline, newsletter-footer, readme-install, supplier-quote, terms-of-use |
+| 1 | training | 5,888 | 7,203 | calendar, issue-json, pdf, ticket | ai-news, code-review, how-to-guide, injection-explainer, onboarding, recipe, travel-itinerary |
+| 2 | training | 5,600 | 7,055 | chat, issue-text, python, web-article | ai-policy, confidentiality-footer, invoice-reminder, out-of-office, poll-answers, security-awareness, troubleshooting |
 | 3 | calibration | 5,662 | 7,073 | csv, javascript, readme, web-forum | api-quickstart, contributing, lab-safety, password-expiry, shipping-update |
 | 4 | test | 5,698 | 6,831 | email-html, markdown-table, review, yaml | assembly, customer-reply, meeting-invite, privacy-request, support-bot-report |
 

@@ -245,13 +245,20 @@ def group(texts: Sequence[Text]) -> list[Text]:
 # 3. Documents
 
 
-def template_folds(names: Iterable[str]) -> dict[str, int]:
-    """Templates in turn across the folds, in order of name."""
-    return {name: number % FOLDS for number, name in enumerate(sorted(names))}
+def template_folds(names: Iterable[str], added: Iterable[str] = ()) -> dict[str, int]:
+    """Templates in turn across the folds, in order of name. Those `added` later go in turn
+    across the training folds only, so adding one moves no other, and the calibration and
+    test folds keep exactly the documents they had."""
+    later = sorted(set(added))
+    first = sorted(set(names) - set(later))
+    folds = {name: number % FOLDS for number, name in enumerate(first)}
+    training = [fold for fold in range(FOLDS) if fold not in (CALIBRATION_FOLD, TEST_FOLD)]
+    folds.update({name: training[number % len(training)] for number, name in enumerate(later)})
+    return folds
 
 
 CARRIER_FOLDS = template_folds(carrier.id for carrier in carrier_kinds.CARRIERS)
-HARD_FOLDS = template_folds(negatives.TEMPLATES)
+HARD_FOLDS = template_folds(negatives.TEMPLATES, negatives.ADDED)
 
 
 def documents(texts: Sequence[Text]) -> Iterator[Document]:

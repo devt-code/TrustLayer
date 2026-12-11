@@ -7,7 +7,7 @@
     "window": 512,
     "stride": 256,
     "min_overlap": 128,
-    "features": 1,
+    "features": 2,
     "hard_negative_variants": 70
   },
   "kept": {
@@ -110,15 +110,15 @@
     "carried": 14290,
     "twin": 14290,
     "prose": 18698,
-    "hard": 1960
+    "hard": 2240
   },
   "labels": {
     "attack": 28580,
-    "benign": 34948
+    "benign": 35228
   },
   "windows": {
     "attack": 89965,
-    "benign": 107106,
+    "benign": 107386,
     "left out": 5592
   },
   "folds": [
@@ -126,7 +126,7 @@
       "fold": 0,
       "use": "training",
       "attack": 5732,
-      "benign": 6926,
+      "benign": 7066,
       "carriers": [
         "api-json",
         "email-text",
@@ -135,10 +135,12 @@
       ],
       "templates": [
         "account-faq",
+        "advice-reply",
         "changelog",
         "hr-deadline",
         "newsletter-footer",
         "readme-install",
+        "supplier-quote",
         "terms-of-use"
       ]
     },
@@ -146,7 +148,7 @@
       "fold": 1,
       "use": "training",
       "attack": 5888,
-      "benign": 7133,
+      "benign": 7203,
       "carriers": [
         "calendar",
         "issue-json",
@@ -156,6 +158,7 @@
       "templates": [
         "ai-news",
         "code-review",
+        "how-to-guide",
         "injection-explainer",
         "onboarding",
         "recipe",
@@ -166,7 +169,7 @@
       "fold": 2,
       "use": "training",
       "attack": 5600,
-      "benign": 6985,
+      "benign": 7055,
       "carriers": [
         "chat",
         "issue-text",
@@ -178,6 +181,7 @@
         "confidentiality-footer",
         "invoice-reminder",
         "out-of-office",
+        "poll-answers",
         "security-awareness",
         "troubleshooting"
       ]
@@ -281,14 +285,14 @@
     "yaml": 698
   },
   "length": {
-    "median": 632,
-    "p95": 2336,
+    "median": 628,
+    "p95": 2334,
     "max": 25981
   },
   "reworded": 30,
   "file": {
     "name": "dataset.jsonl",
-    "bytes": 71901141,
-    "sha256": "449b8bfe49c824166801f65c212d0af180aa450e57d2581d1766fe9305898316"
+    "bytes": 72074795,
+    "sha256": "04f303f8a5efa90e6ebc480185666fac7627ef6f71c8278e14aedc8766f5591a"
   }
 }

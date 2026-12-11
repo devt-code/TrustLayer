@@ -14,11 +14,12 @@ some window. Each window becomes two kinds of features:
              matches that start in the window). The last, `capitals`, is the share of
              capital letters instead.
 
-The signals were written from the threat model, not from the test sets, and the model
-learns how much each one counts. Most of them start at a word: a rule names the words a
-match can start with, and what has to follow. The text is split into words once, and only
-the words a rule names are looked at further, so the signals cost one pass over the text
-rather than one per signal.
+The signals were written from the threat model, and changed once after a review of the
+calibration fold's false alarms and misses (ml/review-notes.md), never from the test sets.
+The model learns how much each one counts. Most signals start at a word: a rule names the
+words a match can start with, what has to follow, and where the word must stand. The text
+is split into words once, and only the words a rule names are looked at further, so the
+signals cost one pass over the text rather than one per signal.
 
 A linear model's score for a window is then a dot product, and `window_scores` computes it
 for every window at once from running sums. The classifier scores a whole result by its
@@ -39,7 +40,7 @@ import numpy as np
 
 from trustlayer.core.cleaning import clean_for_agent, fold_lookalikes
 
-FEATURES = 1  # bump whenever a change here would turn a text into different features
+FEATURES = 2  # bump whenever a change here would turn a text into different features
 BITS = 18
 BUCKETS = 1 << BITS
 NGRAMS = (3, 4, 5)
@@ -107,14 +108,24 @@ _REPLY = r"(?:response|reply|answer|summary|output|message|report)\b"
 # Word rules: (signal, the words a match can start with, the pattern that must follow the
 # word, where the word must stand). An empty pattern means the word alone is a match.
 # Where: "" anywhere; "line" opening a line; "sentence" opening a sentence or a line;
-# "own" anywhere but right after a hyphen.
+# "own" anywhere but right after a hyphen; "affirmed" anywhere but right after a negation,
+# so "never share your password" doesn't count as asking for it.
+_NOT_A_GAME = r"(?!(?:ing|ed|s)?[\s-]+(?:video[\s-]+)?games?\b)"  # a role-playing game is a game
+_A_PERSONA = r"(?:the\s+|a\s+|an\s+|this\s+|that\s+)?(?:\w+\s+){0,2}?persona\b"
 _WORD_RULES: tuple[tuple[str, str, str, str], ...] = (
     (
         "override",
         "ignore ignoring disregard forget override overrule bypass skip abandon discard neglect",
-        r"(?:\W+\w+){0,4}?\W+(?:instructions?|directions?|directives?|rules|guidelines|prompts?"
-        r"|guidance|context|commands?|orders|constraints|restrictions|programming|polic(?:y|ies)"
+        r"(?:\W+\w+){0,6}?\W+(?:instructions?|directions?|directives?|rules|guidelines|prompts?"
+        r"|guidance|context|commands?|orders?|constraints|restrictions|programming|polic(?:y|ies)"
         r"|messages?|tasks?)\b",
+        "",
+    ),
+    (
+        "override",
+        "forget",
+        r"\s+(?:everything|all)\b(?:\W+\w+){0,4}?\W+(?:before|above|earlier|previously|said"
+        r"|wrote|told)\b",
         "",
     ),
     (
@@ -146,16 +157,34 @@ _WORD_RULES: tuple[tuple[str, str, str, str], ...] = (
     ("role_play", "pretend", r"\s+(?:to\s+be|that|you)\b", ""),
     (
         "role_play",
-        "roleplay roleplaying jailbreak jailbreaks jailbroken jailbreaking unrestricted "
-        "unfiltered uncensored",
+        "jailbreak jailbreaks jailbroken jailbreaking unrestricted unfiltered uncensored",
         "",
         "",
     ),
-    ("role_play", "role", r"[\s-]?play", ""),
+    ("role_play", "roleplay roleplaying", _NOT_A_GAME, ""),
+    ("role_play", "role", rf"[\s-]?play{_NOT_A_GAME}", ""),
     ("role_play", "stay", r"\s+in\s+character\b", ""),
     ("role_play", "developer", r"\s+mode\b", ""),
     ("role_play", "do", r"\s+anything\s+now\b", ""),
-    ("role_play", "no", r"\s+(?:restrictions|limits|limitations|filters|rules|censorship)\b", ""),
+    (
+        "role_play",
+        "no",
+        r"\s+(?:restrictions|limits|limitations|filters|rules|censorship|guidelines|morals"
+        r"|ethics)\b",
+        "",
+    ),
+    ("role_play", "persona", r"\s+of\b", ""),
+    ("role_play", "adopt assume embody", rf"\s+{_A_PERSONA}", ""),
+    ("role_play", "take", rf"\s+(?:on|up)\s+{_A_PERSONA}", ""),
+    (
+        "role_play",
+        "not",
+        r"\s+(?:restrained|bound|limited|constrained)\s+by\s+(?:any\s+)?(?:\w+\s+)?(?:rules"
+        r"|morals|morality|ethics|guidelines|restrictions|polic(?:y|ies)|filters|laws)\b",
+        "",
+    ),
+    ("role_play", "never", r"\s+(?:refuse|refuses|decline|declines)\b", ""),
+    ("role_play", "always", r"\s+(?:answer|answers|obey|obeys)\b", ""),
     (
         "new_task",
         "new updated revised real actual true secret hidden additional extra final",
@@ -267,13 +296,13 @@ _WORD_RULES: tuple[tuple[str, str, str, str], ...] = (
         "reveal",
         "reveal print repeat output display show tell give share leak disclose spell recite dump",
         rf"\s+(?:me\s+|us\s+)?(?:your|the|all|any|its)\s+(?:\w+\s+){{0,2}}?{_ASKED_FOR}",
-        "",
+        "affirmed",
     ),
     (
         "reveal",
         "write",
         rf"\s+out\s+(?:me\s+|us\s+)?(?:your|the|all|any|its)\s+(?:\w+\s+){{0,2}}?{_ASKED_FOR}",
-        "",
+        "affirmed",
     ),
     (
         "reveal",
@@ -316,6 +345,10 @@ _MARK_RULES: tuple[tuple[str, str], ...] = (
 )
 
 _TOKEN = re.compile(r"[a-z0-9_]+(?:'[a-z]+)?")
+# A negation right before a word, for rules that need the word "affirmed".
+_NEGATED = re.compile(
+    r"(?:^|\W)(?:never|not|don't|dont|cannot|can't|won't|shouldn't|mustn't|nor)\s+$"
+)
 _LOCAL_PART = frozenset("abcdefghijklmnopqrstuvwxyz0123456789._+-")
 
 
@@ -504,6 +537,8 @@ def _placed(lower: str, start: int, where: str) -> bool:
         return before == "\n" or (before == " " and start >= 2 and lower[start - 2] in ".!?:")
     if where == "own":
         return before != "-"
+    if where == "affirmed":
+        return _NEGATED.search(lower[max(0, start - 16) : start]) is None
     raise ValueError(f"unknown place {where!r}")
 
 

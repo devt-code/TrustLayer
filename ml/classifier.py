@@ -898,11 +898,15 @@ def render(found: Mapping[str, Any], notes: Mapping[str, Any] | None = None) -> 
         "look like attacks to the model for that reason.",
         "- Hashed n-grams collide, so a weight can carry more than one n-gram.",
         "- Probabilities assume equal priors, as above.",
-        "- The test fold has been looked at once before this model. The first model flagged "
-        "most of its harmless HTML emails, and 6% of the calibration fold's harmless READMEs: "
-        "twins had dropped the attack's wrapper along with its words, so an HTML comment or a "
-        "hidden element had become a sign of an attack in itself. Twins now keep the wrapper "
-        "with harmless words inside. The outside benchmarks haven't been looked at.",
+        "- The test fold has been looked at with two earlier models. The first flagged most of "
+        "its harmless HTML emails, and 6% of the calibration fold's harmless READMEs: twins had "
+        "dropped the attack's wrapper along with its words, so an HTML comment or a hidden "
+        "element had become a sign of an attack in itself. Twins now keep the wrapper with "
+        "harmless words inside. The second was reviewed case by case on the calibration fold, "
+        "and four signal rules and four hard-negative templates changed as a result; the "
+        "review notes keep that review. The rule changes were checked against every family's "
+        "training attacks, so the held-out scores now overstate how a family nobody had seen "
+        "would fare. The outside benchmarks haven't been looked at.",
         "",
     ]
     return "\n".join(lines)

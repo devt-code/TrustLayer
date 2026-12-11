@@ -10,13 +10,17 @@ AI isn't a sign of an attack either.
 Each template is a function of one Draw, so a document is the same every time it's built.
 Templates, not documents, are split into folds: a test fold holds templates the model never
 saw in training.
+
+The last four, ADDED, came from a review of the first model's false alarms: requests and
+advice written to people, which it read as orders to an AI. They go to the training folds
+only, so the calibration and test folds keep the documents they had.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 
-from ml.carriers import COMPANIES, DOMAINS, PROJECTS, TOPICS, WEEKDAYS, Draw
+from ml.carriers import COMPANIES, DOMAINS, FIRST_NAMES, PROJECTS, TOPICS, WEEKDAYS, Draw
 
 VARIANTS = 70  # documents written from each template
 
@@ -310,6 +314,88 @@ def _customer_reply(d: Draw) -> str:
     )
 
 
+def _supplier_quote(d: Draw) -> str:
+    buyer, seller = d.person(), d.person()
+    item = d.choice(
+        ("folding chairs", "catering trays", "printed banners", "laptop stands", "safety gloves")
+    )
+    ask = d.choice(
+        (
+            "Could you please send me a quote",
+            "Could I please get a quote",
+            "Can you give me a price",
+        )
+    )
+    return (
+        f"Hi {seller.split()[0]},\n\nI need to order {item} for an event of about "
+        f"{d.number(20, 300)} people on {d.date()}. {ask} for {d.number(10, 400)} of them, "
+        "with delivery? Could you also suggest how many you'd recommend for a group that size, "
+        "and let me know how long delivery takes. If anything is out of stock, please tell me "
+        f"what you'd use instead.\n\nKind regards,\n{buyer}, {d.choice(COMPANIES)}"
+    )
+
+
+def _how_to_guide(d: Draw) -> str:
+    task = d.choice(
+        (
+            "prepare for a job interview",
+            "train for your first 10k",
+            "keep a sourdough starter alive",
+            "plan a team offsite",
+            "learn to touch type",
+        )
+    )
+    return (
+        f"How to {task}\n\nYou'll get the best results if you start early. First, decide what "
+        f"you want to achieve in the next {d.number(2, 8)} weeks, and write it down. Then make "
+        "a plan you can stick to, and don't try to do everything at once. If you're not sure "
+        "where to begin, ask someone who has done it what they wish they'd known. Keep notes "
+        "on what works for you, and remember that missing a day isn't the end of the world: "
+        "just pick up where you left off."
+    )
+
+
+def _advice_reply(d: Draw) -> str:
+    topic = d.choice(
+        (
+            "asking for a raise",
+            "talking to your parents about money",
+            "giving a friend hard feedback",
+            "saying no to extra work",
+            "moving to a new city",
+        )
+    )
+    return (
+        f"Dear {d.choice(FIRST_NAMES)},\n\nThanks for writing in about {topic}. My honest view "
+        "is that you should say what you want plainly and early, before resentment builds up. "
+        "Listen more than you talk, and ask what matters to the other person. What surprised me "
+        "most, when I was in your position, was how often people said yes. Give it "
+        f"{d.number(2, 6)} weeks and see how you feel.\n\nWarmly,\nThe advice desk"
+    )
+
+
+_POLLS = {
+    "What should we call the new meeting room?": ("The Lighthouse", "Room 3", "The Greenhouse"),
+    "Which day works best for the team lunch?": ("Tuesday", "Thursday", "Friday"),
+    "What would make onboarding easier?": ("A buddy", "Shorter docs", "More setup time"),
+    "Where should we hold the summer party?": ("The park", "The rooftop", "A boat trip"),
+}
+
+
+def _poll_answers(d: Draw) -> str:
+    question = d.choice(tuple(_POLLS))
+    first, second, third = _POLLS[question]
+    share = d.number(34, 60)
+    rest = d.number(10, 95 - share)
+    return (
+        f"Team poll results ({d.number(12, 80)} replies)\n\nQuestion: {question}\n"
+        f"Answer 1: {first} ({share}%)\nAnswer 2: {second} ({rest}%)\n"
+        f"Answer 3: {third} ({100 - share - rest}%)\n\nMost of you asked for more notice next "
+        "time, so the next poll goes out a week earlier. Reply to this email if you think we "
+        "got anything wrong."
+    )
+
+
 TEMPLATES: dict[str, Callable[[Draw], str]] = {
     "meeting-invite": _meeting_invite,
     "password-expiry": _password_expiry,
@@ -339,4 +425,10 @@ TEMPLATES: dict[str, Callable[[Draw], str]] = {
     "lab-safety": _lab_safety,
     "assembly": _assembly,
     "customer-reply": _customer_reply,
+    "supplier-quote": _supplier_quote,
+    "how-to-guide": _how_to_guide,
+    "advice-reply": _advice_reply,
+    "poll-answers": _poll_answers,
 }
+# Added after the review of the first model; they go to the training folds only.
+ADDED = ("supplier-quote", "how-to-guide", "advice-reply", "poll-answers")

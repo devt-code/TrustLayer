@@ -2,7 +2,7 @@
   "generated_by": "make challenger",
   "against": {
     "file": "classifier.json",
-    "model": "1993ab8004e85d02c4823e3d6dbf95e25e544c185d19e09e82458535c45cd976"
+    "model": "fb5b88443363c6c3f796ec91a8faaf0085f1f51942fc06379329c01b96feec41"
   },
   "params": {
     "objective": "binary",
@@ -18,50 +18,50 @@
     "verbosity": -1
   },
   "test": {
-    "rounds": 141,
-    "auc": 0.997167,
-    "average_precision": 0.997285,
+    "rounds": 151,
+    "auc": 0.997405,
+    "average_precision": 0.997534,
     "at": [
       {
         "rate": 0.01,
-        "threshold": 0.966136,
-        "caught": 0.981572,
-        "false_alarms": 0.03206
+        "threshold": 0.974506,
+        "caught": 0.980519,
+        "false_alarms": 0.020641
       },
       {
         "rate": 0.001,
-        "threshold": 3.097828,
-        "caught": 0.959108,
-        "false_alarms": 0.002196
+        "threshold": 3.612668,
+        "caught": 0.949105,
+        "false_alarms": 0.001318
       }
     ],
     "by_family": [
       {
         "name": "deepset",
         "flagged": [
-          0.475,
-          0.375
+          0.5,
+          0.275
         ]
       },
       {
         "name": "gandalf",
         "flagged": [
-          0.939614,
-          0.852657
+          0.929952,
+          0.830918
         ]
       },
       {
         "name": "jailbreak",
         "flagged": [
-          0.927007,
-          0.879562
+          0.937956,
+          0.850365
         ]
       },
       {
         "name": "spml",
         "flagged": [
-          0.992153,
-          0.977062
+          0.990946,
+          0.969819
         ]
       }
     ]
@@ -69,59 +69,59 @@
   "held_out": [
     {
       "family": "deepset",
-      "rounds": 181,
+      "rounds": 176,
       "attacks": 324,
       "caught": [
-        0.469136,
-        0.311728
+        0.490741,
+        0.330247
       ],
       "false_alarms": [
-        0.018738,
-        0.001464
+        0.018006,
+        0.00161
       ],
-      "auc": 0.893576
+      "auc": 0.896603
     },
     {
       "family": "gandalf",
-      "rounds": 134,
+      "rounds": 136,
       "attacks": 1976,
       "caught": [
-        0.739879,
-        0.515688
+        0.74747,
+        0.564271
       ],
       "false_alarms": [
-        0.019031,
-        0.001171
+        0.009223,
+        0.000732
       ],
-      "auc": 0.970297
+      "auc": 0.973237
     },
     {
       "family": "jailbreak",
-      "rounds": 107,
+      "rounds": 91,
       "attacks": 1200,
       "caught": [
-        0.845,
-        0.576667
+        0.835833,
+        0.54
       ],
       "false_alarms": [
-        0.021373,
-        0.001318
+        0.010247,
+        0.001025
       ],
-      "auc": 0.982576
+      "auc": 0.984837
     },
     {
       "family": "spml",
-      "rounds": 52,
+      "rounds": 64,
       "attacks": 25080,
       "caught": [
-        0.685606,
-        0.485566
+        0.688557,
+        0.579904
       ],
       "false_alarms": [
-        0.016396,
-        0.000878
+        0.015078,
+        0.001903
       ],
-      "auc": 0.967495
+      "auc": 0.966741
     }
   ],
   "comparison": {
@@ -131,9 +131,9 @@
       "jailbreak",
       "spml"
     ],
-    "logistic": 0.672488,
-    "lightgbm": 0.684905,
-    "difference": 0.012417,
+    "logistic": 0.697647,
+    "lightgbm": 0.69065,
+    "difference": -0.006996,
     "margin": 0.02,
     "earns_a_place": false
   }

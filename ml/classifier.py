@@ -1,6 +1,7 @@
 """Train the injection classifier, test it, and write its model card.
 
-    uv run python -m ml.classifier [--data DIR] [--out DIR] [--model FILE]
+    uv run python -m ml.classifier [--data DIR] [--out DIR] [--model FILE] [--notes FILE]
+    uv run python -m ml.classifier --card [--out DIR] [--notes FILE]
 
 1. Read the dataset that `make dataset` built, and turn the documents of the training folds
    into rows, one for each labelled window (ml/windows.py).
@@ -18,6 +19,10 @@
    (ml/reports/classifier.md and .json), and the calibration fold's worst false alarms and
    misses to review (DATA/build/review.md, outside the repository).
 
+What the review found goes in ml/review-notes.md, which names the model it was written for.
+The model card carries its summary while that model is the one in the card. `--card` writes
+the card again from classifier.json and the notes, without training.
+
 Every score comes from the float32 weights the model file stores, through the same function
 the gateway calls, so the thresholds set here hold there exactly.
 """
@@ -28,6 +33,7 @@ import argparse
 import hashlib
 import io
 import json
+import re
 import sys
 import time
 import warnings
@@ -54,6 +60,7 @@ REVIEW = 20  # false alarms and misses each, for the review
 TOP = 8  # n-grams shown for each direction in the review
 MODEL = Path("src/trustlayer/models/injection.npz")
 REVIEW_FILE = "review.md"
+NOTES = Path("ml/review-notes.md")  # what the review found, written up
 
 
 # The model
@@ -641,8 +648,56 @@ def _rounded(value: Any) -> Any:
     return value
 
 
-def render(found: Mapping[str, Any]) -> str:
-    """The model card as Markdown."""
+_NOTES_MODEL = re.compile(r"SHA-256 `([0-9a-f]{64})`")
+_IN_SHORT = "## In short"
+
+
+def read_notes(path: Path) -> dict[str, Any] | None:
+    """The review notes, if there are any: the model they were written for (the first
+    SHA-256 in them) and their summary (the lines under "## In short")."""
+    if not path.exists():
+        return None
+    text = path.read_text(encoding="utf-8")
+    model = _NOTES_MODEL.search(text)
+    lines = text.splitlines()
+    if model is None or _IN_SHORT not in lines:
+        raise ValueError(
+            f"{path} must name the model it reviewed (SHA-256 `<64 hex digits>`) and have "
+            f"an {_IN_SHORT!r} section"
+        )
+    start = lines.index(_IN_SHORT) + 1
+    end = next((i for i in range(start, len(lines)) if lines[i].startswith("#")), len(lines))
+    summary = "\n".join(lines[start:end]).strip()
+    if not summary:
+        raise ValueError(f"{path}: the {_IN_SHORT!r} section is empty")
+    return {"sha256": model.group(1), "summary": summary.splitlines()}
+
+
+def _review_section(found: Mapping[str, Any], notes: Mapping[str, Any] | None) -> list[str]:
+    """The review's summary, if the notes were written for this model."""
+    listed = (
+        f"the calibration fold's {found['review']['false_alarms']} strongest false alarms and "
+        f"{found['review']['misses']} weakest misses at the "
+        f"{_percent(found['model']['thresholds'][0]['false_alarms'])} threshold"
+    )
+    link = f"[{NOTES.name}](../{NOTES.name})"
+    if notes is None:
+        body = [f"`make train` wrote {listed} to the data cache. They haven't been written up yet."]
+    elif notes["sha256"] != found["model"]["sha256"]:
+        body = [
+            f"The review in {link} is of another model (SHA-256 `{notes['sha256'][:16]}`), so it "
+            f"may not hold for this one. `make train` wrote this model's list, {listed}, to the "
+            "data cache."
+        ]
+    else:
+        body = [f"Reading {listed}, one by one, showed this. {link} goes through each case.", ""]
+        body += notes["summary"]
+    return ["## Review", "", *body, ""]
+
+
+def render(found: Mapping[str, Any], notes: Mapping[str, Any] | None = None) -> str:
+    """The model card as Markdown, with the review's summary if `notes` (from `read_notes`)
+    were written for this model."""
     model, training, test = found["model"], found["training"], found["test"]
     rates = [entry["false_alarms"] for entry in model["thresholds"]]
     rows_of = training["group_rows"]
@@ -831,6 +886,7 @@ def render(found: Mapping[str, Any]) -> str:
             "lr",
         ),
         "",
+        *_review_section(found, notes),
         "## Limits",
         "",
         "- English only: the training texts are, and texts in other languages were left out.",
@@ -960,7 +1016,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--data", type=Path, default=default_data_dir(), help="the data cache")
     parser.add_argument("--out", type=Path, default=Path("ml/reports"))
     parser.add_argument("--model", type=Path, default=MODEL)
+    parser.add_argument("--notes", type=Path, default=NOTES, help="the review notes")
+    parser.add_argument(
+        "--card",
+        action="store_true",
+        help="only write the model card again, from classifier.json and the review notes",
+    )
     args = parser.parse_args(argv)
+    notes = read_notes(args.notes)  # before training, so a mistake in them shows at once
+    if args.card:
+        return write_card(args.out, notes)
     dataset = args.data / "build" / DATASET
     if not dataset.exists():
         print(f"error: {dataset} is missing; run make dataset first", file=sys.stderr)
@@ -976,8 +1041,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     (args.out / "classifier.json").write_text(
         json.dumps(found, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
-    (args.out / "classifier.md").write_text(render(found), encoding="utf-8")
+    (args.out / "classifier.md").write_text(render(found, notes), encoding="utf-8")
     print(summary(found, time.perf_counter() - started, args.model, args.out, review))
+    return 0
+
+
+def write_card(out: Path, notes: Mapping[str, Any] | None) -> int:
+    """Write the model card again from the report and the review notes, without training."""
+    report_path = out / "classifier.json"
+    if not report_path.exists():
+        print(f"error: {report_path} is missing; run make train first", file=sys.stderr)
+        return 2
+    found = json.loads(report_path.read_text(encoding="utf-8"))
+    card = out / "classifier.md"
+    card.write_text(render(found, notes), encoding="utf-8")
+    if notes is None:
+        state = "with no review notes"
+    elif notes["sha256"] != found["model"]["sha256"]:
+        state = f"but the review notes are of another model, {notes['sha256'][:16]}"
+    else:
+        state = f"with the review of model {notes['sha256'][:16]}"
+    print(f"Wrote {card}, {state}")
     return 0
 
 

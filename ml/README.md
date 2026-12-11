@@ -38,6 +38,8 @@ A logistic regression scores every 512-character window of a tool result, and th
 - tests on the test fold, and again with each attack family left out of training in turn, along with every text holding a near copy of it;
 - writes the 20 strongest false alarms and the 20 weakest misses of the calibration fold to `DATA/build/review.md`, with the n-grams and signals behind each score. The test fold stays out of the review.
 
+[review-notes.md](review-notes.md) is what reading that list found, and the changes it suggests. It names the model it was written for, and the model card carries its summary only while that model is the one in the card.
+
 LightGBM is the challenger: the same rows, weights, thresholds and tests. It takes the logistic regression's place only if it catches more of the held-out families by at least 2 points, because it would cost the gateway more. [reports/classifier.md](reports/classifier.md) is the model card, and [reports/challenger.md](reports/challenger.md) the comparison.
 
 ## Commands
@@ -47,6 +49,7 @@ make data      # download the pinned datasets, about 120 MB
 make audit     # write reports/data-audit.md and reports/data-audit.json
 make dataset   # build DATA/build/dataset.jsonl, and write reports/dataset.md
 make train     # train the classifier; write the model, reports/classifier.md and the review
+make card      # write reports/classifier.md again after editing review-notes.md, without training
 make challenger  # train LightGBM the same way and compare it (on macOS, brew install libomp first)
 ```
 
@@ -68,5 +71,6 @@ Set `DATA=/some/folder` to keep the data somewhere else. `make dataset` refuses 
 | `metrics.py` | AUC, catch rates at a false-alarm rate, thresholds, Platt scaling and calibration, in NumPy |
 | `classifier.py` | Trains, calibrates and tests the classifier, and writes the model and its model card |
 | `challenger.py` | Trains LightGBM on the same rows and compares the two |
+| `review-notes.md` | What the review of the classifier's false alarms and misses found |
 | `reworded.yaml` | Thirty attacks written for this project, for testing only |
 | `reports/` | What the audit, the builder and training found, committed |

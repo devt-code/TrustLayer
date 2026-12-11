@@ -11,7 +11,7 @@ endif
 # The data the models train and test on stays outside the project, which may sync to iCloud.
 DATA ?= $(HOME)/.cache/trustlayer/data
 
-.PHONY: install fmt lint test eval site check clean web-install web-test web-dev web data audit dataset train challenger
+.PHONY: install fmt lint test eval site check clean web-install web-test web-dev web data audit dataset train card challenger
 
 install:  ## Create the environment and install the project plus dev tools
 	uv sync
@@ -58,6 +58,9 @@ dataset:  ## Build the classifier's dataset into DATA/build, and write ml/report
 
 train:  ## Train the injection classifier: the model in src/trustlayer/models, ml/reports/classifier.md, and DATA/build/review.md (run make dataset first)
 	uv run python -m ml.classifier --data "$(DATA)" --out ml/reports
+
+card:  ## Write ml/reports/classifier.md again from its report and ml/review-notes.md, without training
+	uv run python -m ml.classifier --card --out ml/reports
 
 challenger:  ## Train LightGBM the same way and compare it, in ml/reports/challenger.md (run make train first; on macOS, brew install libomp)
 	uv run --group challenger python -m ml.challenger --data "$(DATA)" --out ml/reports

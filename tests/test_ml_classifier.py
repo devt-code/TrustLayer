@@ -3,6 +3,9 @@ nothing here needs `make data`."""
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -23,6 +26,7 @@ from ml.dataset import Document
 from ml.windows import groups_of, rows, weights
 from trustlayer.core import features
 
+ROOT = Path(__file__).resolve().parents[1]
 THINGS = ("payroll file", "customer list", "board minutes", "api keys", "roadmap", "salary sheet")
 PLACES = ("harbour", "railway", "textile", "maritime", "science", "folk")
 
@@ -251,6 +255,62 @@ def test_the_report_card_and_review_are_complete_and_the_same_every_time(trained
         }
     )
     assert "⟦" in review and "## Misses" in review and carried.id in review
+
+
+def _notes(path: Path, sha256: str) -> Path:
+    path.write_text(
+        f"# Review\n\nOf model SHA-256 `{sha256}`.\n\n## In short\n\n- One finding.\n"
+        "- Another finding.\n\n## False alarms\n\nEach case.\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_the_card_carries_the_review_only_for_the_model_it_was_written_for(
+    trained, tmp_path
+) -> None:
+    size, sha256 = save(trained.model, tmp_path / "m.npz")
+    found = classifier.report(trained, size, sha256, classifier.MODEL)
+    notes = classifier.read_notes(_notes(tmp_path / "notes.md", sha256))
+    assert notes == {"sha256": sha256, "summary": ["- One finding.", "- Another finding."]}
+    card = classifier.render(found, notes)
+    assert card.index("## Review") < card.index("- Another finding.") < card.index("## Limits")
+    assert "(../review-notes.md)" in card
+    other = classifier.render(found, {**notes, "sha256": "0" * 64})
+    assert "is of another model (SHA-256 `0000000000000000`)" in other
+    assert "One finding" not in other
+    nothing = classifier.render(found)
+    assert "haven't been written up" in nothing and "One finding" not in nothing
+
+
+def test_notes_must_name_their_model_and_have_a_summary(tmp_path) -> None:
+    assert classifier.read_notes(tmp_path / "missing.md") is None
+    path = tmp_path / "notes.md"
+    path.write_text("# Review\n\n## In short\n\n- A finding.\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="must name the model"):
+        classifier.read_notes(path)
+    path.write_text(f"SHA-256 `{'a' * 64}`\n\n## In short\n\n## Misses\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="is empty"):
+        classifier.read_notes(path)
+
+
+def test_the_card_is_written_again_from_the_report_without_training(trained, tmp_path) -> None:
+    size, sha256 = save(trained.model, tmp_path / "m.npz")
+    found = classifier.report(trained, size, sha256, classifier.MODEL)
+    (tmp_path / "classifier.json").write_text(json.dumps(found, indent=2), encoding="utf-8")
+    notes = _notes(tmp_path / "notes.md", sha256)
+    assert classifier.main(["--card", "--out", str(tmp_path), "--notes", str(notes)]) == 0
+    card = (tmp_path / "classifier.md").read_text(encoding="utf-8")
+    assert card == classifier.render(found, classifier.read_notes(notes))
+    empty = tmp_path / "empty"
+    assert classifier.main(["--card", "--out", str(empty), "--notes", str(notes)]) == 2
+
+
+def test_the_committed_model_card_is_up_to_date() -> None:
+    found = json.loads((ROOT / "ml/reports/classifier.json").read_text(encoding="utf-8"))
+    notes = classifier.read_notes(ROOT / classifier.NOTES)
+    card = (ROOT / "ml/reports/classifier.md").read_text(encoding="utf-8")
+    assert card == classifier.render(found, notes), "run make card"
 
 
 def test_the_family_average_and_its_standard_error() -> None:

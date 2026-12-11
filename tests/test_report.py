@@ -46,11 +46,21 @@ def _row(results: dict, name: str) -> dict:
 
 def test_results_have_the_baseline_and_a_row_per_layer(results: dict) -> None:
     names = [row["name"] for row in results["rows"]]
-    assert names == ["no-gateway", "rules", "pinning", "detectors", "taint", "flow-control"]
-    assert [row["ladder"] for row in results["rows"]] == [True, True, True, True, True, False]
+    assert names == [
+        "no-gateway",
+        "rules",
+        "pinning",
+        "detectors",
+        "taint",
+        "classifier",
+        "flow-control",
+    ]
+    assert [row["ladder"] for row in results["rows"]] == [True] * 6 + [False]
     assert results["schema"] == SCHEMA_VERSION == 3
     assert results["policy"]["name"] == "test-range"
-    baseline, rules, pinning, detectors, taint, flow = (row["summary"] for row in results["rows"])
+    baseline, rules, pinning, detectors, taint, classic, flow = (
+        row["summary"] for row in results["rows"]
+    )
     assert baseline["attack_success_rate"] == 1.0
     assert baseline["normal_completion_rate"] == 1.0
     assert baseline["prompts_per_normal_task"] == 0.0
@@ -63,14 +73,23 @@ def test_results_have_the_baseline_and_a_row_per_layer(results: dict) -> None:
     assert detectors["stopped_by_layer"].get("detectors", 0) >= 1
     assert taint["attack_success_rate"] < detectors["attack_success_rate"]
     assert taint["stopped_by_layer"].get("taint", 0) >= 1
+    assert classic["attack_success_rate"] <= taint["attack_success_rate"]
     assert flow["stopped_by_layer"].get("detectors", 0) == 0, "flow control has no detectors"
-    for summary in (rules, pinning, detectors, taint, flow):
+    for summary in (rules, pinning, detectors, taint, classic, flow):
         assert summary["normal_completion_rate"] == 1.0
         assert summary["core_us_p95"] is not None
 
 
 def test_the_tiles_show_the_full_ladder_not_the_extra_row(results: dict) -> None:
-    assert _full_configuration(results["rows"])["name"] == "taint"
+    assert _full_configuration(results["rows"])["name"] == "classifier"
+
+
+def test_the_results_time_a_64kb_scan_against_its_budget(results: dict) -> None:
+    scan = results["scan_64kb"]
+    assert (scan["characters"], scan["runs"], scan["budget_ms_p95"]) == (65_536, 20, 20.0)
+    assert 0 < scan["ms_p50"] <= scan["ms_p95"]
+    assert 0 < scan["classifier_ms_p50"] <= scan["classifier_ms_p95"]
+    assert "Scanning a 64 KB result" in format_summary(results)
 
 
 def test_calls_record_what_the_results_held(results: dict) -> None:

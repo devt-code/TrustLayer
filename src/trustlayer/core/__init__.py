@@ -5,6 +5,7 @@ the network, the disk, the clock, MCP or any framework; the shell around it does
 that and passes plain values in. tests/test_core_purity.py enforces the rule.
 """
 
+from trustlayer.core.classifier import Classifier
 from trustlayer.core.engine import (
     LAYERS,
     Config,
@@ -45,6 +46,7 @@ __all__ = [
     "EMPTY_POLICY",
     "LAYERS",
     "Action",
+    "Classifier",
     "Config",
     "Decision",
     "Pending",

@@ -26,6 +26,7 @@ const LAYERS: Record<string, string> = {
   rules: "the rules",
   detectors: "the detectors",
   taint: "flow control (taint)",
+  classifier: "the injection classifier",
 };
 
 export function layerInSentence(layer: string | null | undefined): string {

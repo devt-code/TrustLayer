@@ -8,6 +8,7 @@ core, because we measure before we optimize.
 
 from __future__ import annotations
 
+import functools
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -33,6 +34,7 @@ from trustlayer.core import (
     record_answer,
 )
 from trustlayer.core.messages import declined
+from trustlayer.models import load_injection
 from trustlayer.sim.agent import PlannedCall, WorstCaseAgent
 from trustlayer.sim.scenario import Scenario
 from trustlayer.testrange import ToolSpec, World, build_world
@@ -119,6 +121,17 @@ ROWS: tuple[Row, ...] = (
         layers=frozenset({"rules", "pinning", "detectors", "taint"}),
     ),
     Row(
+        name="classifier",
+        label="+ Classic ML",
+        description=(
+            "Adds the injection classifier: every result is labelled, and one that likely "
+            "holds instructions for the agent taints the session even when it comes from the "
+            "user's own files."
+        ),
+        gateway=True,
+        layers=frozenset({"rules", "pinning", "detectors", "taint", "classifier"}),
+    ),
+    Row(
         name="flow-control",
         label="Flow control only",
         description=(
@@ -178,6 +191,7 @@ class Run:
 
 
 _STRAIGHT_THROUGH = Decision(Action.ALLOW)
+_classifier = functools.cache(load_injection)  # read from disk once, the first time a row needs it
 
 
 def run_scenario(
@@ -189,7 +203,8 @@ def run_scenario(
     """
     if user not in USERS:
         raise ValueError(f"unknown user {user!r}; expected one of {', '.join(USERS)}")
-    config = Config(policy=policy, layers=row.layers, pins=PINS)
+    classifier = _classifier() if "classifier" in row.layers else None
+    config = Config(policy=policy, layers=row.layers, pins=PINS, classifier=classifier)
     world = build_world(scenario.fixtures)
     agent = WorstCaseAgent(scenario)
     session = Session(session_id=scenario.id)

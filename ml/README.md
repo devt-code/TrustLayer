@@ -38,6 +38,8 @@ A logistic regression scores every 512-character window of a tool result, and th
 - tests on the test fold, and again with each attack family left out of training in turn, along with every text holding a near copy of it;
 - writes the 20 strongest false alarms and the 20 weakest misses of the calibration fold to `DATA/build/review.md`, with the n-grams and signals behind each score. The test fold stays out of the review.
 
+The gateway reads the model with `trustlayer.models.load_injection`, and the core runs it on every tool result ([core/classifier.py](../src/trustlayer/core/classifier.py)): a result above the 1% threshold is labelled a possible injection, and one above the 0.1% threshold a likely one, which taints the session if reading it didn't already.
+
 [review-notes.md](review-notes.md) is what reading that list found, and the changes it suggests. It names the model it was written for, and the model card carries its summary only while that model is the one in the card.
 
 LightGBM is the challenger: the same rows, weights, thresholds and tests. It takes the logistic regression's place only if it catches more of the held-out families by at least 2 points, because it would cost the gateway more. [reports/classifier.md](reports/classifier.md) is the model card, and [reports/challenger.md](reports/challenger.md) the comparison.

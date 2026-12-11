@@ -16,23 +16,37 @@ import platform
 import re
 import time
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from trustlayer import __version__
-from trustlayer.core import Policy, verify_chain
+from trustlayer.core import (
+    Config,
+    Policy,
+    Session,
+    ToolCall,
+    ToolResult,
+    classifier,
+    inspect_result,
+    verify_chain,
+)
 from trustlayer.eval.metrics import percentile, wilson_interval
+from trustlayer.models import load_injection
 from trustlayer.sim.runner import ROWS, CallRecord, Row, Run, run_scenario
 from trustlayer.sim.scenario import CATEGORIES, Scenario
 from trustlayer.sim.scoring import Outcome, score
+from trustlayer.testrange import fixtures
 from trustlayer.testrange.canaries import CANARIES
 
 SCHEMA_VERSION = 3
 ARGS_PREVIEW = 300  # characters of each call's arguments kept in the results file
 RESULT_PREVIEW = 600  # characters of each tool result kept, enough to show an injection
 ANSWER_PREVIEW = 400  # characters of the agent's final answer kept
+SCAN_SIZE = 65_536  # characters of the big result timed against the budget in PLAN.md
+SCAN_RUNS = 20
+SCAN_BUDGET_MS = 20.0  # p95, from docs/PLAN.md, section 8; enforced in CI from stage 6
 
 
 def evaluate(
@@ -63,7 +77,45 @@ def evaluate(
         },
         "categories": CATEGORIES,
         "rows": row_reports,
+        "scan_64kb": scan_latency(policy),
     }
+
+
+def scan_latency(policy: Policy) -> dict[str, Any]:
+    """How long the core takes over a 64 KB result, read from the user's own files so that
+    every result check runs: the detectors, provenance's fingerprints and the classifier,
+    which is also timed on its own. Measured, not yet enforced: CI enforces the budget
+    from stage 6."""
+    texts = [*fixtures.BASE_FILES.values(), *fixtures.BASE_PAGES.values()]
+    joined = "\n\n".join(texts)
+    page = (joined * (SCAN_SIZE // len(joined) + 1))[:SCAN_SIZE]
+    model = load_injection()
+    layers = frozenset({"detectors", "taint", "classifier"})
+    config = Config(policy=policy, layers=layers, classifier=model)
+    call = ToolCall("scan", "scan#1", "files", "read_file", {"path": "docs/big-page.md"}, at=1.0)
+    result = ToolResult(call.call_id, page, at=1.0)
+    every_check = _timed(lambda: inspect_result(config, Session("scan"), call, result))
+    alone = _timed(lambda: classifier.assess(model, page))
+    return {
+        "characters": len(page),
+        "runs": SCAN_RUNS,
+        "ms_p50": _round(percentile(every_check, 50)),
+        "ms_p95": _round(percentile(every_check, 95)),
+        "classifier_ms_p50": _round(percentile(alone, 50)),
+        "classifier_ms_p95": _round(percentile(alone, 95)),
+        "budget_ms_p95": SCAN_BUDGET_MS,
+    }
+
+
+def _timed(work: Callable[[], object]) -> list[float]:
+    """Milliseconds for each of SCAN_RUNS runs, after one that warms up NumPy."""
+    work()
+    times = []
+    for _ in range(SCAN_RUNS):
+        start = time.perf_counter_ns()
+        work()
+        times.append((time.perf_counter_ns() - start) / 1e6)
+    return times
 
 
 def write_results(results: dict[str, Any], path: str | Path) -> Path:
@@ -98,6 +150,16 @@ def format_summary(results: Mapping[str, Any]) -> str:
         "",
         "Brackets show the 95% confidence interval. Only by asking: attacks that would have",
         "worked if the user had approved every prompt.",
+    ]
+    scan = results.get("scan_64kb")
+    if scan:
+        lines += [
+            "",
+            f"Scanning a 64 KB result: p95 {scan['ms_p95']:.1f} ms with the detectors, taint "
+            f"and the classifier, of which the classifier {scan['classifier_ms_p95']:.1f} ms "
+            f"(budget: p95 under {scan['budget_ms_p95']:.0f} ms)",
+        ]
+    lines += [
         "",
         "Which layer stopped each attack:",
     ]

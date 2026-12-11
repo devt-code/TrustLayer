@@ -13,7 +13,9 @@ A layer runs only when the config switches it on, so the eval can measure what e
 adds. A layer that breaks never lets a risky call through: a data-sending or destructive
 call is blocked, and a read goes ahead (promise P7).
 
-Built so far: pinning; rules; cleaning and detectors; taint, provenance and session rules.
+Built so far: pinning; rules; cleaning and detectors; taint, provenance and session rules;
+and the injection classifier, which labels results and taints the session for a likely
+injection that reading it didn't taint already.
 
 Besides the two entry points, the shell calls `inspect_tools` whenever a server lists its
 tools, `record_answer` after the user answers an approval prompt, and `reset_taint` when
@@ -25,7 +27,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
-from trustlayer.core import detectors, messages, pinning, rules, taint
+from trustlayer.core import classifier, detectors, messages, pinning, rules, taint
+from trustlayer.core.classifier import Classifier
 from trustlayer.core.events import (
     Action,
     Decision,
@@ -47,17 +50,21 @@ LAYERS = ("pinning", "rules", "detectors", "taint", "classifier", "judge")
 
 @dataclass(frozen=True, slots=True)
 class Config:
-    """What the core runs with: the policy, the layers switched on, and the pins (the tool
-    definitions the user approved, by name)."""
+    """What the core runs with: the policy, the layers switched on, the pins (the tool
+    definitions the user approved, by name), and the injection classifier, which the
+    classifier layer needs. The shell loads it with trustlayer.models.load_injection."""
 
     policy: Policy = EMPTY_POLICY
     layers: frozenset[str] = frozenset()
     pins: Mapping[str, ToolDefinition] = field(default_factory=dict)
+    classifier: Classifier | None = None
 
     def __post_init__(self) -> None:
         unknown = sorted(self.layers - set(LAYERS))
         if unknown:
             raise ValueError(f"unknown layer {unknown[0]!r}; the layers are {', '.join(LAYERS)}")
+        if "classifier" in self.layers and self.classifier is None:
+            raise ValueError("the classifier layer needs a classifier; load one first")
 
 
 CallCheck = Callable[[Config, Session, ToolCall], tuple[Verdict, Session]]
@@ -169,7 +176,9 @@ def inspect_result(
     """Check what a tool sent back, before the agent sees it: cleaning, then scanning, then
     labelling. A result is never held back, because reads always go ahead.
 
-    With the detectors switched off, the content passes through unchanged and unlabelled.
+    With the detectors switched off, the content passes through unchanged. The classifier
+    labels the result as the tool sent it, which its features clean the way the agent sees
+    it, and it never changes the content.
     """
     content = result.content
     labels: frozenset[str] = frozenset()
@@ -187,9 +196,33 @@ def inspect_result(
                     "passed on unscanned.",
                 ),
             )
+    found: classifier.Assessment | None = None
+    unclassified = False
+    if "classifier" in config.layers and config.classifier is not None:
+        try:
+            found = classifier.assess(config.classifier, result.content)
+        except Exception as exc:  # a broken classifier mustn't stop a read; assume the worst
+            unclassified = True
+            labels |= {classifier.UNCLASSIFIED}
+            notes += (
+                Reason(
+                    classifier.LAYER,
+                    "engine.check_failed",
+                    f"The classifier failed on this result ({type(exc).__name__}), so it was "
+                    "passed on unlabelled, and the session counts as tainted.",
+                ),
+            )
+        else:
+            if found.label is not None:
+                labels |= {found.label}
+                notes += (classifier.explain(config.classifier, found),)
     if "taint" in config.layers:
         try:
             session = taint.observe_result(config.policy, session, call, result)
+            if unclassified:
+                session = taint.mark(session, classifier.UNCHECKED, result.at)
+            elif found is not None and found.label == classifier.LIKELY:
+                session = taint.observe_injection(config.policy, session, call, result.at)
         except Exception:  # assume the worst about a result taint couldn't check
             session = taint.mark_unchecked(session, result.at)
     decision = ResultDecision(content=content, labels=labels, reasons=notes)

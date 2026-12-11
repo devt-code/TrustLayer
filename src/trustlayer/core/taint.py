@@ -162,15 +162,34 @@ def _session_rules(
 def observe_result(policy: Policy, session: Session, call: ToolCall, result: ToolResult) -> Session:
     """Remember what a result means for the session: a stranger's text taints it, and
     private text gets fingerprinted."""
-    kinds = policy.kinds_of(call.name)
-    if "reads_untrusted" in kinds or _reads_untrusted_path(policy, call):
+    if reads_untrusted(policy, call):
         return _taint(session, describe(call), result.at)
-    if "reads_private" in kinds and not result.is_error:
+    if "reads_private" in policy.kinds_of(call.name) and not result.is_error:
         found = fingerprints(result.content)
         if found:
             texts = (*session.private_texts, PrivateText(describe(call), found))
             return replace(session, private_texts=texts[-MAX_PRIVATE_TEXTS:])
     return session
+
+
+def observe_injection(policy: Policy, session: Session, call: ToolCall, at: float) -> Session:
+    """Taint the session for a result the classifier found likely to hold an injection,
+    unless reading it tainted the session already. This is how a planted instruction in
+    the user's own files makes later sends ask too. It only ever adds taint (P6)."""
+    if reads_untrusted(policy, call):
+        return session
+    return _taint(session, f"a likely injection in {describe(call)}", at)
+
+
+def reads_untrusted(policy: Policy, call: ToolCall) -> bool:
+    """Whether the call reads text that strangers can write: a tool of that kind, or a
+    file under one of the policy's untrusted paths."""
+    return "reads_untrusted" in policy.kinds_of(call.name) or _reads_untrusted_path(policy, call)
+
+
+def mark(session: Session, source: str, at: float) -> Session:
+    """Taint the session, naming `source` as the reason."""
+    return _taint(session, source, at)
 
 
 def mark_unchecked(session: Session, at: float) -> Session:

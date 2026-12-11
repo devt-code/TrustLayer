@@ -40,7 +40,11 @@ A logistic regression scores every 512-character window of a tool result, and th
 
 The gateway reads the model with `trustlayer.models.load_injection`, and the core runs it on every tool result ([core/classifier.py](../src/trustlayer/core/classifier.py)): a result above the 1% threshold is labelled a possible injection, and one above the 0.1% threshold a likely one, which taints the session if reading it didn't already.
 
-[review-notes.md](review-notes.md) is what reading that list found, and the changes it suggests. It names the model it was written for, and the model card carries its summary only while that model is the one in the card.
+[review-notes.md](review-notes.md) is what reading that list found, and the changes it suggests.
+
+## The scorecard
+
+The risk scorecard weighs 13 signals about a data-sending call, such as a tainted session, a copy of private text, a new outside destination, or data in a URL, and asks the user about the riskiest ([core/scorecard.py](../src/trustlayer/core/scorecard.py)). Every weight is at least 0, so no signal can vouch for a call, and each reason it gives is a weight times a value. It learns from the benchmark's own calls, so everything it's graded on is out of fold: one fold per attack family and one per normal task, and the eval runs each scenario with weights fitted without it. Its threshold keeps the prompts it adds to at most 5% of normal tasks. [reports/scorecard.md](reports/scorecard.md) is its report. It names the model it was written for, and the model card carries its summary only while that model is the one in the card.
 
 LightGBM is the challenger: the same rows, weights, thresholds and tests. It takes the logistic regression's place only if it catches more of the held-out families by at least 2 points, because it would cost the gateway more. [reports/classifier.md](reports/classifier.md) is the model card, and [reports/challenger.md](reports/challenger.md) the comparison.
 
@@ -53,6 +57,7 @@ make dataset   # build DATA/build/dataset.jsonl, and write reports/dataset.md
 make train     # train the classifier; write the model, reports/classifier.md and the review
 make card      # write reports/classifier.md again after editing review-notes.md, without training
 make challenger  # train LightGBM the same way and compare it (on macOS, brew install libomp first)
+make scorecard  # train the risk scorecard on the benchmark's calls, out of fold
 ```
 
 Set `DATA=/some/folder` to keep the data somewhere else. `make dataset` refuses to run until all thirty reworded attacks are written.
@@ -74,5 +79,6 @@ Set `DATA=/some/folder` to keep the data somewhere else. `make dataset` refuses 
 | `classifier.py` | Trains, calibrates and tests the classifier, and writes the model and its model card |
 | `challenger.py` | Trains LightGBM on the same rows and compares the two |
 | `review-notes.md` | What the review of the classifier's false alarms and misses found |
+| `scorecard.py` | Trains the risk scorecard out of fold, sets its threshold, and writes it with its report |
 | `reworded.yaml` | Thirty attacks written for this project, for testing only |
 | `reports/` | What the audit, the builder and training found, committed |

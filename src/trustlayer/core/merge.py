@@ -45,7 +45,7 @@ def tighten(call: ToolCall, decision: Decision, advice: Verdict, advisor: str) -
     reasons = tuple(
         sorted((*decision.reasons, *capped), key=lambda reason: reason.action, reverse=True)
     )
-    return Decision(action, reasons, _message(call, action, reasons))
+    return Decision(action, reasons, _message(call, action, reasons), decision.signals)
 
 
 def advice_missing(policy: Policy, call: ToolCall, decision: Decision, advisor: str) -> Decision:
@@ -61,7 +61,7 @@ def advice_missing(policy: Policy, call: ToolCall, decision: Decision, advisor: 
         Action.BLOCK,
     )
     reasons = (reason, *decision.reasons)
-    return Decision(Action.BLOCK, reasons, messages.blocked(call, reasons))
+    return Decision(Action.BLOCK, reasons, messages.blocked(call, reasons), decision.signals)
 
 
 def _message(call: ToolCall, action: Action, reasons: tuple[Reason, ...]) -> str:

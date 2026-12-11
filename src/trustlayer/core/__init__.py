@@ -40,6 +40,7 @@ from trustlayer.core.records import (
     to_dict,
     verify_chain,
 )
+from trustlayer.core.scorecard import Scorecard
 
 __all__ = [
     "CEILINGS",
@@ -56,6 +57,7 @@ __all__ = [
     "Reason",
     "Record",
     "ResultDecision",
+    "Scorecard",
     "Session",
     "ToolCall",
     "ToolDefinition",

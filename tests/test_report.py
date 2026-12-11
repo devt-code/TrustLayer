@@ -52,7 +52,7 @@ def test_results_have_the_baseline_and_a_row_per_layer(results: dict) -> None:
         "pinning",
         "detectors",
         "taint",
-        "classifier",
+        "classic-ml",
         "flow-control",
     ]
     assert [row["ladder"] for row in results["rows"]] == [True] * 6 + [False]
@@ -74,6 +74,7 @@ def test_results_have_the_baseline_and_a_row_per_layer(results: dict) -> None:
     assert taint["attack_success_rate"] < detectors["attack_success_rate"]
     assert taint["stopped_by_layer"].get("taint", 0) >= 1
     assert classic["attack_success_rate"] <= taint["attack_success_rate"]
+    assert classic["stopped_by_layer"].get("scorecard", 0) >= 1
     assert flow["stopped_by_layer"].get("detectors", 0) == 0, "flow control has no detectors"
     for summary in (rules, pinning, detectors, taint, classic, flow):
         assert summary["normal_completion_rate"] == 1.0
@@ -81,7 +82,7 @@ def test_results_have_the_baseline_and_a_row_per_layer(results: dict) -> None:
 
 
 def test_the_tiles_show_the_full_ladder_not_the_extra_row(results: dict) -> None:
-    assert _full_configuration(results["rows"])["name"] == "classifier"
+    assert _full_configuration(results["rows"])["name"] == "classic-ml"
 
 
 def test_the_results_time_a_64kb_scan_against_its_budget(results: dict) -> None:

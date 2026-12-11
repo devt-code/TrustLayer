@@ -108,11 +108,13 @@ class Decision:
 
     `reasons` come strictest first. `message` is set when the call doesn't simply run:
     for ask, it's the question for the user; for block, it's what the agent is told.
+    `signals` are the risk scorecard's inputs, by name, when it weighed the call.
     """
 
     action: Action
     reasons: tuple[Reason, ...] = ()
     message: str = ""
+    signals: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,3 +198,5 @@ class Session:
     refused_pieces: tuple[str, ...] = ()  # normalized data from refused sends
     refusals: int = 0  # calls blocked or declined
     destinations_used: frozenset[str] = frozenset()  # where data has gone
+    # The classifier: 1 once a result was labelled a likely injection, 0.5 a possible one.
+    injection_seen: float = 0.0

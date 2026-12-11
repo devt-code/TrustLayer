@@ -14,8 +14,9 @@ adds. A layer that breaks never lets a risky call through: a data-sending or des
 call is blocked, and a read goes ahead (promise P7).
 
 Built so far: pinning; rules; cleaning and detectors; taint, provenance and session rules;
-and the injection classifier, which labels results and taints the session for a likely
-injection that reading it didn't taint already.
+the injection classifier, which labels results and taints the session for a likely
+injection that reading it didn't taint already; and the risk scorecard, which weighs every
+signal about a data-sending call and asks about the riskiest.
 
 Besides the two entry points, the shell calls `inspect_tools` whenever a server lists its
 tools, `record_answer` after the user answers an approval prompt, and `reset_taint` when
@@ -27,7 +28,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
-from trustlayer.core import classifier, detectors, messages, pinning, rules, taint
+from trustlayer.core import classifier, detectors, messages, pinning, rules, scorecard, taint
 from trustlayer.core.classifier import Classifier
 from trustlayer.core.events import (
     Action,
@@ -43,21 +44,23 @@ from trustlayer.core.events import (
     strictest,
 )
 from trustlayer.core.policy import EMPTY_POLICY, UNKNOWN_TOOL_KINDS, Policy
+from trustlayer.core.scorecard import Scorecard
 
 # Every layer, in pipeline order. A config names the ones it switches on.
-LAYERS = ("pinning", "rules", "detectors", "taint", "classifier", "judge")
+LAYERS = ("pinning", "rules", "detectors", "taint", "classifier", "scorecard", "judge")
 
 
 @dataclass(frozen=True, slots=True)
 class Config:
     """What the core runs with: the policy, the layers switched on, the pins (the tool
-    definitions the user approved, by name), and the injection classifier, which the
-    classifier layer needs. The shell loads it with trustlayer.models.load_injection."""
+    definitions the user approved, by name), and the trained models the classifier and
+    scorecard layers need. The shell loads those with trustlayer.models."""
 
     policy: Policy = EMPTY_POLICY
     layers: frozenset[str] = frozenset()
     pins: Mapping[str, ToolDefinition] = field(default_factory=dict)
     classifier: Classifier | None = None
+    scorecard: Scorecard | None = None
 
     def __post_init__(self) -> None:
         unknown = sorted(self.layers - set(LAYERS))
@@ -65,6 +68,8 @@ class Config:
             raise ValueError(f"unknown layer {unknown[0]!r}; the layers are {', '.join(LAYERS)}")
         if "classifier" in self.layers and self.classifier is None:
             raise ValueError("the classifier layer needs a classifier; load one first")
+        if "scorecard" in self.layers and self.scorecard is None:
+            raise ValueError("the scorecard layer needs a scorecard; load one first")
 
 
 CallCheck = Callable[[Config, Session, ToolCall], tuple[Verdict, Session]]
@@ -131,6 +136,16 @@ def inspect_call(config: Config, session: Session, call: ToolCall) -> tuple[Deci
             verdict = _check_failed(config.policy, call, layer, exc)
         reasons.extend(verdict.reasons)
 
+    signals: tuple[tuple[str, float], ...] = ()
+    if "scorecard" in config.layers and config.scorecard is not None:
+        try:
+            if "sends" in config.policy.kinds_of(call.name):
+                values = scorecard.signals(config.policy, session, call)
+                signals = tuple(zip(scorecard.SIGNALS, values, strict=True))
+                reasons.extend(scorecard.check(config.scorecard, values).reasons)
+        except Exception as exc:  # P7, as for every other check
+            reasons.extend(_check_failed(config.policy, call, "scorecard", exc).reasons)
+
     if not reasons:
         reasons.append(_NO_FINDINGS if config.layers else _NO_LAYERS)
     ordered = tuple(sorted(reasons, key=lambda reason: reason.action, reverse=True))
@@ -143,7 +158,7 @@ def inspect_call(config: Config, session: Session, call: ToolCall) -> tuple[Deci
         message = ""
     if "taint" in config.layers:
         session = taint.settle(session, call, action)
-    decision = Decision(action=action, reasons=ordered, message=message)
+    decision = Decision(action=action, reasons=ordered, message=message, signals=signals)
     return decision, replace(session, calls_seen=session.calls_seen + 1)
 
 
@@ -216,6 +231,8 @@ def inspect_result(
             if found.label is not None:
                 labels |= {found.label}
                 notes += (classifier.explain(config.classifier, found),)
+                seen = 1.0 if found.label == classifier.LIKELY else 0.5
+                session = replace(session, injection_seen=max(session.injection_seen, seen))
     if "taint" in config.layers:
         try:
             session = taint.observe_result(config.policy, session, call, result)

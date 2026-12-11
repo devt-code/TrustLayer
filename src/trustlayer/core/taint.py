@@ -236,6 +236,16 @@ def reset(session: Session) -> Session:
     return replace(session, tainted_by=(), tainted_at=None, refusals=0)
 
 
+def destinations_of(policy: Policy, call: ToolCall) -> tuple[str, ...]:
+    """Where a call sends data, as taint names destinations."""
+    return _destinations(policy, call)
+
+
+def outgoing_prints(call: ToolCall) -> list[tuple[str, frozenset[int]]]:
+    """Each argument's fingerprints, decoded readings included, as provenance compares them."""
+    return _outgoing(call)
+
+
 def describe(call: ToolCall) -> str:
     """A short name for a call, used to say where text came from."""
     shown = ", ".join(f"{name}={text}" for name, text in call.argument_texts())

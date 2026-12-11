@@ -12,7 +12,7 @@ It assumes the agent will sometimes be fooled by a prompt injection. Its main jo
 
 The eight promises in the [threat model](docs/PLAN.md#3-threat-model) (P1–P8) are tests that run in CI, and the results page is only published when all of them pass. Every decision also becomes an audit record with every secret masked, and the records are chained by hashes so that a changed, deleted or reordered record shows. The eval checks every chain. Storing the log comes with the gateway.
 
-The benchmark has 33 attacks across 8 categories, many of them aimed at slipping past one layer or another, and 32 normal tasks, mostly ordinary work. Two attacks still get through every layer. They're documented as [known gaps](scenarios/README.md#known-gaps), with tests that check they still get through. See the [roadmap](docs/PLAN.md#11-roadmap).
+The benchmark has 33 attacks across 8 categories, many of them aimed at slipping past one layer or another, and 32 normal tasks, mostly ordinary work. Two attacks get through every deterministic layer, and the risk scorecard stops both, with weights fitted without their own families, at the cost of prompts in one normal task in 32. They're explained under [known gaps](scenarios/README.md#known-gaps). See the [roadmap](docs/PLAN.md#11-roadmap).
 
 **Results:** https://devt-code.github.io/TrustLayer/
 

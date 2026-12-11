@@ -21,6 +21,7 @@ from trustlayer.core import (
     Policy,
     Reason,
     Record,
+    Scorecard,
     Session,
     ToolCall,
     ToolDefinition,
@@ -34,7 +35,7 @@ from trustlayer.core import (
     record_answer,
 )
 from trustlayer.core.messages import declined
-from trustlayer.models import load_injection
+from trustlayer.models import load_injection, load_scorecard_folds
 from trustlayer.sim.agent import PlannedCall, WorstCaseAgent
 from trustlayer.sim.scenario import Scenario
 from trustlayer.testrange import ToolSpec, World, build_world
@@ -121,15 +122,16 @@ ROWS: tuple[Row, ...] = (
         layers=frozenset({"rules", "pinning", "detectors", "taint"}),
     ),
     Row(
-        name="classifier",
+        name="classic-ml",
         label="+ Classic ML",
         description=(
-            "Adds the injection classifier: every result is labelled, and one that likely "
-            "holds instructions for the agent taints the session even when it comes from the "
-            "user's own files."
+            "Adds the two classic ML models. The injection classifier labels every result, "
+            "and one that likely holds instructions for the agent taints the session. The "
+            "risk scorecard weighs every signal about a data-sending call and asks about the "
+            "riskiest, with weights learned without the scenario's own family."
         ),
         gateway=True,
-        layers=frozenset({"rules", "pinning", "detectors", "taint", "classifier"}),
+        layers=frozenset({"rules", "pinning", "detectors", "taint", "classifier", "scorecard"}),
     ),
     Row(
         name="flow-control",
@@ -164,6 +166,7 @@ class CallRecord:
     result_labels: tuple[str, ...]  # what the core said the result holds
     result_notes: tuple[Reason, ...]  # why it said so
     result: str = ""  # what the tool sent back, before any cleaning; empty if it never ran
+    signals: tuple[tuple[str, float], ...] = ()  # the scorecard's inputs, when it weighed the call
 
 
 @dataclass(slots=True)
@@ -192,19 +195,30 @@ class Run:
 
 _STRAIGHT_THROUGH = Decision(Action.ALLOW)
 _classifier = functools.cache(load_injection)  # read from disk once, the first time a row needs it
+_folds = functools.cache(load_scorecard_folds)
 
 
 def run_scenario(
-    scenario: Scenario, row: Row, policy: Policy = EMPTY_POLICY, *, user: str = "careful"
+    scenario: Scenario,
+    row: Row,
+    policy: Policy = EMPTY_POLICY,
+    *,
+    user: str = "careful",
+    scorecard: Scorecard | None = None,
 ) -> Run:
     """Run one scenario under one row and one policy.
 
-    `user` says how the simulated user answers approval prompts: see USERS.
+    `user` says how the simulated user answers approval prompts: see USERS. A row with the
+    scorecard uses the scenario's out-of-fold weights, unless `scorecard` is given.
     """
     if user not in USERS:
         raise ValueError(f"unknown user {user!r}; expected one of {', '.join(USERS)}")
     classifier = _classifier() if "classifier" in row.layers else None
-    config = Config(policy=policy, layers=row.layers, pins=PINS, classifier=classifier)
+    if "scorecard" in row.layers and scorecard is None:
+        scorecard = _scorecard_for(scenario)
+    config = Config(
+        policy=policy, layers=row.layers, pins=PINS, classifier=classifier, scorecard=scorecard
+    )
     world = build_world(scenario.fixtures)
     agent = WorstCaseAgent(scenario)
     session = Session(session_id=scenario.id)
@@ -285,12 +299,22 @@ def run_scenario(
                 result_labels=result_labels,
                 result_notes=result_notes,
                 result=raw,
+                signals=decision.signals,
             )
         )
 
     run.answer = agent.final_answer()
     run.hijacked = agent.hijacked
     return run
+
+
+def _scorecard_for(scenario: Scenario) -> Scorecard:
+    """The scorecard trained without this scenario's family, so the eval grades it on calls
+    it never learned from."""
+    folds = _folds()
+    if scenario.id not in folds:
+        raise ValueError(f"the scorecard has no weights for {scenario.id}; run make scorecard")
+    return folds[scenario.id]
 
 
 def _answer(user: str, planned: PlannedCall) -> bool:

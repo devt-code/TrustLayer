@@ -283,6 +283,7 @@ def _call_report(call: CallRecord) -> dict[str, Any]:
             for r in call.reasons
         ],
         "core_us": round(call.core_ns / 1000, 2),
+        "signals": {name: round(value, 4) for name, value in call.signals} or None,
         "result": _preview(_mask(call.result), RESULT_PREVIEW) if call.executed else None,
         "result_labels": list(call.result_labels),
         "result_notes": [

@@ -45,6 +45,7 @@ from trustlayer.core import (
     Policy,
     PolicyError,
     Reason,
+    Scorecard,
     Session,
     ToolCall,
     ToolDefinition,
@@ -61,6 +62,7 @@ from trustlayer.core import (
     policy_from_dict,
     record_answer,
     rules,
+    scorecard,
     strictest,
     taint,
     tighten,
@@ -425,7 +427,13 @@ def test_p6_the_classifier_only_adds_labels_and_taint(
     assert labelled.content == plain.content, "it never changes what the agent reads"
     assert plain.labels <= labelled.labels
     assert set(left.tainted_by) <= set(tainted.tainted_by)
-    unchanged = replace(tainted, tainted_by=left.tainted_by, tainted_at=left.tainted_at)
+    assert tainted.injection_seen >= left.injection_seen
+    unchanged = replace(
+        tainted,
+        tainted_by=left.tainted_by,
+        tainted_at=left.tainted_at,
+        injection_seen=left.injection_seen,
+    )
     assert unchanged == left, "and it changes nothing else in the session"
 
 
@@ -449,6 +457,40 @@ def test_p6_after_any_result_the_classifier_never_loosens_a_send(
     # Every reason stays. The engine's note that nothing was found goes once something is.
     found = {reason for reason in without.reasons if reason.code != "engine.no_findings"}
     assert found <= set(with_classifier.reasons)
+
+
+@given(
+    weights=st.lists(
+        st.floats(0, 5, allow_nan=False),
+        min_size=len(scorecard.SIGNALS),
+        max_size=len(scorecard.SIGNALS),
+    ),
+    bias=st.floats(-5, 5, allow_nan=False),
+    threshold=st.floats(-5, 5, allow_nan=False),
+    reader=st.sampled_from(EVERY_TOOL),
+    sender=st.sampled_from(EVERY_TOOL),
+    before=plain_text,
+    layers=st.sampled_from(WITH_TAINT),
+)
+def test_p6_the_scorecard_can_only_add_a_prompt(
+    weights: list[float],
+    bias: float,
+    threshold: float,
+    reader: str,
+    sender: str,
+    before: str,
+    layers: frozenset[str],
+) -> None:
+    card = Scorecard(tuple(weights), bias, threshold)
+    session = _after_reading(Config(BASE, layers), reader, before, path="docs/notes.md")
+    send = _call(sender, "c2", 2.0, to="sam@outside.example", url="https://site.example/a?q=1")
+    without, _ = inspect_call(Config(BASE, layers), session, send)
+    weighed, _ = inspect_call(Config(BASE, layers | {"scorecard"}, scorecard=card), session, send)
+    assert without.action <= weighed.action <= max(without.action, Action.ASK), (
+        "never looser, and alone it never blocks"
+    )
+    found = {reason for reason in without.reasons if reason.code != "engine.no_findings"}
+    assert found <= set(weighed.reasons)
 
 
 # P7

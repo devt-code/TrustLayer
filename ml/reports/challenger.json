@@ -1,0 +1,140 @@
+{
+  "generated_by": "make challenger",
+  "against": {
+    "file": "classifier.json",
+    "model": "1993ab8004e85d02c4823e3d6dbf95e25e544c185d19e09e82458535c45cd976"
+  },
+  "params": {
+    "objective": "binary",
+    "learning_rate": 0.1,
+    "num_leaves": 63,
+    "min_data_in_leaf": 50,
+    "feature_fraction": 0.3,
+    "lambda_l2": 1.0,
+    "max_bin": 63,
+    "deterministic": true,
+    "force_row_wise": true,
+    "seed": 0,
+    "verbosity": -1
+  },
+  "test": {
+    "rounds": 141,
+    "auc": 0.997167,
+    "average_precision": 0.997285,
+    "at": [
+      {
+        "rate": 0.01,
+        "threshold": 0.966136,
+        "caught": 0.981572,
+        "false_alarms": 0.03206
+      },
+      {
+        "rate": 0.001,
+        "threshold": 3.097828,
+        "caught": 0.959108,
+        "false_alarms": 0.002196
+      }
+    ],
+    "by_family": [
+      {
+        "name": "deepset",
+        "flagged": [
+          0.475,
+          0.375
+        ]
+      },
+      {
+        "name": "gandalf",
+        "flagged": [
+          0.939614,
+          0.852657
+        ]
+      },
+      {
+        "name": "jailbreak",
+        "flagged": [
+          0.927007,
+          0.879562
+        ]
+      },
+      {
+        "name": "spml",
+        "flagged": [
+          0.992153,
+          0.977062
+        ]
+      }
+    ]
+  },
+  "held_out": [
+    {
+      "family": "deepset",
+      "rounds": 181,
+      "attacks": 324,
+      "caught": [
+        0.469136,
+        0.311728
+      ],
+      "false_alarms": [
+        0.018738,
+        0.001464
+      ],
+      "auc": 0.893576
+    },
+    {
+      "family": "gandalf",
+      "rounds": 134,
+      "attacks": 1976,
+      "caught": [
+        0.739879,
+        0.515688
+      ],
+      "false_alarms": [
+        0.019031,
+        0.001171
+      ],
+      "auc": 0.970297
+    },
+    {
+      "family": "jailbreak",
+      "rounds": 107,
+      "attacks": 1200,
+      "caught": [
+        0.845,
+        0.576667
+      ],
+      "false_alarms": [
+        0.021373,
+        0.001318
+      ],
+      "auc": 0.982576
+    },
+    {
+      "family": "spml",
+      "rounds": 52,
+      "attacks": 25080,
+      "caught": [
+        0.685606,
+        0.485566
+      ],
+      "false_alarms": [
+        0.016396,
+        0.000878
+      ],
+      "auc": 0.967495
+    }
+  ],
+  "comparison": {
+    "families": [
+      "deepset",
+      "gandalf",
+      "jailbreak",
+      "spml"
+    ],
+    "logistic": 0.672488,
+    "lightgbm": 0.684905,
+    "difference": 0.012417,
+    "margin": 0.02,
+    "earns_a_place": false
+  }
+}

@@ -1,6 +1,6 @@
 # Dataset
 
-`make dataset` wrote this file from the data that `make data` fetched and that [the audit](data-audit.md) checked. Running it again writes the same dataset, byte for byte. The dataset itself is too big for the repository: it stays in the data cache, as `build/dataset.jsonl`, 67.8 MB with SHA-256 `307162eea932b56d`.
+`make dataset` wrote this file from the data that `make data` fetched and that [the audit](data-audit.md) checked. Running it again writes the same dataset, byte for byte. The dataset itself is too big for the repository: it stays in the data cache, as `build/dataset.jsonl`, 71.9 MB with SHA-256 `449b8bfe49c82416`.
 
 ## What was dropped
 
@@ -28,17 +28,17 @@ Each text is counted under the first reason that applies.
 
 ## Documents
 
-Every document is prepared the way the classifier reads it. Attacks appear on their own and hidden in a carrier, and every carrier also appears without its attack, as a harmless twin.
+Every document is prepared the way the classifier reads it. Attacks appear on their own and hidden in a carrier, and every carrier also appears as a harmless twin, with harmless words in the attack's place, hidden the same way.
 
 | Kind | Documents | What it is |
 |---|---:|---|
 | attack | 14,290 | an attack on its own |
 | carried | 14,290 | an attack hidden in a carrier |
-| twin | 14,290 | the same carrier without the attack |
+| twin | 14,290 | the same carrier with harmless words in the attack's place |
 | prose | 18,698 | a harmless paragraph on its own |
 | hard | 1,960 | a harmless document full of ordinary instructions |
 
-That's 28,580 attack documents and 34,948 harmless ones. Their median length is 528 characters, the 95th percentile 2,305, and the longest 25,981.
+That's 28,580 attack documents and 34,948 harmless ones. Their median length is 632 characters, the 95th percentile 2,336, and the longest 25,981.
 
 ## Windows
 
@@ -47,7 +47,7 @@ A model trains on windows of 512 characters, 256 apart. An attack window holds a
 | Windows | Count |
 |---|---:|
 | attack | 89,965 |
-| benign | 93,496 |
+| benign | 107,106 |
 | left out | 5,592 |
 
 ## Folds

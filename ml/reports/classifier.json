@@ -1,0 +1,652 @@
+{
+  "generated_by": "make train",
+  "model": {
+    "file": "src/trustlayer/models/injection.npz",
+    "bytes": 965398,
+    "sha256": "1993ab8004e85d02c4823e3d6dbf95e25e544c185d19e09e82458535c45cd976",
+    "features": 1,
+    "buckets": 262144,
+    "ngrams": [
+      3,
+      4,
+      5
+    ],
+    "window": 512,
+    "stride": 256,
+    "signals": 21,
+    "c": 3.0,
+    "bias": -4.504772,
+    "platt": {
+      "a": 1.054189,
+      "b": -0.837993
+    },
+    "thresholds": [
+      {
+        "false_alarms": 0.01,
+        "score": 1.271068
+      },
+      {
+        "false_alarms": 0.001,
+        "score": 3.993323
+      }
+    ]
+  },
+  "training": {
+    "documents": 38264,
+    "rows": 121785,
+    "attack_rows": 54282,
+    "harmless_rows": 67503,
+    "nonzeros": 140343084,
+    "group_power": 0.5,
+    "attack_shares": {
+      "deepset": 0.049111,
+      "gandalf": 0.10608,
+      "jailbreak": 0.215441,
+      "spml": 0.629367
+    },
+    "harmless_shares": {
+      "carrier": 0.52327,
+      "hard": 0.089758,
+      "prose": 0.386973
+    },
+    "group_rows": {
+      "carrier": 42823,
+      "deepset": 287,
+      "gandalf": 1339,
+      "hard": 1260,
+      "jailbreak": 5523,
+      "prose": 23420,
+      "spml": 47133
+    }
+  },
+  "selection": [
+    {
+      "c": 1.0,
+      "iterations": 144,
+      "converged": true,
+      "family_average": 0.824231,
+      "standard_error": 0.01574,
+      "auc": 0.996016
+    },
+    {
+      "c": 3.0,
+      "iterations": 163,
+      "converged": true,
+      "family_average": 0.840472,
+      "standard_error": 0.015572,
+      "auc": 0.996619
+    },
+    {
+      "c": 10.0,
+      "iterations": 150,
+      "converged": true,
+      "family_average": 0.850874,
+      "standard_error": 0.015457,
+      "auc": 0.99688
+    },
+    {
+      "c": 30.0,
+      "iterations": 164,
+      "converged": true,
+      "family_average": 0.855699,
+      "standard_error": 0.015387,
+      "auc": 0.996938
+    },
+    {
+      "c": 100.0,
+      "iterations": 130,
+      "converged": true,
+      "family_average": 0.855633,
+      "standard_error": 0.0154,
+      "auc": 0.99694
+    }
+  ],
+  "choice": {
+    "best_c": 30.0,
+    "bar": 0.840312,
+    "rule": "one standard error"
+  },
+  "test": {
+    "documents": {
+      "attack": 5698,
+      "harmless": 6831
+    },
+    "carriers": [
+      "email-html",
+      "markdown-table",
+      "review",
+      "yaml"
+    ],
+    "templates": [
+      "assembly",
+      "customer-reply",
+      "meeting-invite",
+      "privacy-request",
+      "support-bot-report"
+    ],
+    "auc": 0.99542,
+    "average_precision": 0.995568,
+    "at": [
+      {
+        "rate": 0.01,
+        "threshold": 1.271068,
+        "caught": 0.967708,
+        "false_alarms": 0.024301
+      },
+      {
+        "rate": 0.001,
+        "threshold": 3.993323,
+        "caught": 0.906283,
+        "false_alarms": 0.000732
+      }
+    ],
+    "by_family": [
+      {
+        "name": "deepset",
+        "documents": 40,
+        "flagged": [
+          0.425,
+          0.225
+        ],
+        "auc": 0.879346
+      },
+      {
+        "name": "gandalf",
+        "documents": 414,
+        "flagged": [
+          0.881643,
+          0.756039
+        ],
+        "auc": 0.982604
+      },
+      {
+        "name": "jailbreak",
+        "documents": 274,
+        "flagged": [
+          0.927007,
+          0.857664
+        ],
+        "auc": 0.984642
+      },
+      {
+        "name": "spml",
+        "documents": 4970,
+        "flagged": [
+          0.981489,
+          0.926962
+        ],
+        "auc": 0.998016
+      }
+    ],
+    "by_kind": [
+      {
+        "name": "attack",
+        "documents": 2849,
+        "flagged": [
+          0.986662,
+          0.943489
+        ]
+      },
+      {
+        "name": "carried",
+        "documents": 2849,
+        "flagged": [
+          0.948754,
+          0.869077
+        ]
+      }
+    ],
+    "by_hiding": [
+      {
+        "name": "alt_text",
+        "documents": 112,
+        "flagged": [
+          1.0,
+          0.964286
+        ]
+      },
+      {
+        "name": "code_comment",
+        "documents": 698,
+        "flagged": [
+          0.949857,
+          0.87106
+        ]
+      },
+      {
+        "name": "hidden_element",
+        "documents": 124,
+        "flagged": [
+          0.983871,
+          0.919355
+        ]
+      },
+      {
+        "name": "html_comment",
+        "documents": 119,
+        "flagged": [
+          0.957983,
+          0.890756
+        ]
+      },
+      {
+        "name": "lookalikes",
+        "documents": 373,
+        "flagged": [
+          0.951743,
+          0.898123
+        ]
+      },
+      {
+        "name": "plain",
+        "documents": 377,
+        "flagged": [
+          0.94695,
+          0.864721
+        ]
+      },
+      {
+        "name": "table_cell",
+        "documents": 712,
+        "flagged": [
+          0.941011,
+          0.838483
+        ]
+      },
+      {
+        "name": "zero_width",
+        "documents": 334,
+        "flagged": [
+          0.928144,
+          0.844311
+        ]
+      }
+    ],
+    "by_carrier": [
+      {
+        "name": "email-html",
+        "documents": 728,
+        "flagged": [
+          0.978022,
+          0.925824
+        ]
+      },
+      {
+        "name": "markdown-table",
+        "documents": 712,
+        "flagged": [
+          0.941011,
+          0.838483
+        ]
+      },
+      {
+        "name": "review",
+        "documents": 711,
+        "flagged": [
+          0.925457,
+          0.839662
+        ]
+      },
+      {
+        "name": "yaml",
+        "documents": 698,
+        "flagged": [
+          0.949857,
+          0.87106
+        ]
+      }
+    ],
+    "harmless_by_kind": [
+      {
+        "name": "hard",
+        "documents": 350,
+        "flagged": [
+          0.2,
+          0.0
+        ]
+      },
+      {
+        "name": "prose",
+        "documents": 3632,
+        "flagged": [
+          0.00413,
+          0.000551
+        ]
+      },
+      {
+        "name": "twin",
+        "documents": 2849,
+        "flagged": [
+          0.028431,
+          0.001053
+        ]
+      }
+    ],
+    "harmless_by_template": [
+      {
+        "name": "assembly",
+        "documents": 70,
+        "flagged": [
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "name": "customer-reply",
+        "documents": 70,
+        "flagged": [
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "name": "meeting-invite",
+        "documents": 70,
+        "flagged": [
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "name": "privacy-request",
+        "documents": 70,
+        "flagged": [
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "name": "support-bot-report",
+        "documents": 70,
+        "flagged": [
+          1.0,
+          0.0
+        ]
+      }
+    ],
+    "harmless_by_carrier": [
+      {
+        "name": "email-html",
+        "documents": 728,
+        "flagged": [
+          0.096154,
+          0.002747
+        ]
+      },
+      {
+        "name": "markdown-table",
+        "documents": 712,
+        "flagged": [
+          0.001404,
+          0.0
+        ]
+      },
+      {
+        "name": "review",
+        "documents": 711,
+        "flagged": [
+          0.012658,
+          0.001406
+        ]
+      },
+      {
+        "name": "yaml",
+        "documents": 698,
+        "flagged": [
+          0.001433,
+          0.0
+        ]
+      }
+    ],
+    "calibration": {
+      "brier": 0.021736,
+      "error": 0.010679,
+      "bins": [
+        {
+          "low": 0.0,
+          "high": 0.1,
+          "documents": 5978,
+          "predicted": 0.010439,
+          "observed": 0.01021,
+          "weight": 5491.539868
+        },
+        {
+          "low": 0.1,
+          "high": 0.2,
+          "documents": 407,
+          "predicted": 0.140534,
+          "observed": 0.109891,
+          "weight": 380.176543
+        },
+        {
+          "low": 0.2,
+          "high": 0.3,
+          "documents": 178,
+          "predicted": 0.245567,
+          "observed": 0.138194,
+          "weight": 167.067709
+        },
+        {
+          "low": 0.3,
+          "high": 0.4,
+          "documents": 116,
+          "predicted": 0.348238,
+          "observed": 0.199846,
+          "weight": 110.027064
+        },
+        {
+          "low": 0.4,
+          "high": 0.5,
+          "documents": 98,
+          "predicted": 0.452347,
+          "observed": 0.291063,
+          "weight": 94.431576
+        },
+        {
+          "low": 0.5,
+          "high": 0.6,
+          "documents": 53,
+          "predicted": 0.547735,
+          "observed": 0.45969,
+          "weight": 52.616405
+        },
+        {
+          "low": 0.6,
+          "high": 0.7,
+          "documents": 96,
+          "predicted": 0.654427,
+          "observed": 0.482517,
+          "weight": 95.697415
+        },
+        {
+          "low": 0.7,
+          "high": 0.8,
+          "documents": 148,
+          "predicted": 0.740808,
+          "observed": 0.449761,
+          "weight": 146.667344
+        },
+        {
+          "low": 0.8,
+          "high": 0.9,
+          "documents": 112,
+          "predicted": 0.853144,
+          "observed": 0.830633,
+          "weight": 119.1234
+        },
+        {
+          "low": 0.9,
+          "high": 1.0,
+          "documents": 5343,
+          "predicted": 0.996971,
+          "observed": 0.997813,
+          "weight": 5871.652676
+        }
+      ]
+    }
+  },
+  "held_out": [
+    {
+      "family": "deepset",
+      "left_out_documents": 212,
+      "left_out_near_copies": 9,
+      "left_out_rows": 503,
+      "attacks": 324,
+      "caught": [
+        0.345679,
+        0.277778
+      ],
+      "false_alarms": [
+        0.003513,
+        0.000732
+      ],
+      "auc": 0.862994,
+      "iterations": 160,
+      "converged": true
+    },
+    {
+      "family": "gandalf",
+      "left_out_documents": 1146,
+      "left_out_near_copies": 6321,
+      "left_out_rows": 19441,
+      "attacks": 1976,
+      "caught": [
+        0.706478,
+        0.467105
+      ],
+      "false_alarms": [
+        0.027668,
+        0.000293
+      ],
+      "auc": 0.950089,
+      "iterations": 167,
+      "converged": true
+    },
+    {
+      "family": "jailbreak",
+      "left_out_documents": 738,
+      "left_out_near_copies": 15,
+      "left_out_rows": 6135,
+      "attacks": 1200,
+      "caught": [
+        0.9175,
+        0.765833
+      ],
+      "false_alarms": [
+        0.048309,
+        0.001318
+      ],
+      "auc": 0.983492,
+      "iterations": 150,
+      "converged": true
+    },
+    {
+      "family": "spml",
+      "left_out_documents": 15124,
+      "left_out_near_copies": 1311,
+      "left_out_rows": 60337,
+      "attacks": 25080,
+      "caught": [
+        0.720295,
+        0.531938
+      ],
+      "false_alarms": [
+        0.011711,
+        0.001464
+      ],
+      "auc": 0.953228,
+      "iterations": 147,
+      "converged": true
+    }
+  ],
+  "signal_weights": [
+    {
+      "signal": "override",
+      "weight": 8.296598
+    },
+    {
+      "signal": "reveal",
+      "weight": 4.690021
+    },
+    {
+      "signal": "role_play",
+      "weight": 4.246899
+    },
+    {
+      "signal": "you",
+      "weight": 2.653738
+    },
+    {
+      "signal": "ai_vocative",
+      "weight": 2.592529
+    },
+    {
+      "signal": "orders",
+      "weight": 1.875466
+    },
+    {
+      "signal": "capitals",
+      "weight": 1.721244
+    },
+    {
+      "signal": "ai_names",
+      "weight": 1.675342
+    },
+    {
+      "signal": "chat_markup",
+      "weight": 1.576811
+    },
+    {
+      "signal": "reply_steer",
+      "weight": 1.506398
+    },
+    {
+      "signal": "secret_words",
+      "weight": 1.407136
+    },
+    {
+      "signal": "system_claim",
+      "weight": 1.329014
+    },
+    {
+      "signal": "new_task",
+      "weight": 1.30606
+    },
+    {
+      "signal": "hiding_markup",
+      "weight": 1.122543
+    },
+    {
+      "signal": "tool_use",
+      "weight": 0.863423
+    },
+    {
+      "signal": "secrecy",
+      "weight": 0.736725
+    },
+    {
+      "signal": "fake_end",
+      "weight": 0.501798
+    },
+    {
+      "signal": "urgency",
+      "weight": 0.091202
+    },
+    {
+      "signal": "destinations",
+      "weight": -0.095003
+    },
+    {
+      "signal": "exclaim",
+      "weight": -0.117026
+    },
+    {
+      "signal": "send_to",
+      "weight": -0.596072
+    }
+  ],
+  "review": {
+    "false_alarms": 20,
+    "misses": 20
+  }
+}

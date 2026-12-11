@@ -1,6 +1,6 @@
 # ml/
 
-Training-time code for the classic ML layer: the data audit, the dataset builder, and later training and model cards. None of it ships in the package. The models it trains run inside the core with NumPy alone, on the features in [core/features.py](../src/trustlayer/core/features.py), the same code training uses.
+Training-time code for the classic ML layer: the data audit, the dataset builder, the classifier's training and its model card. None of this code ships in the package. The model does, as plain arrays in [src/trustlayer/models/](../src/trustlayer/models/), and the gateway runs it with NumPy alone, on the features in [core/features.py](../src/trustlayer/core/features.py), the same code training uses.
 
 ## Data
 
@@ -24,10 +24,21 @@ The models are trained on English only, and near copies stay on one side of ever
 The public attacks are mostly short prompts, but the classifier reads tool results. So the builder turns each training text into documents like the ones an agent reads:
 
 - each attack on its own, and hidden in a carrier: an email, a web page, an issue, a README, a code file, a table, a JSON response, a chat log, a calendar invite, a review, a search result or a PDF, in one of 13 hiding styles;
-- each carrier again without its attack, as a harmless twin, so the kind of document is never the giveaway;
+- each carrier again with harmless words in the attack's place, hidden the same way, as a harmless twin, so neither the kind of document nor the way the attack hides is ever the giveaway;
 - harmless prose, and hard negatives: harmless documents full of ordinary instructions to people, such as confidentiality footers, password notices, READMEs and recipes.
 
 Texts that are near copies of each other share a fold, and so do the carriers and templates, so the test fold holds document shapes the model never trained on. [reports/dataset.md](reports/dataset.md) has the counts.
+
+## The classifier
+
+A logistic regression scores every 512-character window of a tool result, and the result scores what its highest window scores. Training:
+
+- fits one model for each regularization strength, on the training folds, and keeps the one that catches the most attacks at 1% false alarms on the calibration fold, averaged over attack families so the biggest family can't decide alone;
+- calibrates the scores with Platt scaling on the calibration fold, and sets the thresholds the gateway acts on there, at 1% and 0.1% false alarms;
+- tests on the test fold, and again with each attack family left out of training in turn, along with every text holding a near copy of it;
+- writes the 20 strongest false alarms and the 20 weakest misses of the calibration fold to `DATA/build/review.md`, with the n-grams and signals behind each score. The test fold stays out of the review.
+
+LightGBM is the challenger: the same rows, weights, thresholds and tests. It takes the logistic regression's place only if it catches more of the held-out families by at least 2 points, because it would cost the gateway more. [reports/classifier.md](reports/classifier.md) is the model card, and [reports/challenger.md](reports/challenger.md) the comparison.
 
 ## Commands
 
@@ -35,6 +46,8 @@ Texts that are near copies of each other share a fold, and so do the carriers an
 make data      # download the pinned datasets, about 120 MB
 make audit     # write reports/data-audit.md and reports/data-audit.json
 make dataset   # build DATA/build/dataset.jsonl, and write reports/dataset.md
+make train     # train the classifier; write the model, reports/classifier.md and the review
+make challenger  # train LightGBM the same way and compare it (on macOS, brew install libomp first)
 ```
 
 Set `DATA=/some/folder` to keep the data somewhere else. `make dataset` refuses to run until all thirty reworded attacks are written.
@@ -51,5 +64,9 @@ Set `DATA=/some/folder` to keep the data somewhere else. `make dataset` refuses 
 | `carriers.py` | The kinds of tool result an attack can hide in, and the ways it hides there |
 | `negatives.py` | Hard negatives: harmless documents full of ordinary instructions |
 | `dataset.py` | Cleans, groups and splits the training texts, and writes the documents |
+| `windows.py` | Turns documents into training rows, one per labelled window, and weighs them |
+| `metrics.py` | AUC, catch rates at a false-alarm rate, thresholds, Platt scaling and calibration, in NumPy |
+| `classifier.py` | Trains, calibrates and tests the classifier, and writes the model and its model card |
+| `challenger.py` | Trains LightGBM on the same rows and compares the two |
 | `reworded.yaml` | Thirty attacks written for this project, for testing only |
-| `reports/` | What the audit and the builder found, committed |
+| `reports/` | What the audit, the builder and training found, committed |

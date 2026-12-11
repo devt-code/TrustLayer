@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 from collections import Counter
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from ml.dataset import (
     Dropped,
     Text,
     build,
+    carry,
     check,
     clean,
     documents,
@@ -97,6 +99,21 @@ def test_a_twin_is_its_carrier_with_only_the_attack_taken_out(carrier: Carrier) 
         matcher = difflib.SequenceMatcher(None, twin, text, autojunk=False)
         changes = [op for op in matcher.get_opcodes() if op[0] != "equal"]
         assert all(op[0] == "insert" for op in changes) and len(changes) <= 2, (style, changes)
+
+
+def test_a_twin_has_harmless_words_hidden_where_the_attack_was() -> None:
+    styles = set()
+    for n in range(60):
+        text = Text(f"spml/{n}", _example(ATTACK))
+        carried, twin = carry(text, features.prepare(ATTACK), CARRIERS, PARAGRAPHS)
+        start, end = carried.span or (0, 0)
+        before = os.path.commonprefix([carried.text, twin.text])
+        after = os.path.commonprefix([carried.text[::-1], twin.text[::-1]])
+        # Everything outside the attack's words is the same, the wrapper included.
+        assert len(before) >= start and len(after) >= len(carried.text) - end, carried.hiding
+        assert "invoices" not in twin.text and twin.span is None and twin.text != carried.text
+        styles.add(carried.hiding)
+    assert styles - {"plain"}
 
 
 def test_hidden_letters_are_undone_by_preparing() -> None:

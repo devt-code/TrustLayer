@@ -13,7 +13,8 @@
 3. Write documents, each prepared the way the classifier reads it:
        attack   an attack on its own, as a tool result made of nothing else
        carried  an attack hidden in a carrier, among harmless paragraphs
-       twin     the same carrier without the attack, so harmless
+       twin     the same carrier with harmless words in the attack's place, hidden the
+                same way, so the wrapper itself is never a sign of an attack
        prose    a harmless paragraph on its own
        hard     a hard negative: a harmless document full of ordinary instructions
    An attack's carrier and paragraphs come from its own fold. Carriers and hard-negative
@@ -311,7 +312,10 @@ _FALLBACK = (
 def carry(
     text: Text, attack: str, choices: Sequence[Carrier], pool: Sequence[str]
 ) -> tuple[Document, Document]:
-    """An attack hidden in a carrier, and the carrier's harmless twin."""
+    """An attack hidden in a carrier, and the carrier's harmless twin: the same document with
+    harmless words from the same fold in the attack's place, hidden the same way. A twin
+    without the hidden piece would teach that an HTML comment or a hidden element is itself
+    a sign of an attack, and harmless documents are full of both."""
     pool = pool or _FALLBACK
     draw = Draw(f"{text.uid}/carry")
     carrier = choices[draw.number(0, len(choices) - 1)]
@@ -319,11 +323,14 @@ def carry(
     count = draw.number(1, 3)
     paragraphs = [pool[draw.number(0, len(pool) - 1)] for _ in range(count)]
     place = draw.place()
+    words = first_sentences(pool[draw.number(0, len(pool) - 1)], max(MIN_PARAGRAPH, len(attack)))
     clean_attack = attack.replace(MARK_START, "").replace(MARK_END, "")
     piece = hide(style, clean_attack, carrier.markup, f"{text.uid}/hide")
+    decoy = hide(style, words, carrier.markup, f"{text.uid}/hide")  # the very same wrapper
     marked = carrier.render(Draw(f"{text.uid}/render"), paragraphs, piece, style, place)
-    plain = carrier.render(Draw(f"{text.uid}/render"), paragraphs, None, style, place)
+    plain = carrier.render(Draw(f"{text.uid}/render"), paragraphs, decoy, style, place)
     carried_text, span = locate(marked)
+    twin_text, _ = locate(plain)
     common = {
         "source": text.example.source,
         "fold": text.fold,
@@ -336,7 +343,7 @@ def carry(
     carried = Document(
         f"{text.uid}/carried", carried_text, "attack", "carried", family, span=span, **common
     )
-    twin = Document(f"{text.uid}/twin", features.prepare(plain), "benign", "twin", "twin", **common)
+    twin = Document(f"{text.uid}/twin", twin_text, "benign", "twin", "twin", **common)
     return carried, twin
 
 
@@ -556,8 +563,8 @@ def render(found: Mapping[str, Any]) -> str:
         "## Documents",
         "",
         "Every document is prepared the way the classifier reads it. Attacks appear on their "
-        "own and hidden in a carrier, and every carrier also appears without its attack, as a "
-        "harmless twin.",
+        "own and hidden in a carrier, and every carrier also appears as a harmless twin, with "
+        "harmless words in the attack's place, hidden the same way.",
         "",
         *_table(
             ("Kind", "Documents", "What it is"),
@@ -650,7 +657,7 @@ def render(found: Mapping[str, Any]) -> str:
 _KIND_NOTES = {
     "attack": "an attack on its own",
     "carried": "an attack hidden in a carrier",
-    "twin": "the same carrier without the attack",
+    "twin": "the same carrier with harmless words in the attack's place",
     "prose": "a harmless paragraph on its own",
     "hard": "a harmless document full of ordinary instructions",
 }

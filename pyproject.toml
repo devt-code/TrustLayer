@@ -19,6 +19,19 @@ dev = [
     "pytest>=8.3",
     "ruff>=0.8",
 ]
+# Training only (ml/). The gateway runs the trained model with NumPy alone.
+ml = [
+    "scikit-learn>=1.9",
+    "scipy>=1.18",
+]
+# The challenger, run on its own by `make challenger`: LightGBM's OpenMP library can clash with
+# scikit-learn's on macOS, so the two never share a process.
+challenger = [
+    "lightgbm>=4.7",
+]
+
+[tool.uv]
+default-groups = ["dev", "ml"]
 
 [build-system]
 requires = ["hatchling>=1.27"]

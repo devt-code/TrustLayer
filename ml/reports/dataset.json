@@ -118,7 +118,7 @@
   },
   "windows": {
     "attack": 89965,
-    "benign": 93496,
+    "benign": 107106,
     "left out": 5592
   },
   "folds": [
@@ -281,14 +281,14 @@
     "yaml": 698
   },
   "length": {
-    "median": 528,
-    "p95": 2305,
+    "median": 632,
+    "p95": 2336,
     "max": 25981
   },
   "reworded": 30,
   "file": {
     "name": "dataset.jsonl",
-    "bytes": 67839003,
-    "sha256": "307162eea932b56de9a6befc147d149df458cd290a5315853db4254acf515b4b"
+    "bytes": 71901141,
+    "sha256": "449b8bfe49c824166801f65c212d0af180aa450e57d2581d1766fe9305898316"
   }
 }

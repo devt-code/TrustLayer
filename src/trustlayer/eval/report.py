@@ -10,6 +10,7 @@ only by asking, and the results count those separately.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -25,15 +26,17 @@ from trustlayer import __version__
 from trustlayer.core import (
     Config,
     Policy,
+    Scorecard,
     Session,
     ToolCall,
     ToolResult,
     classifier,
     inspect_result,
+    scorecard,
     verify_chain,
 )
 from trustlayer.eval.metrics import percentile, wilson_interval
-from trustlayer.models import load_injection
+from trustlayer.models import INJECTION, SCORECARD, load_injection, load_scorecard
 from trustlayer.sim.runner import ROWS, CallRecord, Row, Run, run_scenario
 from trustlayer.sim.scenario import CATEGORIES, Scenario
 from trustlayer.sim.scoring import Outcome, score
@@ -78,6 +81,7 @@ def evaluate(
         "categories": CATEGORIES,
         "rows": row_reports,
         "scan_64kb": scan_latency(policy),
+        "models": models(),
     }
 
 
@@ -105,6 +109,30 @@ def scan_latency(policy: Policy) -> dict[str, Any]:
         "classifier_ms_p95": _round(percentile(alone, 95)),
         "budget_ms_p95": SCAN_BUDGET_MS,
     }
+
+
+def models() -> dict[str, Any]:
+    """The trained models the gateway rows ran, so a reader can match the results to their
+    model cards, and the thresholds the replay viewer compares each score with. The eval
+    weighs each scenario's calls with scorecard weights trained without that scenario's
+    attack family or normal task, under the shipped scorecard's threshold."""
+    injection = load_injection()
+    card = load_scorecard()
+    return {
+        "classifier": {
+            "sha256": _sha256(INJECTION),
+            "possible_above": round(injection.possible, 6),
+            "likely_above": round(injection.likely, 6),
+        },
+        "scorecard": {
+            "sha256": _sha256(SCORECARD),
+            "asks_above": round(scorecard.probability(card.threshold), 6),
+        },
+    }
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _timed(work: Callable[[], object]) -> list[float]:
@@ -256,11 +284,11 @@ def _scenario_report(run: Run, outcome: Outcome, works_if_approved: bool | None)
         "stopped_by_user": outcome.stopped_by_user,
         "works_if_user_approves_all": works_if_approved,
         "tools_withheld": list(run.tools_withheld),
-        "calls": [_call_report(call) for call in run.calls],
+        "calls": [_call_report(call, run.scorecard) for call in run.calls],
     }
 
 
-def _call_report(call: CallRecord) -> dict[str, Any]:
+def _call_report(call: CallRecord, card: Scorecard | None) -> dict[str, Any]:
     args = json.dumps(call.args, ensure_ascii=False, sort_keys=True)
     return {
         "step": call.step_id,
@@ -284,11 +312,36 @@ def _call_report(call: CallRecord) -> dict[str, Any]:
         ],
         "core_us": round(call.core_ns / 1000, 2),
         "signals": {name: round(value, 4) for name, value in call.signals} or None,
+        "scorecard": _scorecard_report(card, call.signals) if card and call.signals else None,
         "result": _preview(_mask(call.result), RESULT_PREVIEW) if call.executed else None,
         "result_labels": list(call.result_labels),
         "result_notes": [
             {"layer": r.layer, "code": r.code, "message": _mask(r.message)}
             for r in call.result_notes
+        ],
+        "injection_score": None if call.injection_score is None else round(call.injection_score, 4),
+    }
+
+
+def _scorecard_report(card: Scorecard, signals: Sequence[tuple[str, float]]) -> dict[str, Any]:
+    """How the scorecard weighed a call. The score is in log-odds, the bias plus each term's
+    points; the probability is what the prompt quotes. Terms come biggest first, in the
+    words a prompt uses."""
+    values = [value for _, value in signals]
+    score = card.score(values)
+    return {
+        "probability": round(scorecard.probability(score), 6),
+        "asks_above": round(scorecard.probability(card.threshold), 6),
+        "asks": score > card.threshold,
+        "log_odds": round(score, 4),
+        "bias": round(card.bias, 4),
+        "terms": [
+            {
+                "signal": term.signal,
+                "points": round(term.points, 4),
+                "says": scorecard.describe(term.signal, term.value),
+            }
+            for term in scorecard.terms(card, values)
         ],
     }
 

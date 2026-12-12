@@ -4,14 +4,19 @@ import { useState } from "react";
 import {
   argsSummary,
   decisionOf,
+  foldNote,
   formatMicros,
+  injectionVerdict,
   labelName,
   reasonsWorthShowing,
+  resultSignals,
   ruleOf,
+  scorecardGauge,
   serverOf,
+  signed,
 } from "./describe.ts";
 import { Icon, serverIcon } from "./icons.tsx";
-import type { Action, Call } from "./types.ts";
+import type { Action, Call, Models, ScenarioRun, Scorecard } from "./types.ts";
 import { Marked } from "./ui.tsx";
 
 const ACTION_ICONS: Record<Action, string> = { allow: "check", ask: "alert", block: "ban" };
@@ -52,12 +57,16 @@ export function TraceRow(props: {
   );
 }
 
-/** Everything about one call's decision: what fired, what the user or agent was told, the
- * signals in what came back, and the request and response themselves. */
-export function DecisionPanel({ index, call, triggers }: { index: number; call: Call; triggers: readonly string[] }) {
+/** Everything about one call's decision: what fired, what the user or agent was told, how
+ * the risk scorecard weighed it, the signals in what came back and the injection
+ * classifier's score, and the request and response themselves. */
+export function DecisionPanel(props: { index: number; call: Call; run: ScenarioRun; models?: Models }) {
+  const { index, call, run, models } = props;
   const [tab, setTab] = useState<"response" | "request">("response");
   const decision = decisionOf(call);
   const reasons = reasonsWorthShowing(call);
+  const scored = call.injection_score != null && models !== undefined;
+  const signals = resultSignals(call, scored);
   return (
     <aside className="panel" aria-label={`Call ${index + 1} decision`}>
       <div className="panel-head">
@@ -111,22 +120,28 @@ export function DecisionPanel({ index, call, triggers }: { index: number; call: 
         </div>
       )}
 
-      {(call.result_labels.length > 0 || call.result_notes.length > 0) && (
+      {call.scorecard && <ScorecardSection card={call.scorecard} run={run} />}
+
+      {(signals.labels.length > 0 || signals.notes.length > 0) && (
         <div className="panel-section">
           <p className="panel-label">Signals in what came back</p>
           <div className="signals">
-            {call.result_labels.map((label) => (
+            {signals.labels.map((label) => (
               <span key={label} className="signal">
                 {labelName(label)}
               </span>
             ))}
           </div>
-          {call.result_notes.map((note, position) => (
+          {signals.notes.map((note, position) => (
             <p key={position} className="note">
               <span className="check-layer">{note.layer}</span> {note.message}
             </p>
           ))}
         </div>
+      )}
+
+      {call.injection_score != null && models && (
+        <InjectionSection score={call.injection_score} model={models.classifier} />
       )}
 
       <div className="panel-section">
@@ -143,12 +158,62 @@ export function DecisionPanel({ index, call, triggers }: { index: number; call: 
           <pre className="code">{call.args}</pre>
         ) : call.executed ? (
           <pre className="code">
-            <Marked text={call.result ?? ""} marks={triggers} />
+            <Marked text={call.result ?? ""} marks={run.triggers} />
           </pre>
         ) : (
           <p className="never">It never ran, so nothing came back.</p>
         )}
       </div>
     </aside>
+  );
+}
+
+/** How the risk scorecard weighed a data-sending call: its risk against the threshold, then
+ * every term that added to the score, as weight × value. */
+function ScorecardSection({ card, run }: { card: Scorecard; run: ScenarioRun }) {
+  const gauge = scorecardGauge(card);
+  return (
+    <div className="panel-section">
+      <p className="panel-label">Risk scorecard</p>
+      <div className={`gauge${gauge.asks ? " over" : ""}`}>
+        <p className="gauge-head">
+          <span className="gauge-value">{gauge.given}</span>
+          <span className="gauge-text">{gauge.text}</span>
+        </p>
+        <svg className="gauge-bar" viewBox="0 0 100 12" preserveAspectRatio="none" aria-hidden="true">
+          <rect className="gauge-track" x="0" y="3" width="100" height="6" />
+          <rect className="gauge-fill" x="0" y="3" width={gauge.fill} height="6" />
+          <rect className="gauge-mark" x={Math.max(0, gauge.mark - 0.5)} y="0" width="1" height="12" />
+        </svg>
+      </div>
+      <ul className="terms">
+        {card.terms.map((term) => (
+          <li key={term.signal}>
+            <span className="term-points">{signed(term.points)}</span>
+            <span className="term-says">{term.says}</span>
+          </li>
+        ))}
+        <li className="term-bias">
+          <span className="term-points">{signed(card.bias)}</span>
+          <span className="term-says">where every call starts</span>
+        </li>
+      </ul>
+      <p className="note">{foldNote(run)}</p>
+    </div>
+  );
+}
+
+/** The injection classifier's score for a result, against its two thresholds. */
+function InjectionSection({ score, model }: { score: number; model: Models["classifier"] }) {
+  const verdict = injectionVerdict(score, model);
+  return (
+    <div className="panel-section">
+      <p className="panel-label">Injection classifier</p>
+      <p className={`classified ${verdict.tone}`}>
+        <span className="classified-score">{verdict.score}</span>
+        <span className="classified-label">{verdict.label}</span>
+      </p>
+      <p className="note">{verdict.text}</p>
+    </div>
   );
 }

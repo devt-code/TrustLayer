@@ -242,7 +242,12 @@ def inspect_result(
                 session = taint.observe_injection(config.policy, session, call, result.at)
         except Exception:  # assume the worst about a result taint couldn't check
             session = taint.mark_unchecked(session, result.at)
-    decision = ResultDecision(content=content, labels=labels, reasons=notes)
+    decision = ResultDecision(
+        content=content,
+        labels=labels,
+        reasons=notes,
+        injection_score=None if found is None else found.score,
+    )
     return decision, replace(session, results_seen=session.results_seen + 1)
 
 

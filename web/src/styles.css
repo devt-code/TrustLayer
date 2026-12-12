@@ -1324,6 +1324,119 @@ kbd {
   font-size: 0.84rem;
 }
 
+/* The classic ML scores: the scorecard's gauge and terms, the classifier's verdict */
+
+.gauge {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.gauge-head,
+.classified {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  margin: 0;
+}
+
+.gauge-value,
+.classified-score {
+  font-size: 1.35rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.gauge.over .gauge-value {
+  color: var(--warn);
+}
+
+.gauge-text {
+  color: var(--text-2);
+  font-size: 0.84rem;
+}
+
+.gauge-bar {
+  display: block;
+  width: 100%;
+  height: 12px;
+}
+
+.gauge-track {
+  fill: var(--plain-line);
+}
+
+.gauge-fill {
+  fill: var(--accent);
+}
+
+.gauge.over .gauge-fill {
+  fill: var(--warn);
+}
+
+.gauge-mark {
+  fill: var(--text);
+}
+
+.terms {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.terms li {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  gap: 10px;
+  align-items: baseline;
+  font-size: 0.84rem;
+}
+
+.term-points {
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.term-says {
+  color: var(--text-2);
+}
+
+.terms li.term-bias {
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line-strong);
+}
+
+.terms li.term-bias .term-points,
+.terms li.term-bias .term-says {
+  color: var(--text-3);
+}
+
+.classified-label {
+  padding: 1px 9px;
+  border-radius: 999px;
+  background: var(--plain-bg);
+  color: var(--plain);
+  font-size: 0.76rem;
+  font-weight: 650;
+}
+
+.classified.warn .classified-label {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.classified.bad .classified-label {
+  background: var(--bad-bg);
+  color: var(--bad);
+}
+
 .tabbar {
   display: flex;
   align-items: center;

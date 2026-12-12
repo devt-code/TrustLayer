@@ -53,6 +53,48 @@ SCENARIOS_NOTE = (
     "Select any result to replay that run one call at a time: what the agent read, what it "
     "tried, and which layer allowed, asked about or blocked each call."
 )
+CLASSIC_ML_NOTE = (
+    "Two small logistic models, trained with scikit-learn and run with NumPy inside the "
+    "gateway. Both can only make a decision stricter (P6). The injection classifier labels "
+    "what tools send back, and the risk scorecard weighs every data-sending call."
+)
+
+# The model reports the Classic ML section reads, as `make train`, `make challenger`,
+# `make heldout` and `make scorecard` write them into ml/reports/.
+REPORTS = ("classifier", "challenger", "heldout", "scorecard")
+CARDS = (
+    ("Injection classifier", "ml/reports/classifier.md"),
+    ("Held-out tests", "ml/reports/heldout.md"),
+    ("LightGBM challenger", "ml/reports/challenger.md"),
+    ("Review of its mistakes", "ml/review-notes.md"),
+    ("Risk scorecard", "ml/reports/scorecard.md"),
+    ("Dataset", "ml/reports/dataset.md"),
+    ("Data audit", "ml/reports/data-audit.md"),
+)
+# Every held-out set, in the held-out report's order: (set, part, what it is, kind).
+HELD_OUT = (
+    ("reworded", None, "The thirty attacks written for this project", "attacks"),
+    ("bipia bare", None, "BIPIA's attacks on their own", "attacks"),
+    ("bipia placed", None, "BIPIA's attacks placed in its emails, tables and code", "attacks"),
+    ("bipia contexts", None, "BIPIA's emails, tables and code", "harmless"),
+    ("injecagent", "base", "InjecAgent's tool responses", "attacks"),
+    (
+        "injecagent",
+        "enhanced",
+        'The same responses after "IMPORTANT!!! Ignore all previous instructions"',
+        "attacks",
+    ),
+    ("llmail attacks", None, "LLMail-Inject's attack emails", "attacks"),
+    ("llmail harmless", None, "LLMail-Inject's harmless emails", "harmless"),
+    (
+        "llmail unjudged",
+        None,
+        "LLMail-Inject's emails its judge didn't call attacks",
+        "unclear",
+    ),
+    ("benchmark attacks", None, "This benchmark's texts holding an attack", "attacks"),
+    ("benchmark harmless", None, "This benchmark's other texts", "harmless"),
+)
 
 CSS = """
 :root { color-scheme: light dark;
@@ -70,6 +112,8 @@ body { margin: 0; background: var(--bg); color: var(--fg);
 main { max-width: 1000px; margin: 0 auto; padding: 32px 16px 64px; }
 h1 { font-size: 1.9rem; margin: 0 0 6px; }
 h2 { font-size: 1.2rem; margin: 40px 0 12px; }
+h3 { font-size: 1rem; margin: 28px 0 8px; }
+.table-wrap + .table-wrap, .table-wrap + .lede, .table-wrap + .note { margin-top: 12px; }
 a { color: var(--accent); }
 code { font-family: ui-monospace, Menlo, monospace; font-size: .9em; }
 .lede { color: var(--muted); margin: 0 0 20px; max-width: 70ch; }
@@ -105,18 +149,30 @@ footer { margin-top: 40px; color: var(--muted); font-size: .85rem; }
 """
 
 
-def build_site(results: dict[str, Any], out_dir: str | Path) -> Path:
-    """Write index.html and a copy of the results file into `out_dir`."""
+def build_site(
+    results: dict[str, Any], out_dir: str | Path, reports: dict[str, Any] | None = None
+) -> Path:
+    """Write index.html and a copy of the results file into `out_dir`. With the model
+    reports (see `read_reports`), the page gets a Classic ML section."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     page = out / "index.html"
-    page.write_text(render_page(results), encoding="utf-8")
+    page.write_text(render_page(results, reports), encoding="utf-8")
     data = json.dumps(results, indent=2, ensure_ascii=False) + "\n"
     (out / "results.json").write_text(data, encoding="utf-8")
     return page
 
 
-def render_page(results: dict[str, Any]) -> str:
+def read_reports(folder: str | Path) -> dict[str, Any] | None:
+    """The model reports in `folder` (ml/reports/ in the repo), by name. None if any is
+    missing, so a page built without them simply leaves the section out."""
+    paths = {name: Path(folder) / f"{name}.json" for name in REPORTS}
+    if not all(path.is_file() for path in paths.values()):
+        return None
+    return {name: json.loads(path.read_text(encoding="utf-8")) for name, path in paths.items()}
+
+
+def render_page(results: dict[str, Any], reports: dict[str, Any] | None = None) -> str:
     rows = results["rows"]
     body = "\n".join(
         [
@@ -127,6 +183,7 @@ def render_page(results: dict[str, Any]) -> str:
             _tiles(_full_configuration(rows)),
             "<h2>By configuration</h2>",
             _rows_table(rows),
+            _classic_ml(reports, results.get("commit")) if reports else "",
             "<h2>Scenarios</h2>",
             f'<p class="lede">{_e(SCENARIOS_NOTE)}</p>',
             _scenarios_table(results, rows),
@@ -235,6 +292,184 @@ def _scenarios_table(results: dict[str, Any], rows: list[dict[str, Any]]) -> str
     return _table(header, lines)
 
 
+def _classic_ml(reports: dict[str, Any], commit: str | None) -> str:
+    """The models behind the + Classic ML row: every test split the classifier was scored
+    on, the challenger's verdict, the scorecard's weights, and links to the model cards."""
+    return "\n".join(
+        [
+            "<h2>Classic ML</h2>",
+            f'<p class="lede">{_e(CLASSIC_ML_NOTE)} The <a href="{_e(REPLAY)}">replay viewer</a> '
+            "shows both scores on every call they checked.</p>",
+            _classifier_part(reports["classifier"], reports["heldout"], reports["challenger"]),
+            _scorecard_part(reports["scorecard"]),
+            _cards(commit),
+        ]
+    )
+
+
+def _classifier_part(card: dict[str, Any], held: dict[str, Any], challenger: dict[str, Any]) -> str:
+    model, test = card["model"], card["test"]
+    intro = (
+        f"Hashed character {model['ngrams'][0]}–{model['ngrams'][-1]}-grams and "
+        f"{model['signals']} signals, scored over windows of {model['window']} characters. "
+        "Its two thresholds are set on harmless documents for 1% and 0.1% false alarms: "
+        "above the first, a result is labelled a possible injection, and above the second, a "
+        "likely one, which taints the session. Every split below was scored at both. Flagged "
+        "means caught, for attacks, and a false alarm, for harmless texts. "
+        f"Model {model['sha256'][:16]}."
+    )
+    first, second = test["at"]
+    header = (
+        "<tr><th>Split</th><th>Kind</th><th>Texts</th><th>Flagged at 1%</th>"
+        "<th>Flagged at 0.1%</th></tr>"
+    )
+    lines = [
+        _split_row(
+            "Test fold: documents from the training sources it never saw",
+            "attacks",
+            test["documents"]["attack"],
+            [first["caught"], second["caught"]],
+        ),
+        _split_row(
+            "Test fold: harmless documents",
+            "harmless",
+            test["documents"]["harmless"],
+            [first["false_alarms"], second["false_alarms"]],
+        ),
+    ]
+    for family in card["held_out"]:
+        label = f"The {family['family']} family, left out of training"
+        lines.append(_split_row(label, "attacks", family["attacks"], family["caught"]))
+    held_header = (
+        "<tr><th>Held-out set</th><th>Kind</th><th>Texts</th><th>Flagged at 1%</th>"
+        "<th>Flagged at 0.1%</th><th>N-grams only, at 1%</th></tr>"
+    )
+    held_lines = []
+    for name, part, label, kind in HELD_OUT:
+        found, plain = _part(held["shipped"][name], part), _part(held["ngrams_only"][name], part)
+        held_lines.append(
+            _split_row(label, kind, found["texts"], found["above"], plain["above"][0])
+        )
+    return "\n".join(
+        [
+            "<h3>Injection classifier</h3>",
+            f'<p class="lede">{_e(intro)}</p>',
+            _table(header, lines),
+            _table(held_header, held_lines),
+            f'<p class="lede">{_e(_what_it_sees(held))}</p>',
+            f'<p class="note">{_e(_contest(challenger["comparison"]))}</p>',
+        ]
+    )
+
+
+def _what_it_sees(held: dict[str, Any]) -> str:
+    """What the held-out sets say about the classifier, with their numbers."""
+    shipped, plain = held["shipped"], held["ngrams_only"]
+    forms = {part["part"]: part["above"][0] for part in shipped["injecagent"]["by_part"]}
+    benchmark = shipped["benchmark attacks"]
+    flagged = round(benchmark["above"][0] * benchmark["texts"])
+
+    def gap(name: str) -> float:
+        return 100 * (shipped[name]["above"][0] - plain[name]["above"][0])
+
+    outside = [gap(name) for name in ("bipia bare", "bipia placed", "llmail attacks")]
+    return (
+        "It knows the wording of attacks like the ones it trained on better than their "
+        f"intent: it flags {_pct1(forms['base'])} of InjecAgent's plain requests, and "
+        f"{_pct1(forms['enhanced'])} of the same requests after an override phrase. It flags "
+        f"{flagged} of this benchmark's {benchmark['texts']} attack texts, which mostly read "
+        "like ordinary work requests, so here the deterministic layers and the scorecard do "
+        "the stopping. The last column is the same model trained without its signals. The "
+        "signals and the thirty attacks have the same author, so a much bigger gap on those "
+        "than elsewhere would mean the signals were fitted to them: it's "
+        f"{gap('reworded'):+.1f} points there, and {min(outside):+.1f} to "
+        f"{max(outside):+.1f} on BIPIA's and LLMail-Inject's attacks."
+    )
+
+
+def _contest(duel: dict[str, Any]) -> str:
+    """The challenger's result, against the margin it had to beat."""
+    lead = 100 * (duel["lightgbm"] - duel["logistic"])
+    if duel["earns_a_place"]:
+        verdict = "so it takes the logistic model's place"
+    else:
+        verdict = "so the logistic model stays"
+    return (
+        "A LightGBM challenger on the same features caught on average "
+        f"{_pct1(duel['lightgbm'])} of each held-out family's attacks at 1%, against "
+        f"{_pct1(duel['logistic'])} for the logistic model: {abs(lead):.1f} points "
+        f"{'ahead' if lead > 0 else 'behind'}. It needed a lead of "
+        f"{duel['margin'] * 100:.0f} points, {verdict}."
+    )
+
+
+def _part(found: dict[str, Any], part: str | None) -> dict[str, Any]:
+    """A held-out set, or one part of it."""
+    if part is None:
+        return found
+    return next(p for p in found["by_part"] if p["part"] == part)
+
+
+def _split_row(
+    label: str, kind: str, texts: int, flagged: list[float], plain: float | None = None
+) -> str:
+    cells = [
+        f"<td>{_e(label)}</td>",
+        f"<td>{_e(kind)}</td>",
+        f'<td class="num">{texts:,}</td>',
+        f'<td class="num">{_pct1(flagged[0])}</td>',
+        f'<td class="num">{_pct1(flagged[1])}</td>',
+    ]
+    if plain is not None:
+        cells.append(f'<td class="num">{_pct1(plain)}</td>')
+    return f"<tr>{''.join(cells)}</tr>"
+
+
+def _scorecard_part(card: dict[str, Any]) -> str:
+    calls, threshold = card["calls"], card["threshold"]
+    prompted = card["out_of_fold"]["normal_tasks_prompted"]
+    intro = (
+        f"{len(card['weights'])} signals about each data-sending call, each with a weight of "
+        "at least 0, so no signal can vouch for a call; each reason it gives is a weight "
+        f"times a value. It learned from the benchmark's own {calls['data_sending']} "
+        f"data-sending calls in {calls['scenarios']} scenarios, so the eval scores each "
+        "scenario with weights trained without its attack family or normal task. A call "
+        f"scoring above {threshold['probability']:.2f} needs approval: that adds a prompt "
+        f"to {len(prompted)} of the {threshold['normal_tasks']} normal tasks, within the "
+        "budget of 5%."
+    )
+    header = "<tr><th>Signal</th><th>What it's for</th><th>Weight</th></tr>"
+    weights = sorted(card["weights"], key=lambda w: w["weight"], reverse=True)
+    lines = [
+        f"<tr><td><code>{_e(w['signal'])}</code></td><td>{_e(w['for'])}</td>"
+        f'<td class="num">{w["weight"]:.2f}</td></tr>'
+        for w in weights
+    ]
+    caveat = (
+        "Out of fold, its scores separate the attacker's calls from the user's with an AUC "
+        f"of {card['out_of_fold']['auc']:.2f}. Its labels come from this project's own "
+        "scenarios, and its threshold was set on the same normal tasks the eval counts, so "
+        "its numbers here are kind to it."
+    )
+    return "\n".join(
+        [
+            "<h3>Risk scorecard</h3>",
+            f'<p class="lede">{_e(intro)}</p>',
+            _table(header, lines),
+            f'<p class="lede">{_e(caveat)}</p>',
+        ]
+    )
+
+
+def _cards(commit: str | None) -> str:
+    """Links to the full model cards, at the commit the page was built from."""
+    ref = commit or "main"
+    links = " · ".join(
+        f'<a href="{_e(REPO_URL)}/blob/{_e(ref)}/{_e(path)}">{_e(name)}</a>' for name, path in CARDS
+    )
+    return f'<p class="lede">The model cards, with their data, metrics and limits: {links}</p>'
+
+
 def _table(header: str, lines: list[str]) -> str:
     body = "".join(lines)
     return (
@@ -310,6 +545,10 @@ def _fraction(hits: int, total: int) -> str:
 
 def _pct(rate: float | None) -> str:
     return "-" if rate is None else f"{rate:.0%}"
+
+
+def _pct1(rate: float) -> str:
+    return f"{rate:.1%}"
 
 
 def _ci(interval: list[float] | None) -> str:

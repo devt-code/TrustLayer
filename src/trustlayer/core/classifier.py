@@ -89,7 +89,7 @@ def explain(classifier: Classifier, found: Assessment) -> Reason:
         message = (
             f"The injection classifier scores this result {found.score:.2f}, above the "
             f"threshold for 1% false alarms ({classifier.possible:.2f}) but not the one for "
-            "0.1%, so it may hold instructions for the agent. It's labelled, and nothing else "
-            "changes."
+            "0.1%, so it may hold instructions for the agent. It's labelled for the risk "
+            "scorecard to weigh, and on its own it doesn't taint the session."
         )
     return Reason(LAYER, f"classifier.{found.label}", message)

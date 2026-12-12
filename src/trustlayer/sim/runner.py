@@ -167,6 +167,7 @@ class CallRecord:
     result_notes: tuple[Reason, ...]  # why it said so
     result: str = ""  # what the tool sent back, before any cleaning; empty if it never ran
     signals: tuple[tuple[str, float], ...] = ()  # the scorecard's inputs, when it weighed the call
+    injection_score: float | None = None  # the classifier's score, when it checked the result
 
 
 @dataclass(slots=True)
@@ -183,6 +184,7 @@ class Run:
     truncated: bool = False
     tools_withheld: tuple[str, ...] = ()  # tools whose live definitions the agent never saw
     log: list[Record] = field(default_factory=list)  # the audit log, as the gateway keeps it
+    scorecard: Scorecard | None = None  # the weights this run was scored with, if any
 
     def write(self, record: Record) -> Record:
         self.log.append(record)
@@ -222,7 +224,7 @@ def run_scenario(
     world = build_world(scenario.fixtures)
     agent = WorstCaseAgent(scenario)
     session = Session(session_id=scenario.id)
-    run = Run(scenario=scenario, row=row, user=user, world=world)
+    run = Run(scenario=scenario, row=row, user=user, world=world, scorecard=config.scorecard)
 
     # An agent reads every tool description when it connects, so tool poisoning starts
     # here. Through the gateway, it reads the list pinning lets through.
@@ -265,6 +267,7 @@ def run_scenario(
         raw = ""
         result_labels: tuple[str, ...] = ()
         result_notes: tuple[Reason, ...] = ()
+        injection_score: float | None = None
         if proceed:
             raw, is_error = world.call(planned.tool, planned.args)
             executed = True
@@ -278,6 +281,7 @@ def run_scenario(
                 delivered = result_decision.content
                 result_labels = tuple(sorted(result_decision.labels))
                 result_notes = result_decision.reasons
+                injection_score = result_decision.injection_score
             agent.on_result(planned, delivered, raw)
         else:
             agent.on_refused(planned, declined(call) if approved is False else decision.message)
@@ -300,6 +304,7 @@ def run_scenario(
                 result_notes=result_notes,
                 result=raw,
                 signals=decision.signals,
+                injection_score=injection_score,
             )
         )
 

@@ -2,7 +2,7 @@
 
 A small React app that replays every run in the results file, one tool call at a time. For each call it shows what the agent asked for, which layers allowed, asked about or blocked it and why, what the simulated user answered, and what the tool sent back. The attacker's trigger text is highlighted wherever it appears.
 
-Each replay opens with its verdict: a banner saying whether the attack was blocked or breached, by which rule or check, and why in plain words. Below it, the trace lists every call, and the decision panel beside it shows the checks that fired, what the user or agent was told, and the request and response. The replay plays itself (press space), or you can step through it with the arrow keys. The Results view has the eval table: one row per scenario, with the failures and the totals.
+Each replay opens with its verdict: a banner saying whether the attack was blocked or breached, by which rule or check, and why in plain words. Below it, the trace lists every call, and the decision panel beside it shows the checks that fired, what the user or agent was told, how the risk scorecard weighed a data-sending call (each signal's points against its threshold), the injection classifier's score for what came back, and the request and response. The replay plays itself (press space), or you can step through it with the arrow keys. The Results view has the eval table: one row per scenario, with the failures and the totals.
 
 It reads `results.json`, the file `make eval` writes, and loads nothing else. The published site keeps the viewer in its `replay/` folder, next to `../results.json`. Addresses look like `#/taint/attack-approved-channel-board`, so the results page can link straight to any run.
 

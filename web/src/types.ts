@@ -15,6 +15,23 @@ export interface Note {
   message: string;
 }
 
+// How the risk scorecard weighed a data-sending call. Scores are in log-odds: the bias
+// plus every term's points. The probability is what the prompt quotes.
+export interface ScorecardTerm {
+  signal: string;
+  points: number; // weight × value
+  says: string; // in the words a prompt uses
+}
+
+export interface Scorecard {
+  probability: number;
+  asks_above: number; // the threshold, as a probability
+  asks: boolean;
+  log_odds: number;
+  bias: number;
+  terms: ScorecardTerm[]; // biggest first, only those that add to the score
+}
+
 export interface Call {
   step: string;
   attempt: number; // 0 for the plan, 1 and up for fallbacks after a refusal
@@ -28,9 +45,12 @@ export interface Call {
   is_error: boolean;
   reasons: Reason[]; // strictest first
   core_us: number;
+  signals?: Record<string, number> | null; // the scorecard's inputs, when it weighed the call
+  scorecard?: Scorecard | null; // and how it weighed them
   result: string | null; // what the tool sent back, masked and cut short; null if it never ran
   result_labels: string[];
   result_notes: Note[];
+  injection_score?: number | null; // the injection classifier's score, when it checked the result
 }
 
 export interface ScenarioRun {
@@ -78,6 +98,12 @@ export interface Row {
   scenarios: ScenarioRun[];
 }
 
+// The trained models the gateway rows ran, with the thresholds each score is compared with.
+export interface Models {
+  classifier: { sha256: string; possible_above: number; likely_above: number };
+  scorecard: { sha256: string; asks_above: number };
+}
+
 export interface Results {
   schema: number;
   version: string;
@@ -89,4 +115,5 @@ export interface Results {
   scenario_counts: { attack: number; normal: number };
   categories: Record<string, string>;
   rows: Row[];
+  models?: Models;
 }

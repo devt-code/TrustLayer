@@ -119,11 +119,13 @@ class Decision:
 
 @dataclass(frozen=True, slots=True)
 class ResultDecision:
-    """The core's answer for an incoming result: the content to pass on, plus labels."""
+    """The core's answer for an incoming result: the content to pass on, plus labels.
+    `injection_score` is the injection classifier's score, when it checked the result."""
 
     content: str
     labels: frozenset[str] = frozenset()
     reasons: tuple[Reason, ...] = ()
+    injection_score: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

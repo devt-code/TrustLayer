@@ -5,7 +5,7 @@
 // Verdicts follow one pattern everywhere: "Blocked by rules", "Blocked by taint, user said
 // no", "Allowed", "Allowed, user approved", and "Breached" for an attack that got through.
 
-import type { Call, Reason, Results, Row, ScenarioRun } from "./types.ts";
+import type { Call, Models, Note, Reason, Results, Row, ScenarioRun, Scorecard } from "./types.ts";
 
 export const SCHEMA = 3;
 
@@ -293,6 +293,110 @@ const LABELS: Record<string, string> = {
 
 export function labelName(label: string): string {
   return LABELS[label] ?? label.replaceAll("_", " ");
+}
+
+const CLASSIFIER_LABELS = new Set(["possible_injection", "likely_injection"]);
+
+/** A result's labels and notes, less the classifier's own when the panel shows its score
+ * in a section of its own. */
+export function resultSignals(call: Call, scored: boolean): { labels: string[]; notes: Note[] } {
+  if (!scored) return { labels: call.result_labels, notes: call.result_notes };
+  return {
+    labels: call.result_labels.filter((label) => !CLASSIFIER_LABELS.has(label)),
+    notes: call.result_notes.filter((note) => note.layer !== "classifier"),
+  };
+}
+
+// The two classic ML models' scores, as the decision panel shows them.
+
+/** A score with a real minus sign. */
+export function formatScore(value: number): string {
+  const text = Math.abs(value).toFixed(2);
+  return value < 0 ? `−${text}` : text;
+}
+
+/** Points on the scorecard, always signed. */
+export function signed(value: number): string {
+  return value < 0 ? formatScore(value) : `+${value.toFixed(2)}`;
+}
+
+/** Two numbers to two decimals, or to more where two would print them the same: the rule
+ * the scorecard's prompts follow, so the panel and the prompt agree. */
+export function pairOf(first: number, second: number): [string, string] {
+  let digits = 2;
+  while (digits < 4 && first.toFixed(digits) === second.toFixed(digits)) digits += 1;
+  return [first.toFixed(digits), second.toFixed(digits)];
+}
+
+export interface Gauge {
+  given: string; // the call's risk, as a probability
+  above: string; // the threshold it's compared with
+  asks: boolean;
+  fill: number; // 0–100: how much of the bar the call's risk fills
+  mark: number; // 0–100: where the threshold sits on the bar
+  text: string;
+}
+
+/** The risk scorecard's verdict on one call, for its gauge. */
+export function scorecardGauge(card: Scorecard): Gauge {
+  const [given, above] = pairOf(card.probability, card.asks_above);
+  return {
+    given,
+    above,
+    asks: card.asks,
+    fill: toPercent(card.probability),
+    mark: toPercent(card.asks_above),
+    text: card.asks
+      ? `Above ${above}, so the scorecard asked for approval.`
+      : `Not above ${above}, so the scorecard didn't ask.`,
+  };
+}
+
+function toPercent(share: number): number {
+  return Math.round(Math.min(1, Math.max(0, share)) * 1000) / 10;
+}
+
+/** What the eval's scorecard weights for a run were trained without. */
+export function foldNote(run: ScenarioRun): string {
+  const without =
+    run.kind === "attack" ? (run.family ? `the ${run.family} attacks` : "this attack") : "this task";
+  return `Weights trained without ${without}, so the scorecard never learned from this run.`;
+}
+
+export interface InjectionVerdict {
+  tone: Tone;
+  label: string;
+  score: string;
+  text: string;
+}
+
+/** What the injection classifier made of a result, against its two thresholds. */
+export function injectionVerdict(score: number, model: Models["classifier"]): InjectionVerdict {
+  const value = formatScore(score);
+  const possible = formatScore(model.possible_above);
+  const likely = formatScore(model.likely_above);
+  if (score > model.likely_above) {
+    return {
+      tone: "bad",
+      label: "Likely injection",
+      score: value,
+      text: `Above ${likely}, the threshold set for 0.1% false alarms, so the session counts as tainted from here.`,
+    };
+  }
+  if (score > model.possible_above) {
+    return {
+      tone: "warn",
+      label: "Possible injection",
+      score: value,
+      text: `Above ${possible}, the threshold set for 1% false alarms, but not ${likely}: the risk scorecard weighs it, and on its own it doesn't taint the session.`,
+    };
+  }
+  return {
+    tone: "plain",
+    label: "No label",
+    score: value,
+    text: `Not above ${possible}, the threshold set for 1% false alarms.`,
+  };
 }
 
 export interface Segment {

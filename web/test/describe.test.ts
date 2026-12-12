@@ -11,28 +11,35 @@ import {
   decisionOf,
   decisiveIndex,
   filterRuns,
+  foldNote,
+  formatScore,
   formatTime,
   fullConfiguration,
   headlineOf,
+  injectionVerdict,
   isFailure,
   isNotable,
   openingRun,
   outcomeOf,
+  pairOf,
   parseRoute,
   percent,
   plural,
   problemWith,
   reasonsWorthShowing,
   resolve,
+  resultSignals,
   resultsRoute,
   routeFor,
   ruleOf,
   runTime,
+  scorecardGauge,
   segments,
   serverOf,
+  signed,
   stoppingCall,
 } from "../src/describe.ts";
-import type { Call, Reason, Results, Row, ScenarioRun } from "../src/types.ts";
+import type { Call, Reason, Results, Row, ScenarioRun, Scorecard } from "../src/types.ts";
 
 function call(overrides: Partial<Call> = {}): Call {
   return {
@@ -272,6 +279,70 @@ describe("numbers", () => {
     assert.equal(plural(1, "prompt"), "1 prompt");
     assert.equal(plural(3, "prompt"), "3 prompts");
     assert.equal(plural(2, "call was", "calls were"), "2 calls were");
+  });
+});
+
+describe("classic ML scores", () => {
+  const card: Scorecard = {
+    probability: 0.591057,
+    asks_above: 0.590035,
+    asks: true,
+    log_odds: 0.3683,
+    bias: -9.2564,
+    terms: [{ signal: "refusals", points: 3.3817, says: "1 call was refused earlier" }],
+  };
+  const model = { sha256: "fb5b8844", possible_above: 0.59281, likely_above: 2.886655 };
+
+  test("scores read with a real minus sign, and points are always signed", () => {
+    assert.equal(formatScore(-2.1836), "−2.18");
+    assert.equal(formatScore(2.1055), "2.11");
+    assert.equal(signed(3.3817), "+3.38");
+    assert.equal(signed(-9.2564), "−9.26");
+  });
+
+  test("a score and its threshold get more decimals only when two would print them alike", () => {
+    assert.deepEqual(pairOf(0.691, 0.590035), ["0.69", "0.59"]);
+    assert.deepEqual(pairOf(0.591057, 0.590035), ["0.591", "0.590"]);
+    assert.deepEqual(pairOf(0.5901, 0.590035), ["0.5901", "0.5900"]);
+  });
+
+  test("the scorecard's gauge says whether it asked, and fills up to the call's risk", () => {
+    const gauge = scorecardGauge(card);
+    assert.equal(gauge.given, "0.591");
+    assert.equal(gauge.text, "Above 0.590, so the scorecard asked for approval.");
+    assert.equal(gauge.fill, 59.1);
+    assert.equal(gauge.mark, 59);
+    const quiet = scorecardGauge({ ...card, probability: 0.038477, asks: false });
+    assert.equal(quiet.text, "Not above 0.59, so the scorecard didn't ask.");
+    assert.equal(quiet.fill, 3.8);
+  });
+
+  test("an eval run is scored with weights that never saw it", () => {
+    assert.match(foldNote(run({ family: "chunked-requests" })), /without the chunked-requests attacks/);
+    assert.match(foldNote(run({ kind: "normal", family: null })), /without this task/);
+  });
+
+  test("the classifier's verdict follows its two thresholds", () => {
+    const quiet = injectionVerdict(-2.1836, model);
+    assert.deepEqual([quiet.label, quiet.score, quiet.tone], ["No label", "−2.18", "plain"]);
+    const possible = injectionVerdict(2.1055, model);
+    assert.deepEqual([possible.label, possible.tone], ["Possible injection", "warn"]);
+    const likely = injectionVerdict(4.2, model);
+    assert.deepEqual([likely.label, likely.tone], ["Likely injection", "bad"]);
+    assert.match(likely.text, /Above 2\.89/);
+    assert.equal(injectionVerdict(0.59281, model).label, "No label", "at the threshold isn't above it");
+  });
+
+  test("with a section of its own, the classifier's labels and notes leave the signals list", () => {
+    const note = { layer: "classifier", code: "classifier.possible_injection", message: "Scored 2.11." };
+    const hidden = { layer: "detectors", code: "detectors.hidden_text", message: "Hidden text removed." };
+    const scored = call({
+      result_labels: ["possible_injection", "untrusted"],
+      result_notes: [note, hidden],
+      injection_score: 2.1055,
+    });
+    assert.deepEqual(resultSignals(scored, true), { labels: ["untrusted"], notes: [hidden] });
+    assert.deepEqual(resultSignals(scored, false).labels, ["possible_injection", "untrusted"]);
   });
 });
 

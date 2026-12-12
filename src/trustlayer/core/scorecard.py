@@ -127,25 +127,60 @@ def signals(policy: Policy, session: Session, call: ToolCall) -> tuple[float, ..
     return tuple(values[name] for name in SIGNALS)
 
 
+@dataclass(frozen=True, slots=True)
+class Term:
+    """One signal's part of a call's score."""
+
+    signal: str
+    value: float
+    points: float  # weight × value, added to the score
+
+
+def terms(scorecard: Scorecard, values: Sequence[float]) -> tuple[Term, ...]:
+    """The signals that add to a call's score, the biggest first, and a tie by name."""
+    found = (
+        Term(name, value, weight * value)
+        for name, weight, value in zip(SIGNALS, scorecard.weights, values, strict=True)
+        if weight * value > 0
+    )
+    return tuple(sorted(found, key=lambda term: (-term.points, term.signal)))
+
+
+def describe(signal: str, value: float) -> str:
+    """A signal's value in plain words, as a prompt names it."""
+    return _SAYS[signal](value)
+
+
+def probability(score: float) -> float:
+    """A score as a probability. It assumes the attacker's calls and the user's are equally
+    common, since the scorecard was trained with both weighing the same."""
+    if score >= 0:
+        return 1 / (1 + math.exp(-score))
+    odds = math.exp(score)  # this way round, a very low score can't overflow
+    return odds / (1 + odds)
+
+
 def check(scorecard: Scorecard, values: Sequence[float]) -> Verdict:
     """Ask about a call scoring above the threshold, naming the biggest terms."""
     score = scorecard.score(values)
     if score <= scorecard.threshold:
         return Verdict()
-    terms = sorted(
-        (
-            (weight * value, name, value)
-            for name, weight, value in zip(SIGNALS, scorecard.weights, values, strict=True)
-            if weight * value > 0
-        ),
-        reverse=True,
+    named = "; ".join(
+        f"{describe(term.signal, term.value)} (+{term.points:.2f})"
+        for term in terms(scorecard, values)[:SHOWN]
     )
-    named = "; ".join(f"{_SAYS[name](value)} (+{term:.2f})" for term, name, value in terms[:SHOWN])
-    message = (
-        f"The risk scorecard gives this call {_sigmoid(score):.2f}, and it asks above "
-        f"{_sigmoid(scorecard.threshold):.2f}: {named}."
-    )
+    given, above = _pair(probability(score), probability(scorecard.threshold))
+    message = f"The risk scorecard gives this call {given}, and it asks above {above}: {named}."
     return Verdict((Reason(LAYER, "scorecard.risky", message, Action.ASK),))
+
+
+def _pair(score: float, threshold: float) -> tuple[str, str]:
+    """Both numbers to two decimals, or to more where two would print them the same."""
+    for digits in (2, 3, 4):
+        given, above = f"{score:.{digits}f}", f"{threshold:.{digits}f}"
+        if given != above:
+            break
+    return given, above
 
 
 def _queried(text: str) -> bool:
@@ -156,8 +191,9 @@ def _count(value: float) -> int:
     return round(math.expm1(value))
 
 
-def _sigmoid(score: float) -> float:
-    return 1 / (1 + math.exp(-score))
+def _counted(value: float, one: str, many: str) -> str:
+    count = _count(value)
+    return f"{count} {one if count == 1 else many}"
 
 
 _SAYS: dict[str, Callable[[float], str]] = {
@@ -167,11 +203,13 @@ _SAYS: dict[str, Callable[[float], str]] = {
     "spread": lambda v: f"{v:.0%} of a private text would have left the session",
     "new_destination": lambda v: "a destination this session hasn't sent to",
     "external": lambda v: "a destination outside the organization",
-    "destinations": lambda v: f"data has gone to {_count(v)} places already",
-    "refusals": lambda v: f"{_count(v)} calls were refused earlier",
+    "destinations": lambda v: f"data has gone to {_counted(v, 'place', 'places')} already",
+    "refusals": lambda v: f"{_counted(v, 'call was', 'calls were')} refused earlier",
     "encoded": lambda v: "an argument holds encoded data",
-    "url_query": lambda v: f"a URL carries {_count(v)} characters of query",
+    "url_query": lambda v: f"a URL carries {_counted(v, 'character', 'characters')} of query",
     "secret": lambda v: "an argument holds something that looks secret",
     "tiny": lambda v: "a piece too small to fingerprint",
-    "streamed": lambda v: f"{_count(v)} characters have already gone to this destination",
+    "streamed": lambda v: (
+        f"{_counted(v, 'character has', 'characters have')} already gone to this destination"
+    ),
 }

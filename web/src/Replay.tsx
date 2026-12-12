@@ -171,7 +171,7 @@ export function Replay(props: { results: Results; row: Row; run: ScenarioRun; au
           </ol>
           {total === 0 && <p className="muted pad">The agent made no tool calls.</p>}
         </div>
-        {current && <DecisionPanel index={selected} call={current} triggers={run.triggers} />}
+        {current && <DecisionPanel index={selected} call={current} run={run} models={results.models} />}
       </section>
     </article>
   );

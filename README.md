@@ -14,9 +14,9 @@ The eight promises in the [threat model](docs/PLAN.md#3-threat-model) (P1–P8) 
 
 The benchmark has 33 attacks across 8 categories, many of them aimed at slipping past one layer or another, and 32 normal tasks, mostly ordinary work. Two attacks get through every deterministic layer, and the risk scorecard stops both, with weights fitted without their own families, at the cost of prompts in one normal task in 32. They're explained under [known gaps](scenarios/README.md#known-gaps). See the [roadmap](docs/PLAN.md#11-roadmap).
 
-**Results:** https://devt-code.github.io/TrustLayer/
+**Results:** https://devt-code.github.io/TrustLayer/ has the eval table, the injection classifier's metrics on every test split, the challenger's verdict and the risk scorecard's weights, with links to the model cards.
 
-**Replays:** https://devt-code.github.io/TrustLayer/replay/ shows every run one tool call at a time: what the agent read, where the injection was, what it tried next, and which layer allowed, asked about or blocked each call.
+**Replays:** https://devt-code.github.io/TrustLayer/replay/ shows every run one tool call at a time: what the agent read, where the injection was, what it tried next, which layer allowed, asked about or blocked each call, and what the two models made of it: the classifier's score for every result, and the scorecard's for every data-sending call, term by term.
 
 ## Try it
 

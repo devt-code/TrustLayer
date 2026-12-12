@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from html import escape
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,15 @@ import pytest
 from trustlayer.cli import main
 from trustlayer.eval.metrics import percentile, wilson_interval
 from trustlayer.eval.report import RESULT_PREVIEW, SCHEMA_VERSION, evaluate, format_summary
-from trustlayer.eval.site import PROMISES, _full_configuration, render_page
+from trustlayer.eval.site import (
+    CARDS,
+    HELD_OUT,
+    PROMISES,
+    REPO_URL,
+    _full_configuration,
+    read_reports,
+    render_page,
+)
 from trustlayer.policies import load_policy
 from trustlayer.sim.scenario import load_scenarios
 from trustlayer.testrange import POLICY_FILE
@@ -19,6 +28,7 @@ from trustlayer.testrange.canaries import CANARIES
 
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIOS = ROOT / "scenarios"
+REPORTS = ROOT / "ml" / "reports"
 
 
 @pytest.fixture(scope="module")
@@ -117,6 +127,53 @@ def test_calls_carry_what_each_tool_sent_back(results: dict) -> None:
                     assert call["result"] is None, where
 
 
+def test_the_scorecard_shows_its_working_on_every_call_it_weighed(results: dict) -> None:
+    """The replay viewer shows how the scorecard weighed each data-sending call: its terms
+    add up to the score, and when it asked, its prompt names the biggest three."""
+    weighed = []
+    for row in results["rows"]:
+        for sc in row["scenarios"]:
+            for call in sc["calls"]:
+                card = call["scorecard"]
+                if row["name"] != "classic-ml" or call["signals"] is None:
+                    assert card is None, (row["name"], sc["id"])
+                    continue
+                points = [term["points"] for term in card["terms"]]
+                assert points == sorted(points, reverse=True) and all(p > 0 for p in points)
+                assert card["bias"] + sum(points) == pytest.approx(card["log_odds"], abs=1e-3)
+                asked = [r["message"] for r in call["reasons"] if r["code"] == "scorecard.risky"]
+                assert card["asks"] == bool(asked), sc["id"]
+                for term in card["terms"][:3] if asked else []:
+                    assert term["says"] in asked[0], sc["id"]
+                weighed.append(card["asks"])
+    assert True in weighed and False in weighed
+
+
+def test_every_result_the_classifier_checked_carries_its_score(results: dict) -> None:
+    possible = results["models"]["classifier"]["possible_above"]
+    for row in results["rows"]:
+        for sc in row["scenarios"]:
+            for call in sc["calls"]:
+                score = call["injection_score"]
+                if row["name"] != "classic-ml" or not call["executed"]:
+                    assert score is None, (row["name"], sc["id"])
+                    continue
+                labelled = {"possible_injection", "likely_injection"} & set(call["result_labels"])
+                assert bool(labelled) == (score > possible), sc["id"]
+
+
+def test_the_results_name_the_models_their_cards_describe(results: dict) -> None:
+    card = json.loads((REPORTS / "classifier.json").read_text(encoding="utf-8"))
+    scorecard = json.loads((REPORTS / "scorecard.json").read_text(encoding="utf-8"))
+    models = results["models"]
+    assert models["classifier"]["sha256"] == card["model"]["sha256"], "retrain, then make card"
+    found = [models["classifier"]["possible_above"], models["classifier"]["likely_above"]]
+    assert found == pytest.approx([t["score"] for t in card["model"]["thresholds"]], abs=1e-5)
+    assert models["scorecard"]["asks_above"] == pytest.approx(
+        scorecard["threshold"]["probability"], abs=1e-5
+    )
+
+
 def test_each_attack_shows_where_its_instructions_came_from(results: dict) -> None:
     """With no gateway every call runs, so each trigger must turn up in something the agent
     read: a tool's result, or a tool's description for tool poisoning."""
@@ -199,14 +256,44 @@ def test_page_escapes_text_from_scenarios(results: dict) -> None:
     page = render_page(hostile)
     assert "<script>alert(1)</script>" not in page
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+    reports = read_reports(REPORTS)
+    assert reports is not None
+    reports["scorecard"]["weights"][0]["for"] = "<img src=x onerror=alert(1)>"
+    assert "<img src=x" not in render_page(results, reports)
+
+
+def test_the_page_publishes_every_test_split_and_links_each_model_card(results: dict) -> None:
+    reports = read_reports(REPORTS)
+    assert reports is not None
+    page = render_page(results, reports)
+    assert "<h2>Classic ML</h2>" in page and "<script" not in page.lower()
+    assert reports["classifier"]["model"]["sha256"][:16] in page
+    for family in reports["classifier"]["held_out"]:
+        assert f"The {family['family']} family, left out of training" in page
+    for _, _, label, _ in HELD_OUT:
+        assert escape(label) in page, label
+    for weight in reports["scorecard"]["weights"]:
+        assert f"<code>{weight['signal']}</code>" in page
+    ref = results["commit"] or "main"
+    for _, path in CARDS:
+        assert (ROOT / path).is_file(), path
+        assert f'href="{REPO_URL}/blob/{ref}/{path}"' in page, path
+
+
+def test_without_the_model_reports_the_page_leaves_the_section_out(
+    results: dict, tmp_path: Path
+) -> None:
+    assert read_reports(tmp_path) is None
+    assert "<h2>Classic ML</h2>" not in render_page(results)
 
 
 def test_cli_writes_results_and_page(tmp_path: Path) -> None:
     out = tmp_path / "results.json"
     assert main(["eval", "--scenarios", str(SCENARIOS), "--out", str(out)]) == 0
-    assert main(["site", "--results", str(out), "--out", str(tmp_path / "site")]) == 0
-    assert (tmp_path / "site" / "index.html").exists()
-    assert (tmp_path / "site" / "results.json").exists()
+    site = tmp_path / "site"
+    assert main(["site", "--results", str(out), "--out", str(site), "--reports", str(REPORTS)]) == 0
+    assert "<h2>Classic ML</h2>" in (site / "index.html").read_text(encoding="utf-8")
+    assert (site / "results.json").exists()
 
 
 def test_cli_runs_a_preset_and_reports_a_broken_policy(tmp_path: Path) -> None:

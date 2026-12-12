@@ -15,7 +15,7 @@ from pathlib import Path
 from trustlayer import __version__
 from trustlayer.core import PolicyError
 from trustlayer.eval.report import evaluate, format_summary, write_results
-from trustlayer.eval.site import build_site
+from trustlayer.eval.site import build_site, read_reports
 from trustlayer.policies import load_policy
 from trustlayer.sim.scenario import ScenarioError, load_scenarios
 from trustlayer.testrange import POLICY_FILE
@@ -40,11 +40,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     site = commands.add_parser("site", help="build the static results page")
     site.add_argument("--results", default="results/results.json", help="results file to read")
     site.add_argument("--out", default="_site", help="folder to write the page into")
+    site.add_argument(
+        "--reports", default="ml/reports", help="folder of model reports for the Classic ML section"
+    )
 
     args = parser.parse_args(argv)
     if args.command == "eval":
         return _eval(args.scenarios, args.policy, args.out)
-    return _site(args.results, args.out)
+    return _site(args.results, args.out, args.reports)
 
 
 def _eval(scenarios_dir: str, policy_source: str, out: str) -> int:
@@ -61,13 +64,16 @@ def _eval(scenarios_dir: str, policy_source: str, out: str) -> int:
     return 0
 
 
-def _site(results_path: str, out: str) -> int:
+def _site(results_path: str, out: str, reports_dir: str) -> int:
     path = Path(results_path)
     if not path.exists():
         print(f"error: {path} not found. Run `make eval` first.", file=sys.stderr)
         return 2
     results = json.loads(path.read_text(encoding="utf-8"))
-    page = build_site(results, out)
+    reports = read_reports(reports_dir)
+    page = build_site(results, out, reports)
+    if reports is None:
+        print(f"No model reports in {reports_dir}, so the page has no Classic ML section.")
     print(f"Wrote {page}")
     return 0
 

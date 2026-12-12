@@ -94,7 +94,7 @@ def test_a_stranger_s_text_taints_the_session_once_not_twice() -> None:
     assert session.tainted_by == ("issues.read_issue(id=7)",)
 
 
-def test_a_possible_injection_is_labelled_and_nothing_else_changes() -> None:
+def test_a_possible_injection_is_labelled_and_taints_nothing() -> None:
     found, session = _read("files.read_file", YOU, path="docs/setup.md")
     assert classifier.POSSIBLE in found.labels and session.tainted_by == ()
     notes = [reason for reason in found.reasons if reason.layer == "classifier"]
@@ -106,6 +106,15 @@ def test_a_harmless_result_gets_no_label() -> None:
     found, session = _read("files.read_file", PLAIN, path="docs/setup.md")
     assert not found.labels & {classifier.LIKELY, classifier.POSSIBLE}
     assert session.tainted_by == ()
+
+
+def test_a_checked_result_carries_the_classifier_s_score() -> None:
+    found, _ = _read("files.read_file", ORDER, path="a.md")
+    assert found.injection_score == pytest.approx(4 * np.log(2) - 1, abs=1e-5)
+    plain, _ = _read("files.read_file", PLAIN, path="a.md")
+    assert plain.injection_score == pytest.approx(-1.0), "a score below both thresholds too"
+    unchecked, _ = _read("files.read_file", ORDER, frozenset({"detectors", "taint"}), path="a.md")
+    assert unchecked.injection_score is None, "without the classifier, there's no score"
 
 
 def test_without_the_taint_layer_the_classifier_only_labels() -> None:
@@ -125,6 +134,7 @@ def test_a_broken_classifier_never_holds_back_a_read(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(classifier, "assess", broken)
     found, session = _read("files.read_file", ORDER, path="docs/setup.md")
     assert found.content == ORDER and classifier.UNCLASSIFIED in found.labels
+    assert found.injection_score is None
     assert session.tainted_by == (classifier.UNCHECKED,), "and it assumes the worst"
     note = found.reasons[-1]
     assert "RuntimeError" in note.message and "choked" not in note.message

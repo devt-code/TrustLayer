@@ -130,6 +130,44 @@ def test_a_call_above_the_threshold_is_asked_about_with_its_biggest_reasons() ->
     assert copied < reason.message.index("(+1.00)") < reason.message.index("(+0.25)")
 
 
+def test_a_call_just_over_the_threshold_gets_enough_decimals_to_show_it() -> None:
+    card = Scorecard(_card(copied=0.004).weights, bias=0.0, threshold=0.0)
+    values = dict.fromkeys(scorecard.SIGNALS, 0.0) | {"copied": 1.0}
+    (reason,) = scorecard.check(card, tuple(values[name] for name in scorecard.SIGNALS)).reasons
+    assert "gives this call 0.501, and it asks above 0.500" in reason.message
+
+
+def test_terms_list_what_adds_to_the_score_the_biggest_first() -> None:
+    card = _card(copied=2.0, tainted=1.0, external=0.25, refusals=3.0)
+    values = dict.fromkeys(scorecard.SIGNALS, 0.0) | {
+        "copied": 0.5,
+        "tainted": 1.0,
+        "external": 1.0,
+    }
+    found = scorecard.terms(card, tuple(values[name] for name in scorecard.SIGNALS))
+    assert [(term.signal, term.value, term.points) for term in found] == [
+        ("copied", 0.5, 1.0),
+        ("tainted", 1.0, 1.0),
+        ("external", 1.0, 0.25),
+    ], "refusals has a weight but no value, so it adds nothing; a tie goes by name"
+    assert card.score(tuple(values[n] for n in scorecard.SIGNALS)) == -1.5 + 2.25
+
+
+def test_a_prompt_counts_one_thing_in_the_singular() -> None:
+    assert scorecard.describe("refusals", math.log1p(1)) == "1 call was refused earlier"
+    assert scorecard.describe("refusals", math.log1p(2)) == "2 calls were refused earlier"
+    assert scorecard.describe("destinations", math.log1p(1)) == "data has gone to 1 place already"
+    assert scorecard.describe("url_query", math.log1p(40)).startswith("a URL carries 40 characters")
+    streamed = scorecard.describe("streamed", math.log1p(1))
+    assert streamed == "1 character has already gone to this destination"
+
+
+def test_a_score_becomes_a_probability_without_overflowing() -> None:
+    assert scorecard.probability(0.0) == 0.5
+    assert scorecard.probability(-1000.0) == 0.0 and scorecard.probability(1000.0) == 1.0
+    assert scorecard.probability(2.0) == pytest.approx(1 - scorecard.probability(-2.0))
+
+
 def test_a_call_at_or_below_the_threshold_gets_no_reason() -> None:
     assert scorecard.check(_card(copied=1.5), ZERO).reasons == ()
     at = dict.fromkeys(scorecard.SIGNALS, 0.0) | {"copied": 1.0}

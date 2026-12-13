@@ -49,7 +49,7 @@ from trustlayer.core import messages
 from trustlayer.core.engine import Config
 from trustlayer.core.events import Decision, ToolCall, ToolDefinition
 from trustlayer.gateway.auditlog import FLUSH_SECONDS, AuditLog, default_path
-from trustlayer.gateway.config import ConfigError, GatewayConfig, ServerSpec, load_pins
+from trustlayer.gateway.config import ConfigError, GatewayConfig, ServerSpec, default_pins_path
 from trustlayer.gateway.guard import LAYERS, Answer, Approver, AskClient, Guard, Outcome, call_key
 from trustlayer.gateway.state import StateStore
 from trustlayer.gateway.state import default_path as state_path
@@ -73,6 +73,8 @@ class GuardMiddleware(Middleware):
         self.guard = guard
 
     async def on_list_tools(self, context: MiddlewareContext, call_next: Any) -> Sequence[Tool]:
+        if not self.guard.client:
+            self.guard.client = _client_name(context.fastmcp_context)
         tools = await call_next(context)
         live: dict[str, Tool] = {}
         definitions: list[ToolDefinition] = []
@@ -187,6 +189,7 @@ def build_gateway(upstreams: Mapping[str, Any], guard: Guard) -> FastMCP:
 
     @contextlib.asynccontextmanager
     async def lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
+        guard.start()
         flusher = asyncio.create_task(_flush_every(FLUSH_SECONDS, guard))
         try:
             yield {}
@@ -222,18 +225,17 @@ def upstream_client(spec: ServerSpec) -> Client:
 def guard_for(config: GatewayConfig) -> Guard:
     """A guard with every layer on, the configured policy and pins, both models, and the
     audit log on disk."""
-    pins = load_pins(config.pins) if config.pins is not None else {}
     core = Config(
         policy=load_policy(config.policy),
         layers=LAYERS,
-        pins=pins,
         classifier=load_injection(),
         scorecard=load_scorecard(),
     )
     store = AuditLog(config.log or default_path())
     state = StateStore(state_path())
     servers = (spec.name for spec in config.servers)
-    return Guard(core, servers=servers, store=store, state=state)
+    pins = config.pins or default_pins_path()  # the guard reads it, and again when it changes
+    return Guard(core, servers=servers, store=store, state=state, pins_path=pins)
 
 
 async def _flush_every(seconds: float, guard: Guard) -> None:
@@ -273,6 +275,15 @@ def as_text(blocks: Sequence[Any]) -> str:
             label = f"{kind} ({what})" if what else str(kind)
             parts.append(f"[Some {label} content was left out: TrustLayer can't check it yet.]")
     return "\n".join(parts)
+
+
+def _client_name(ctx: Context | None) -> str:
+    """The client's own name and version, as it gave them when it connected, if it did."""
+    try:
+        info = ctx.session.client_params.client_info  # type: ignore[union-attr]
+    except Exception:
+        return ""
+    return f"{info.name} {info.version}".strip() if info is not None else ""
 
 
 def _choice(chosen: Any) -> Answer:

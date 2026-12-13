@@ -16,9 +16,10 @@ A server's name becomes the prefix of its tools' names: server `files` and tool
 `read_file` become `files_read_file`. A name may hold letters, digits and hyphens, but no
 underscore, so the first underscore in a tool's name always ends the server's name.
 
-`policy` is a preset name or a policy file, `pins` a file of approved tool definitions,
-and `log` the audit log (by default `~/.trustlayer/audit.db`, or under
-`$TRUSTLAYER_HOME`). Relative paths are read from the config file's folder.
+`policy` is a preset name or a policy file. `pins` is the file of approved tool
+definitions, which `trustlayer pin` writes, and `log` the audit log; by default they're
+`pins.json` and `audit.db` in `~/.trustlayer`, or in `$TRUSTLAYER_HOME`. Relative paths
+are read from the config file's folder.
 
 This module reads files, so it's shell code.
 """
@@ -26,6 +27,7 @@ This module reads files, so it's shell code.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -33,13 +35,20 @@ from pathlib import Path
 from typing import Any
 
 from trustlayer.core.events import ToolDefinition
+from trustlayer.gateway.auditlog import trustlayer_home
 from trustlayer.policies import PRESETS
 
 SERVER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,31}")
 PINS_VERSION = 1
+PINS_FILE = "pins.json"
 
 _TOP_KEYS = frozenset({"mcpServers", "policy", "pins", "log"})
 _SERVER_KEYS = frozenset({"command", "args", "env", "cwd", "type"})
+
+
+def default_pins_path() -> Path:
+    """Where the approved tool definitions live unless a config names another file."""
+    return trustlayer_home() / PINS_FILE
 
 
 class ConfigError(ValueError):
@@ -61,7 +70,7 @@ class ServerSpec:
 class GatewayConfig:
     servers: tuple[ServerSpec, ...]
     policy: str = "default"  # a preset name, or the absolute path of a policy file
-    pins: Path | None = None  # a file of approved tool definitions, if any
+    pins: Path | None = None  # the approved tool definitions; None: the default file
     log: Path | None = None  # the audit log; None: the default place
 
 
@@ -141,7 +150,9 @@ def write_pins(path: str | Path, tools: Mapping[str, ToolDefinition]) -> Path:
         ],
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    draft = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    draft.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(draft, path)  # all at once, so a gateway reloading it never reads half a file
     return path
 
 

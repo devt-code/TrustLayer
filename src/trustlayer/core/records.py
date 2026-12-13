@@ -36,7 +36,7 @@ MAX_TEXT = 4096  # characters kept per argument or reason
 @dataclass(frozen=True, slots=True)
 class Record:
     seq: int  # 0 for the first record of a log, then 1, 2, ...
-    kind: str  # decision, answer, held, tools or end
+    kind: str  # decision, answer, held, tools, reset or end
     session_id: str
     call_id: str
     tool: str
@@ -141,6 +141,21 @@ def log_end(previous: Record | None, session_id: str, at: float) -> Record:
         tool="",
         at=at,
         outcome="closed",
+        reasons=(),
+        arguments=(),
+    )
+
+
+def log_reset(previous: Record | None, session_id: str, at: float) -> Record:
+    """The record of the user saying the session is clean again: its taint is forgotten."""
+    return _seal(
+        previous,
+        kind="reset",
+        session_id=session_id,
+        call_id="",
+        tool="",
+        at=at,
+        outcome="taint forgotten",
         reasons=(),
         arguments=(),
     )

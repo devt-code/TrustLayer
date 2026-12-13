@@ -43,6 +43,12 @@ How the user is asked, when the core says to ask:
 
 Without a store, as in the tests, the records stay in `log`, in memory. With one, they go
 to disk, and closing the guard writes the record that closes the session's chain.
+
+With a state store, the guard also keeps its session's row up to date for `trustlayer
+sessions`, applies any `trustlayer reset` before its next decision (a "reset" record),
+and records every tool list it checks, so `trustlayer pins` can show what's new or
+changed. Given a pins file, it reloads it whenever the file changes, and checks the last
+tool list again, so a tool the user just pinned works at once.
 """
 
 from __future__ import annotations
@@ -50,10 +56,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
+import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from trustlayer.core import engine, messages
@@ -74,11 +83,13 @@ from trustlayer.core.records import (
     log_decision,
     log_end,
     log_held,
+    log_reset,
     log_tools,
     masked_arguments,
 )
 from trustlayer.gateway.auditlog import AuditLog
-from trustlayer.gateway.state import HOLD_MINUTES, StateStore
+from trustlayer.gateway.config import ConfigError, load_pins
+from trustlayer.gateway.state import HOLD_MINUTES, TOUCH_SECONDS, SeenTool, StateStore
 
 # Every layer the gateway runs today. The judge comes later.
 LAYERS = frozenset({"pinning", "rules", "detectors", "taint", "classifier", "scorecard"})
@@ -150,6 +161,7 @@ class Guard:
         call_timeout: float = CALL_TIMEOUT,
         store: AuditLog | None = None,
         state: StateStore | None = None,
+        pins_path: Path | None = None,
     ) -> None:
         self.config = config
         self.servers = frozenset(servers)
@@ -166,6 +178,13 @@ class Guard:
         self._sends_waiting = 0
         self._calls = 0
         self._closed = False
+        self.client = ""  # the client's name and version, once the server learns them
+        self.pins_path = pins_path
+        self._pins_stamp: int | None = None  # when the pins file last changed, as read
+        self._listed: tuple[ToolDefinition, ...] | None = None  # the last tool list checked
+        self._reset_seen = self.clock()  # resets asked for before this don't apply
+        self._touched: tuple[float, tuple[str, ...], tuple[str, ...]] = (0.0, (), ())
+        self._reload_pins(refresh=False)
 
     def split(self, name: str) -> tuple[str, str] | None:
         """The server and the tool behind a name the agent used, or None.
@@ -196,15 +215,29 @@ class Guard:
     def running(self) -> int:
         return self._running
 
+    def start(self) -> None:
+        """Register the session, so `trustlayer sessions` and `trustlayer reset` find it."""
+        if self.state is not None:
+            try:
+                self.state.start_session(self.session.session_id, os.getpid())
+            except Exception:  # the registry is a convenience; it never stops the gateway
+                pass
+
     async def check_tools(self, tools: Sequence[ToolDefinition]) -> ToolsDecision:
         """Check a tool list against the pins: what the agent gets to see."""
         async with self._turn:
-            listing, self.session = engine.inspect_tools(self.config, self.session, tools)
-            record = log_tools(
-                self._last, self.session.session_id, self.clock(), listing, self._canaries
-            )
-            self._write(record, urgent=False)
-            return listing
+            self._reload_pins(refresh=False)
+            return self._inspect_listing(tools)
+
+    def _inspect_listing(self, tools: Sequence[ToolDefinition]) -> ToolsDecision:
+        listing, self.session = engine.inspect_tools(self.config, self.session, tools)
+        self._listed = tuple(tools)
+        record = log_tools(
+            self._last, self.session.session_id, self.clock(), listing, self._canaries
+        )
+        self._write(record, urgent=False)
+        self._record_tools(tools)
+        return listing
 
     async def close(self) -> None:
         """Close the session: the end record closes its chain, and the store is closed.
@@ -216,6 +249,12 @@ class Guard:
             self._write(log_end(self._last, self.session.session_id, self.clock()), urgent=True)
             if self.store is not None:
                 self.store.close()
+            if self.state is not None:
+                self._touch(force=True)
+                try:
+                    self.state.end_session(self.session.session_id)
+                except Exception:
+                    pass
 
     def flush(self) -> None:
         """Write the records waiting for the next batch. The gateway calls it every second."""
@@ -264,6 +303,7 @@ class Guard:
                 return None
             finally:
                 self._running -= 1
+                self._touch()
                 self._turn.notify_all()
 
     async def abandon(self, outcome: Outcome) -> None:
@@ -284,6 +324,20 @@ class Guard:
         approver: Approver | None = None,
         *,
         failure: Exception | None = None,
+    ) -> Outcome:
+        self._apply_resets()
+        self._reload_pins(refresh=True)
+        outcome = await self._decide_call(server, tool, arguments, approver, failure)
+        self._touch()
+        return outcome
+
+    async def _decide_call(
+        self,
+        server: str,
+        tool: str,
+        arguments: Mapping[str, Any],
+        approver: Approver | None,
+        failure: Exception | None,
     ) -> Outcome:
         self._calls += 1
         session_id = self.session.session_id
@@ -378,6 +432,101 @@ class Guard:
         self._write(log_held(self._last, call, f"code {hold.code}", self._canaries), urgent=True)
         message = messages.held(call, decision.reasons, hold.code, HOLD_MINUTES)
         return Outcome(call, decision, proceed=False, message=message)
+
+    def _apply_resets(self) -> None:
+        """Forget the taint if the user asked with `trustlayer reset` since the last time."""
+        if self.state is None:
+            return
+        try:
+            asked = self.state.reset_since(self.session.session_id, self._reset_seen)
+        except Exception:
+            return
+        if asked is None:
+            return
+        self._reset_seen = asked
+        self.session = engine.reset_taint(self.session)
+        self._write(log_reset(self._last, self.session.session_id, self.clock()), urgent=True)
+        self._touch(force=True)
+
+    def _reload_pins(self, *, refresh: bool) -> None:
+        """Read the pins file again if it changed. With `refresh`, check the last tool list
+        against the new pins at once, so the session's view of each tool follows."""
+        if self.pins_path is None:
+            return
+        try:
+            stamp: int | None = self.pins_path.stat().st_mtime_ns
+        except OSError:
+            stamp = None
+        if stamp == self._pins_stamp:
+            return
+        self._pins_stamp = stamp
+        try:
+            pins = load_pins(self.pins_path) if stamp is not None else {}
+        except ConfigError as exc:  # keep the pins it had until the file is fixed
+            print(f"trustlayer: kept the old pins: {exc}", file=sys.stderr)
+            return
+        self.config = replace(self.config, pins=pins)
+        if refresh and self._listed is not None:
+            self._inspect_listing(self._listed)
+
+    def _record_tools(self, tools: Sequence[ToolDefinition]) -> None:
+        """Keep the tool list, each tool with its standing, for `trustlayer pins`."""
+        if self.state is None:
+            return
+        session = self.session
+        seen = []
+        for tool in tools:
+            if tool.name in session.changed_tools:
+                standing = "changed"
+            elif tool.name in session.suspicious_tools:
+                standing = "held back"
+            elif tool.name in session.new_tools:
+                standing = "new"
+            else:
+                standing = "pinned"
+            pinned = self.config.pins.get(tool.name) if standing == "changed" else None
+            seen.append(
+                SeenTool(
+                    name=tool.name,
+                    server=tool.server,
+                    tool=tool.tool,
+                    description=tool.description,
+                    input_schema=dict(tool.input_schema),
+                    standing=standing,
+                    pinned_description=None if pinned is None else pinned.description,
+                    seen=self.clock(),
+                    session_id=session.session_id,
+                )
+            )
+        try:
+            self.state.record_tools(session.session_id, seen)
+        except Exception:
+            pass
+
+    def _touch(self, *, force: bool = False) -> None:
+        """Update the session's row: at once when its taint or approvals changed, and
+        otherwise every few seconds at most."""
+        if self.state is None:
+            return
+        session = self.session
+        tainted = tuple(session.tainted_by)
+        approved = tuple(sorted(session.approved_destinations | session.approved_tools))
+        now = self.clock()
+        last_at, last_tainted, last_approved = self._touched
+        unchanged = tainted == last_tainted and approved == last_approved
+        if not force and unchanged and now - last_at < TOUCH_SECONDS:
+            return
+        try:
+            self.state.update_session(
+                session.session_id,
+                calls=self._calls,
+                tainted_by=tainted,
+                approved=approved,
+                client=self.client,
+            )
+        except Exception:
+            return
+        self._touched = (now, tainted, approved)
 
     def masked_arguments(self, call: ToolCall) -> tuple[str, ...]:
         """A call's arguments with every secret masked, for an approval prompt."""

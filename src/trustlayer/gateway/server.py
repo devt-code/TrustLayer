@@ -33,8 +33,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
+import sys
 from collections.abc import AsyncIterator, Mapping, Sequence
-from typing import Any
+from typing import Any, TextIO
 
 import mcp_types as mt
 from fastmcp import Client, Context, FastMCP
@@ -49,7 +51,13 @@ from trustlayer.core import messages
 from trustlayer.core.engine import Config
 from trustlayer.core.events import Decision, ToolCall, ToolDefinition
 from trustlayer.gateway.auditlog import FLUSH_SECONDS, AuditLog, default_path
-from trustlayer.gateway.config import ConfigError, GatewayConfig, ServerSpec, default_pins_path
+from trustlayer.gateway.config import (
+    ConfigError,
+    GatewayConfig,
+    ServerSpec,
+    default_pins_path,
+    expand,
+)
 from trustlayer.gateway.guard import LAYERS, Answer, Approver, AskClient, Guard, Outcome, call_key
 from trustlayer.gateway.state import StateStore
 from trustlayer.gateway.state import default_path as state_path
@@ -59,6 +67,7 @@ from trustlayer.policies import load_policy
 NAME = "trustlayer"
 APPROVAL = "approval"  # the key of the user's answer on the 2026-07-28 protocol
 APPROVAL_TIMEOUT = 120.0  # seconds the client's prompt waits before the call is held instead
+SCAN_TIMEOUT = 30.0  # seconds a server gets to start and list its tools for `trustlayer pin --scan`
 ALLOW_ONCE = "Allow once"
 ALLOW_SESSION = "Allow for the rest of this session"
 DECLINE = "Decline"
@@ -213,13 +222,68 @@ def build_gateway(upstreams: Mapping[str, Any], guard: Guard) -> FastMCP:
     return gateway
 
 
-def upstream_client(spec: ServerSpec) -> Client:
+def upstream_client(spec: ServerSpec, environ: Mapping[str, str] | None = None) -> Client:
     """A client for one real server, started as a child process. It has no handlers, so
-    the server can't ask the user, the agent's model or the file system for anything."""
+    the server can't ask the user, the agent's model or the file system for anything.
+
+    The server gets the environment the gateway has, as it would from the client, plus its
+    own `env`. `${VAR}` in the command, arguments, environment and folder expands as
+    Claude Code expands it."""
+    base = dict(os.environ if environ is None else environ)
+    env = {**base, **{key: expand(value, base) for key, value in spec.env.items()}}
     transport = StdioTransport(
-        command=spec.command, args=list(spec.args), env=dict(spec.env) or None, cwd=spec.cwd
+        command=expand(spec.command, base),
+        args=[expand(argument, base) for argument in spec.args],
+        env=env,
+        cwd=expand(spec.cwd, base) if spec.cwd else None,
+        log_file=_error_output(),
     )
     return Client(transport, mode="legacy")
+
+
+def _error_output() -> TextIO | None:
+    """Where a server's error output goes: wherever the gateway's goes (None), which a
+    client keeps in its log. When that isn't a real file, as under a test's capture, a
+    child process can't write to it, so its errors are dropped instead."""
+    global _DEVNULL
+    try:
+        sys.stderr.fileno()
+        return None
+    except (AttributeError, OSError, ValueError):
+        if _DEVNULL is None:
+            _DEVNULL = open(os.devnull, "w")  # kept open, for every server after
+        return _DEVNULL
+
+
+_DEVNULL: TextIO | None = None
+
+
+async def scan_tools(
+    config: GatewayConfig, timeout: float = SCAN_TIMEOUT
+) -> tuple[list[ToolDefinition], dict[str, str]]:
+    """Start each server, list its tools and stop it again: the tools as they are now, and
+    what went wrong with any server that couldn't list them."""
+    found: list[ToolDefinition] = []
+    problems: dict[str, str] = {}
+    for spec in config.servers:
+        client = upstream_client(spec)
+        try:
+            async with asyncio.timeout(timeout):
+                async with client:
+                    listed = await client.list_tools()
+        except Exception as exc:  # a server that won't start or answer is reported, not fatal
+            problems[spec.name] = f"{type(exc).__name__}: {exc}"[:160]
+            continue
+        finally:
+            with contextlib.suppress(Exception):
+                await client.close()
+        found += [
+            ToolDefinition(
+                spec.name, tool.name, tool.description or "", dict(tool.input_schema or {})
+            )
+            for tool in listed
+        ]
+    return found, problems
 
 
 def guard_for(config: GatewayConfig) -> Guard:

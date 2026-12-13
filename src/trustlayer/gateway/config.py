@@ -46,6 +46,23 @@ _TOP_KEYS = frozenset({"mcpServers", "policy", "pins", "log"})
 _SERVER_KEYS = frozenset({"command", "args", "env", "cwd", "type"})
 
 
+_VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+def expand(text: str, environ: Mapping[str, str]) -> str:
+    """`${VAR}` and `${VAR:-default}`, as Claude Code expands them in a server's command,
+    arguments and environment. A variable that's unset or empty takes its default; with no
+    default, it stays as written, as in Claude Code."""
+
+    def value(match: re.Match[str]) -> str:
+        name, default = match.group(1), match.group(2)
+        if environ.get(name):
+            return environ[name]
+        return default if default is not None else match.group(0)
+
+    return _VARIABLE.sub(value, text)
+
+
 def default_pins_path() -> Path:
     """Where the approved tool definitions live unless a config names another file."""
     return trustlayer_home() / PINS_FILE

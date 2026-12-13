@@ -10,7 +10,9 @@ trustlayer decline decline a call TrustLayer is holding for you
 trustlayer sessions list the gateway's sessions: running or not, clean or tainted
 trustlayer reset   make running sessions forget their taint, at their next call
 trustlayer pins    list the tools the gateway has seen, and how each stands
-trustlayer pin     approve tools as the gateway last saw them
+trustlayer pin     approve tools as the gateway last saw them, or as a scan finds them
+trustlayer init    put TrustLayer in front of Claude Desktop's or Claude Code's MCP servers
+trustlayer undo    put the client's config back as it was before init
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from trustlayer import __version__
 from trustlayer.core import PolicyError
 from trustlayer.eval.report import evaluate, format_summary, write_results
 from trustlayer.eval.site import build_site, read_reports
+from trustlayer.gateway.setup import CLIENTS
 from trustlayer.policies import load_policy
 from trustlayer.sim.scenario import ScenarioError, load_scenarios
 from trustlayer.testrange import POLICY_FILE
@@ -103,9 +106,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     pin.add_argument("--new", action="store_true", help="pin every new tool, but no changed ones")
     pin.add_argument("--yes", action="store_true", help="pin without asking first")
     pin.add_argument(
-        "--pins", help="the pins file (default: ~/.trustlayer/pins.json, or under $TRUSTLAYER_HOME)"
+        "--scan",
+        action="store_true",
+        help="start the config's servers and list their tools now, instead of using what "
+        "the gateway saw (needs --config); without names, pins every new tool found",
+    )
+    pin.add_argument("--config", help="a gateway config: its servers, and its pins file")
+    pin.add_argument(
+        "--pins", help="the pins file (default: the config's, or ~/.trustlayer/pins.json)"
     )
     pin.add_argument("--state", help=state_help)
+
+    init = commands.add_parser(
+        "init", help="put TrustLayer in front of Claude Desktop's or Claude Code's MCP servers"
+    )
+    undo = commands.add_parser("undo", help="put the client's config back as it was before init")
+    for command in (init, undo):
+        command.add_argument("--client", required=True, choices=CLIENTS)
+        command.add_argument(
+            "--project", help="claude-code only: a project's .mcp.json instead of your own servers"
+        )
+        command.add_argument("--client-config", help="the client's config, if it's elsewhere")
+        command.add_argument("--yes", action="store_true", help="go ahead without asking first")
+    init.add_argument(
+        "--dry-run", action="store_true", help="say what would change, change nothing"
+    )
+    init.add_argument(
+        "--testrange", action="store_true", help="add the test range's fake servers too, to try it"
+    )
+    undo.add_argument("--force", action="store_true", help="undo even if the file changed since")
 
     args = parser.parse_args(argv)
     if args.command == "eval":
@@ -127,7 +156,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "pins":
         return _pins(args.state)
     if args.command == "pin":
-        return _pin(args.names, new=args.new, yes=args.yes, pins=args.pins, state=args.state)
+        return _pin(
+            args.names,
+            new=args.new or (args.scan and not args.names),
+            yes=args.yes,
+            scan=args.scan,
+            config=args.config,
+            pins=args.pins,
+            state=args.state,
+        )
+    if args.command in ("init", "undo"):
+        target = _target(args.client, args.project, args.client_config)
+        if target is None:
+            return 2
+        if args.command == "init":
+            return _init(target, dry_run=args.dry_run, testrange=args.testrange, yes=args.yes)
+        return _undo(target, force=args.force, yes=args.yes)
     return _site(args.results, args.out, args.reports)
 
 
@@ -294,19 +338,48 @@ def _pins(state: str | None) -> int:
     return 0
 
 
-def _pin(names: Sequence[str], *, new: bool, yes: bool, pins: str | None, state: str | None) -> int:
+def _pin(
+    names: Sequence[str],
+    *,
+    new: bool,
+    yes: bool,
+    scan: bool,
+    config: str | None,
+    pins: str | None,
+    state: str | None,
+) -> int:
     from trustlayer.core.events import ToolDefinition
-    from trustlayer.gateway.config import ConfigError, default_pins_path, load_pins, write_pins
+    from trustlayer.gateway.config import (
+        ConfigError,
+        default_pins_path,
+        load_config,
+        load_pins,
+        write_pins,
+    )
     from trustlayer.gateway.state import StateError
 
     if not names and not new:
         print("error: name the tools to pin, or use --new for every new one", file=sys.stderr)
         return 2
+    if scan and not config:
+        print(
+            "error: --scan needs --config, the gateway config to start servers from",
+            file=sys.stderr,
+        )
+        return 2
     try:
-        store = _open_state(state)
-        seen = {tool.name: tool for tool in store.seen_tools()}
-        store.close()
-    except StateError as exc:
+        gateway = load_config(config) if config else None
+        path = (
+            Path(pins).expanduser() if pins else (gateway and gateway.pins) or default_pins_path()
+        )
+        approved = load_pins(path) if path.exists() else {}
+        if scan:
+            seen = _scanned(gateway, approved)  # type: ignore[arg-type]
+        else:
+            store = _open_state(state)
+            seen = {tool.name: tool for tool in store.seen_tools()}
+            store.close()
+    except (ConfigError, StateError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     chosen = []
@@ -331,12 +404,6 @@ def _pin(names: Sequence[str], *, new: bool, yes: bool, pins: str | None, state:
     if not yes and not _ask_yes(f"Pin {'this tool' if len(chosen) == 1 else 'these tools'}?"):
         print("Nothing pinned.")
         return 1
-    path = Path(pins).expanduser() if pins else default_pins_path()
-    try:
-        approved = load_pins(path) if path.exists() else {}
-    except ConfigError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
     for tool in chosen:
         approved[tool.name] = ToolDefinition(
             tool.server, tool.tool, tool.description, tool.input_schema
@@ -344,6 +411,122 @@ def _pin(names: Sequence[str], *, new: bool, yes: bool, pins: str | None, state:
     write_pins(path, approved)
     count = f"{len(chosen)} tool{'' if len(chosen) == 1 else 's'}"
     print(f"Pinned {count} in {path}. Running gateways use the new pins from their next call.")
+    return 0
+
+
+def _scanned(gateway: Any, approved: Any) -> dict[str, Any]:
+    """Every tool the config's servers list right now, each with its standing against the
+    pins, as `trustlayer pin` uses the tools the gateway saw."""
+    import asyncio
+
+    from trustlayer.core.pinning import definition_hash
+    from trustlayer.gateway.server import scan_tools
+    from trustlayer.gateway.state import SeenTool
+
+    print(f"Listing the tools of {len(gateway.servers)} servers...")
+    tools, problems = asyncio.run(scan_tools(gateway))
+    for spec in gateway.servers:
+        if spec.name in problems:
+            print(f"  {spec.name}: couldn't list its tools ({problems[spec.name]})")
+        else:
+            count = sum(tool.server == spec.name for tool in tools)
+            print(f"  {spec.name}: {count} tool{'' if count == 1 else 's'}")
+    found = {}
+    for tool in tools:
+        pin = approved.get(tool.name)
+        if pin is None:
+            standing = "new"
+        elif definition_hash(pin) == definition_hash(tool):
+            standing = "pinned"
+        else:
+            standing = "changed"
+        found[tool.name] = SeenTool(
+            name=tool.name,
+            server=tool.server,
+            tool=tool.tool,
+            description=tool.description,
+            input_schema=dict(tool.input_schema),
+            standing=standing,
+            pinned_description=pin.description if standing == "changed" and pin else None,
+            seen=0.0,
+            session_id="scan",
+        )
+    return found
+
+
+def _target(client: str, project: str | None, client_config: str | None) -> Any:
+    from trustlayer.gateway.setup import SetupError, target_for
+
+    if project is not None and client != "claude-code":
+        print("error: --project is for claude-code only", file=sys.stderr)
+        return None
+    try:
+        return target_for(
+            client,
+            project=Path(project) if project else None,
+            config=Path(client_config).expanduser() if client_config else None,
+        )
+    except SetupError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return None
+
+
+def _init(target: Any, *, dry_run: bool, testrange: bool, yes: bool) -> int:
+    from trustlayer.gateway.setup import SetupError, apply, format_plan, plan_init
+
+    try:
+        plan = plan_init(target, testrange=testrange)
+    except SetupError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if not plan.changes:
+        print(f"{target.label} already goes through TrustLayer; nothing to change.")
+        return 0
+    print(format_plan(plan, dry_run=dry_run))
+    if dry_run:
+        return 0
+    if target.name == "claude-code":
+        print("Claude Code rewrites this file while it runs: quit every Claude Code session first.")
+    if not yes and not _ask_yes("Go ahead?"):
+        print("Nothing changed.")
+        return 1
+    try:
+        backup = apply(plan)
+    except (OSError, SetupError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(
+        f"Done. The old file is backed up at {backup}."
+        if backup
+        else "Done. There was no file to back up."
+    )
+    print("\nNext:")
+    print(
+        f"1. Approve the tools your servers offer now: trustlayer pin --scan --config {plan.gateway}"
+    )
+    print(f"2. {target.after}")
+    print(f"3. To go back at any time: {target.undo_command}")
+    return 0
+
+
+def _undo(target: Any, *, force: bool, yes: bool) -> int:
+    from trustlayer.gateway.setup import SetupError, undo
+
+    if target.name == "claude-code":
+        print("Claude Code rewrites this file while it runs: quit every Claude Code session first.")
+    if not yes and not _ask_yes(f"Put {target.label}'s config back as it was before init?"):
+        print("Nothing changed.")
+        return 1
+    try:
+        done = undo(target, force=force)
+    except (OSError, SetupError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if done.restored is None:
+        print(f"Removed {done.path}: there was no file there before init.")
+    else:
+        print(f"Restored {done.path} from {done.restored}.")
+    print(target.after)
     return 0
 
 

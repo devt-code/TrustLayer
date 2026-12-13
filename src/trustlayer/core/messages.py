@@ -36,5 +36,13 @@ def declined(call: ToolCall) -> str:
     return f"The user declined {call.name}. {_DONT_WORK_AROUND}"
 
 
+def unanswered(call: ToolCall, reasons: Sequence[Reason]) -> str:
+    """For an approval nobody could be asked for: the call doesn't run, as if declined."""
+    return (
+        f"TrustLayer needs the user's approval before {call.name} runs, and had no way to ask, "
+        f"so it didn't run. {_why(reasons, Action.ASK)} {_DONT_WORK_AROUND}"
+    )
+
+
 def _why(reasons: Sequence[Reason], action: Action) -> str:
     return " ".join(r.message for r in reasons if r.action == action) or "No reason was given."

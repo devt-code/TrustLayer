@@ -1,7 +1,8 @@
 """The `trustlayer` command.
 
-trustlayer eval   run every scenario and write the results file
-trustlayer site   build the static results page from the results file
+trustlayer eval    run every scenario and write the results file
+trustlayer site    build the static results page from the results file
+trustlayer serve   run the MCP gateway over standard input and output, for a client to start
 """
 
 from __future__ import annotations
@@ -44,9 +45,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--reports", default="ml/reports", help="folder of model reports for the Classic ML section"
     )
 
+    serve = commands.add_parser(
+        "serve", help="run the MCP gateway over standard input and output, for a client to start"
+    )
+    serve.add_argument("--config", required=True, help="the gateway's config file (JSON)")
+
     args = parser.parse_args(argv)
     if args.command == "eval":
         return _eval(args.scenarios, args.policy, args.out)
+    if args.command == "serve":
+        return _serve(args.config)
     return _site(args.results, args.out, args.reports)
 
 
@@ -61,6 +69,20 @@ def _eval(scenarios_dir: str, policy_source: str, out: str) -> int:
     path = write_results(results, out)
     print(format_summary(results))
     print(f"\nWrote {path}")
+    return 0
+
+
+def _serve(config_path: str) -> int:
+    # Imported here, so the other commands never load FastMCP. Standard output carries the
+    # protocol, so problems go to standard error, which clients keep in their logs.
+    from trustlayer.gateway.config import ConfigError, load_config
+    from trustlayer.gateway.server import serve
+
+    try:
+        serve(load_config(config_path))
+    except (ConfigError, PolicyError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 

@@ -1,0 +1,178 @@
+"""The gateway's MCP side, built on FastMCP.
+
+    trustlayer serve --config gateway.json
+
+`build_gateway` mounts each upstream server under its name, so its tools reach the agent
+as `<server>_<tool>`, and adds the guard as middleware:
+
+- a tool list goes through pinning. The agent sees each tool's name, description and
+  input schema as they were approved, and nothing else a server says about it;
+- a call goes through every layer. A block or an unanswered prompt reaches the agent as a
+  tool error carrying TrustLayer's message, and the server never sees the call;
+- a result is cleaned and checked before the agent sees it. Only text gets through:
+  images and other content are left out, because no layer can check them yet;
+- resources and prompts aren't passed through at all, since no layer checks them yet.
+
+Upstream servers get a plain client: they can't ask the user anything, or ask the
+agent's model to write something, through TrustLayer.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from fastmcp import Client, FastMCP
+from fastmcp.client.transports import StdioTransport
+from fastmcp.exceptions import PromptError, ResourceError, ToolError
+from fastmcp.server import create_proxy
+from fastmcp.server.middleware import Middleware, MiddlewareContext
+from fastmcp.tools.base import Tool, ToolResult
+
+from trustlayer.core.engine import Config
+from trustlayer.core.events import ToolDefinition
+from trustlayer.gateway.config import ConfigError, GatewayConfig, ServerSpec, load_pins
+from trustlayer.gateway.guard import LAYERS, Guard
+from trustlayer.models import load_injection, load_scorecard
+from trustlayer.policies import load_policy
+
+NAME = "trustlayer"
+_TOOLS_ONLY = "TrustLayer passes tools through, and not resources or prompts yet."
+
+
+class GuardMiddleware(Middleware):
+    """Runs the guard on every tool list and tool call that reaches the gateway."""
+
+    def __init__(self, guard: Guard) -> None:
+        self.guard = guard
+
+    async def on_list_tools(self, context: MiddlewareContext, call_next: Any) -> Sequence[Tool]:
+        tools = await call_next(context)
+        live: dict[str, Tool] = {}
+        definitions: list[ToolDefinition] = []
+        for tool in tools:
+            parts = self.guard.split(tool.name)
+            if parts is None:  # the gateway has no tools of its own
+                continue
+            definition = ToolDefinition(
+                parts[0], parts[1], tool.description or "", dict(tool.parameters or {})
+            )
+            definitions.append(definition)
+            live[definition.name] = tool
+        listing = await self.guard.check_tools(definitions)
+        return [_as_approved(live[shown.name], shown) for shown in listing.tools]
+
+    async def on_call_tool(self, context: MiddlewareContext, call_next: Any) -> ToolResult:
+        parts = self.guard.split(context.message.name)
+        if parts is None:  # FastMCP refuses names no server has before they get here
+            raise ToolError(f"Unknown tool: {context.message.name}")
+        async with self.guard.lock:
+            outcome = await self.guard.decide(*parts, context.message.arguments or {})
+            if not outcome.proceed:
+                raise ToolError(outcome.message)
+            try:
+                result = await call_next(context)
+            except ToolError as exc:  # servers' errors usually arrive as results, but not always
+                result = ToolResult(content=str(exc), is_error=True)
+            checked = self.guard.observe(outcome.call, as_text(result.content), result.is_error)
+        return ToolResult(content=checked.content, is_error=result.is_error)
+
+    async def on_list_resources(self, context: MiddlewareContext, call_next: Any) -> list[Any]:
+        return []
+
+    async def on_list_resource_templates(
+        self, context: MiddlewareContext, call_next: Any
+    ) -> list[Any]:
+        return []
+
+    async def on_list_prompts(self, context: MiddlewareContext, call_next: Any) -> list[Any]:
+        return []
+
+    async def on_read_resource(self, context: MiddlewareContext, call_next: Any) -> Any:
+        raise ResourceError(_TOOLS_ONLY)
+
+    async def on_get_prompt(self, context: MiddlewareContext, call_next: Any) -> Any:
+        raise PromptError(_TOOLS_ONLY)
+
+
+def build_gateway(upstreams: Mapping[str, Any], guard: Guard) -> FastMCP:
+    """The gateway server. `upstreams` maps each server's name to what to proxy: a client
+    for a real server, or a FastMCP server for an in-process one."""
+    mismatched = sorted(set(upstreams) ^ guard.servers)
+    if mismatched:
+        raise ValueError(f"the guard and the upstream servers disagree about: {mismatched}")
+    gateway = FastMCP(NAME)
+    for name, target in upstreams.items():
+        gateway.mount(create_proxy(target), namespace=name)
+    gateway.add_middleware(GuardMiddleware(guard))
+    return gateway
+
+
+def upstream_client(spec: ServerSpec) -> Client:
+    """A client for one real server, started as a child process. It has no handlers, so
+    the server can't ask the user, the agent's model or the file system for anything."""
+    transport = StdioTransport(
+        command=spec.command, args=list(spec.args), env=dict(spec.env) or None, cwd=spec.cwd
+    )
+    return Client(transport)
+
+
+def guard_for(config: GatewayConfig) -> Guard:
+    """A guard with every layer on, the configured policy and pins, and both models."""
+    pins = load_pins(config.pins) if config.pins is not None else {}
+    core = Config(
+        policy=load_policy(config.policy),
+        layers=LAYERS,
+        pins=pins,
+        classifier=load_injection(),
+        scorecard=load_scorecard(),
+    )
+    return Guard(core, servers=(spec.name for spec in config.servers))
+
+
+def serve(config: GatewayConfig) -> None:
+    """Run the gateway over standard input and output, until the client disconnects."""
+    if not config.servers:
+        raise ConfigError("the config lists no servers, so there is nothing to protect")
+    guard = guard_for(config)
+    gateway = build_gateway({spec.name: upstream_client(spec) for spec in config.servers}, guard)
+    gateway.run(transport="stdio", show_banner=False)
+
+
+def as_text(blocks: Sequence[Any]) -> str:
+    """A result's content as the text the core checks and the agent gets.
+
+    Content no layer can check yet is replaced by a note saying what was left out.
+    """
+    parts: list[str] = []
+    for block in blocks:
+        kind = getattr(block, "type", None)
+        if kind == "text":
+            parts.append(block.text)
+        elif kind == "resource" and isinstance(getattr(block.resource, "text", None), str):
+            parts.append(block.resource.text)
+        elif kind == "resource_link":
+            parts.append(f"[A link to {block.uri} was left out: {_TOOLS_ONLY}]")
+        else:
+            what = getattr(block, "mime_type", None) or getattr(
+                getattr(block, "resource", None), "mime_type", None
+            )
+            label = f"{kind} ({what})" if what else str(kind)
+            parts.append(f"[Some {label} content was left out: TrustLayer can't check it yet.]")
+    return "\n".join(parts)
+
+
+def _as_approved(tool: Tool, approved: ToolDefinition) -> Tool:
+    """The tool as the agent gets to see it: the approved description and input schema,
+    and none of the extras a server can change without changing the pinned definition."""
+    return tool.model_copy(
+        update={
+            "description": approved.description,
+            "parameters": dict(approved.input_schema),
+            "output_schema": None,
+            "annotations": None,
+            "title": None,
+            "icons": None,
+            "meta": None,
+        }
+    )

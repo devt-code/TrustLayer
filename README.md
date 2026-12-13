@@ -61,6 +61,7 @@ src/trustlayer/testrange/  fake tools with canary secrets, the leak referee, the
 src/trustlayer/sim/        scenario loader, worst-case agent, runner, scoring
 src/trustlayer/eval/       metrics, the results file, the static results page
 src/trustlayer/models/     the trained models: the injection classifier and the risk scorecard
+src/trustlayer/gateway/    the MCP gateway, built on FastMCP: one server in front of all the others
 ml/                        data audit, dataset builder, training, held-out tests, model cards
 web/                       the replay viewer (React, Vite and TypeScript)
 scenarios/                 attack and normal scenarios

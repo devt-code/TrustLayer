@@ -13,6 +13,13 @@ as `<server>_<tool>`, and adds the guard as middleware:
   images and other content are left out, because no layer can check them yet;
 - resources and prompts aren't passed through at all, since no layer checks them yet.
 
+When a call needs the user's approval, the gateway asks through the client's own prompt
+if the client offers one: at once on the handshake protocol, and on the 2026-07-28
+protocol by sending back an "input required" result that the client answers by calling
+again. A client without a prompt gets the call held under a code instead; see
+`trustlayer.gateway.state`. The prompt shows the call's arguments with secrets masked,
+and offers three answers: allow once, allow for the rest of the session, or decline.
+
 A server that doesn't answer within the guard's time limit, crashes or breaks the
 protocol gives the agent an error result, checked like any other. Upstream servers get a
 plain client: they can't ask the user anything, or ask the agent's model to write
@@ -29,23 +36,33 @@ import contextlib
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
-from fastmcp import Client, FastMCP
+import mcp_types as mt
+from fastmcp import Client, Context, FastMCP
 from fastmcp.client.transports import StdioTransport
 from fastmcp.exceptions import PromptError, ResourceError, ToolError
 from fastmcp.server import create_proxy
 from fastmcp.server.middleware import Middleware, MiddlewareContext
-from fastmcp.tools.base import Tool, ToolResult
+from fastmcp.tools.base import InputRequiredToolResult, Tool, ToolResult
+from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
 from trustlayer.core import messages
 from trustlayer.core.engine import Config
-from trustlayer.core.events import ToolDefinition
+from trustlayer.core.events import Decision, ToolCall, ToolDefinition
 from trustlayer.gateway.auditlog import FLUSH_SECONDS, AuditLog, default_path
 from trustlayer.gateway.config import ConfigError, GatewayConfig, ServerSpec, load_pins
-from trustlayer.gateway.guard import LAYERS, Guard, Outcome
+from trustlayer.gateway.guard import LAYERS, Answer, Approver, AskClient, Guard, Outcome, call_key
+from trustlayer.gateway.state import StateStore
+from trustlayer.gateway.state import default_path as state_path
 from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
 
 NAME = "trustlayer"
+APPROVAL = "approval"  # the key of the user's answer on the 2026-07-28 protocol
+APPROVAL_TIMEOUT = 120.0  # seconds the client's prompt waits before the call is held instead
+ALLOW_ONCE = "Allow once"
+ALLOW_SESSION = "Allow for the rest of this session"
+DECLINE = "Decline"
+CHOICES = (ALLOW_ONCE, ALLOW_SESSION, DECLINE)
 _TOOLS_ONLY = "TrustLayer passes tools through, and not resources or prompts yet."
 
 
@@ -75,7 +92,10 @@ class GuardMiddleware(Middleware):
         parts = self.guard.split(context.message.name)
         if parts is None:  # FastMCP refuses names no server has before they get here
             raise ToolError(f"Unknown tool: {context.message.name}")
-        outcome = await self.guard.begin(*parts, context.message.arguments or {})
+        approver = self._approver(context.fastmcp_context)
+        outcome = await self.guard.begin(*parts, context.message.arguments or {}, approver)
+        if outcome.ask is not None:  # the client asks the user, then calls again
+            return InputRequiredToolResult(outcome.ask.result)
         if not outcome.proceed:
             raise ToolError(outcome.message)
         try:
@@ -87,6 +107,37 @@ class GuardMiddleware(Middleware):
         if checked is None:
             raise ToolError(messages.withheld(outcome.call))
         return ToolResult(content=checked.content, is_error=is_error)
+
+    def _approver(self, ctx: Context | None) -> Approver:
+        """Asks the user through the client's own prompt, if it has one. On the 2026-07-28
+        protocol the prompt takes two rounds: the first asks the client to come back, and
+        the second brings the user's answer, sealed to this exact call."""
+
+        async def approve(call: ToolCall, decision: Decision) -> Answer | AskClient | None:
+            if ctx is None:
+                return None
+            capabilities = ctx.session.client_capabilities
+            if capabilities is None or capabilities.elicitation is None:
+                return None  # the client can't show a prompt: the call is held instead
+            prompt = messages.approval_request(
+                call, decision.reasons, self.guard.masked_arguments(call)
+            )
+            key = call_key(call)
+            if ctx.session.protocol_version in MODERN_PROTOCOL_VERSIONS:
+                responses = ctx.input_responses
+                if responses is not None and ctx.request_state == key and APPROVAL in responses:
+                    return _answer(responses[APPROVAL])
+                return AskClient(_ask_client(prompt, key))
+            try:
+                async with asyncio.timeout(APPROVAL_TIMEOUT):
+                    found = await ctx.elicit(prompt, response_type=list(CHOICES))
+            except Exception:  # no answer in time, or the client refused to show it
+                return None
+            if found.action != "accept":
+                return Answer(approved=False)
+            return _choice(found.data)
+
+        return approve
 
     async def _run(
         self, context: MiddlewareContext, call_next: Any, outcome: Outcome
@@ -151,7 +202,10 @@ def build_gateway(upstreams: Mapping[str, Any], guard: Guard) -> FastMCP:
 
     gateway = FastMCP(NAME, lifespan=lifespan)
     for name, target in upstreams.items():
-        gateway.mount(create_proxy(target), namespace=name)
+        # Pinned to the handshake protocol, so no answer the gateway collects from the user
+        # is ever passed down to a server, and no server can ask the user anything.
+        backend = target if isinstance(target, Client) else Client(target, mode="legacy")
+        gateway.mount(create_proxy(backend), namespace=name)
     gateway.add_middleware(GuardMiddleware(guard))
     return gateway
 
@@ -162,7 +216,7 @@ def upstream_client(spec: ServerSpec) -> Client:
     transport = StdioTransport(
         command=spec.command, args=list(spec.args), env=dict(spec.env) or None, cwd=spec.cwd
     )
-    return Client(transport)
+    return Client(transport, mode="legacy")
 
 
 def guard_for(config: GatewayConfig) -> Guard:
@@ -177,7 +231,9 @@ def guard_for(config: GatewayConfig) -> Guard:
         scorecard=load_scorecard(),
     )
     store = AuditLog(config.log or default_path())
-    return Guard(core, servers=(spec.name for spec in config.servers), store=store)
+    state = StateStore(state_path())
+    servers = (spec.name for spec in config.servers)
+    return Guard(core, servers=servers, store=store, state=state)
 
 
 async def _flush_every(seconds: float, guard: Guard) -> None:
@@ -217,6 +273,40 @@ def as_text(blocks: Sequence[Any]) -> str:
             label = f"{kind} ({what})" if what else str(kind)
             parts.append(f"[Some {label} content was left out: TrustLayer can't check it yet.]")
     return "\n".join(parts)
+
+
+def _choice(chosen: Any) -> Answer:
+    """The user's pick in the prompt. Anything that isn't an allow is a no."""
+    if chosen == ALLOW_ONCE:
+        return Answer(approved=True)
+    if chosen == ALLOW_SESSION:
+        return Answer(approved=True, remember=True)
+    return Answer(approved=False)
+
+
+def _answer(found: Any) -> Answer:
+    """The user's answer as the client brought it back on the 2026-07-28 protocol."""
+    content = getattr(found, "content", None)
+    if getattr(found, "action", None) != "accept" or not isinstance(content, dict):
+        return Answer(approved=False)
+    return _choice(content.get("choice"))
+
+
+def _ask_client(prompt: str, key: str) -> mt.InputRequiredResult:
+    """What asks a 2026-07-28 client to show the prompt and call again with the answer. The
+    call's key travels in the request state, which FastMCP seals, so an answer can't be
+    moved to another call."""
+    schema = {
+        "type": "object",
+        "properties": {"choice": {"type": "string", "enum": list(CHOICES), "title": "Your answer"}},
+        "required": ["choice"],
+    }
+    params = mt.ElicitRequestFormParams(message=prompt, requested_schema=schema)
+    return mt.InputRequiredResult(
+        result_type="input_required",
+        input_requests={APPROVAL: mt.ElicitRequest(method="elicitation/create", params=params)},
+        request_state=key,
+    )
 
 
 def _as_approved(tool: Tool, approved: ToolDefinition) -> Tool:

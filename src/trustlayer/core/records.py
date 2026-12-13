@@ -2,8 +2,8 @@
 
 Every decision gets a record: the call, what was decided and why, and the call's arguments
 with every secret masked (a short preview and a hash, never the value). So does every
-answer the user gives to a prompt, and every check of a tool list. When the gateway closes
-a session, an end record closes its chain.
+answer the user gives to a prompt, every call held until the user answers, and every check
+of a tool list. When the gateway closes a session, an end record closes its chain.
 
 Each record holds the digest of the record before it, and its own digest covers everything
 in it, that link included. Change any field of any record and its digest stops matching.
@@ -36,7 +36,7 @@ MAX_TEXT = 4096  # characters kept per argument or reason
 @dataclass(frozen=True, slots=True)
 class Record:
     seq: int  # 0 for the first record of a log, then 1, 2, ...
-    kind: str  # decision, answer, tools or end
+    kind: str  # decision, answer, held, tools or end
     session_id: str
     call_id: str
     tool: str
@@ -48,14 +48,20 @@ class Record:
     digest: str  # SHA-256 of every field above
 
 
+def masked_arguments(call: ToolCall, canaries: Sequence[str] = ()) -> tuple[str, ...]:
+    """A call's arguments as "name=value" lines, every secret masked: what a record keeps
+    and what an approval prompt shows."""
+    return tuple(
+        _clip(f"{redact(name, canaries)}={redact(text, canaries)}")
+        for name, text in call.argument_texts()
+    )
+
+
 def log_decision(
     previous: Record | None, call: ToolCall, decision: Decision, canaries: Sequence[str] = ()
 ) -> Record:
     """The record of a decision on a call."""
-    arguments = tuple(
-        _clip(f"{redact(name, canaries)}={redact(text, canaries)}")
-        for name, text in call.argument_texts()
-    )
+    arguments = masked_arguments(call, canaries)
     return _seal(
         previous,
         kind="decision",
@@ -81,6 +87,24 @@ def log_answer(
         tool=redact(call.name, canaries),
         at=call.at,
         outcome="approved" if approved else "declined",
+        reasons=(),
+        arguments=(),
+    )
+
+
+def log_held(
+    previous: Record | None, call: ToolCall, outcome: str, canaries: Sequence[str] = ()
+) -> Record:
+    """The record of a call that waits for the user's answer instead of running: the
+    client was asked to bring it back, or the user was given a code to approve it with."""
+    return _seal(
+        previous,
+        kind="held",
+        session_id=call.session_id,
+        call_id=call.call_id,
+        tool=redact(call.name, canaries),
+        at=call.at,
+        outcome=outcome,
         reasons=(),
         arguments=(),
     )

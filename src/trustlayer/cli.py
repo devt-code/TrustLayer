@@ -5,6 +5,8 @@ trustlayer site    build the static results page from the results file
 trustlayer serve   run the MCP gateway over standard input and output, for a client to start
 trustlayer log     show the latest records in the gateway's audit log
 trustlayer verify  check every session's chain in the audit log: exit 1 if one is broken
+trustlayer approve approve a call TrustLayer is holding for you, or list the held calls
+trustlayer decline decline a call TrustLayer is holding for you
 """
 
 from __future__ import annotations
@@ -62,6 +64,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     verify.add_argument("--db", help=db_help)
 
+    state_help = "TrustLayer's state (default: ~/.trustlayer/state.db, or under $TRUSTLAYER_HOME)"
+    approve = commands.add_parser(
+        "approve", help="approve a call TrustLayer is holding for you, or list the held calls"
+    )
+    approve.add_argument("code", nargs="?", help="the code from the agent; leave out to list")
+    approve.add_argument(
+        "--remember",
+        action="store_true",
+        help="also approve the same destination or tool for the rest of the session",
+    )
+    approve.add_argument("--yes", action="store_true", help="approve without asking first")
+    approve.add_argument("--state", help=state_help)
+    decline = commands.add_parser("decline", help="decline a call TrustLayer is holding for you")
+    decline.add_argument("code", help="the code from the agent")
+    decline.add_argument("--state", help=state_help)
+
     args = parser.parse_args(argv)
     if args.command == "eval":
         return _eval(args.scenarios, args.policy, args.out)
@@ -71,6 +89,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _log(args.db, args.session, args.limit)
     if args.command == "verify":
         return _verify(args.db)
+    if args.command == "approve":
+        return _approve(args.code, remember=args.remember, yes=args.yes, state=args.state)
+    if args.command == "decline":
+        return _decline(args.code, state=args.state)
     return _site(args.results, args.out, args.reports)
 
 
@@ -125,6 +147,63 @@ def _verify(db: str | None) -> int:
         return 2
     print(format_reports(reports))
     return 1 if any(report.broken is not None for report in reports) else 0
+
+
+def _approve(code: str | None, *, remember: bool, yes: bool, state: str | None) -> int:
+    from trustlayer.gateway.state import StateError, StateStore, default_path, format_hold
+
+    try:
+        store = StateStore(state or default_path())
+    except StateError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        if code is None:
+            waiting = store.waiting()
+            shown = "\n\n".join(format_hold(hold, store.now()) for hold in waiting)
+            print(shown or "No calls are waiting for approval.")
+            return 0
+        hold = store.get(code)
+        if hold is None:
+            raise StateError(f"no held call has the code {code.strip().upper()}")
+        print(format_hold(hold, store.now()))
+        if not yes and not _confirm(remember):
+            print("Not approved.")
+            return 1
+        hold = store.answer(code, approved=True, remember=remember)
+    except StateError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        store.close()
+    after = ", and later calls like it stop asking for the rest of the session" if remember else ""
+    print(f"Approved {hold.code}. Ask the agent to try the same call again: it runs once{after}.")
+    return 0
+
+
+def _confirm(remember: bool) -> bool:
+    question = "for the rest of the session" if remember else "once"
+    try:
+        reply = input(f"Approve this call {question}? [y/N] ")
+    except EOFError:
+        return False
+    return reply.strip().lower() in {"y", "yes"}
+
+
+def _decline(code: str, *, state: str | None) -> int:
+    from trustlayer.gateway.state import StateError, StateStore, default_path
+
+    try:
+        store = StateStore(state or default_path())
+        try:
+            hold = store.answer(code, approved=False)
+        finally:
+            store.close()
+    except StateError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"Declined {hold.code}. If the agent tries the same call again, it gets a no.")
+    return 0
 
 
 def _site(results_path: str, out: str, reports_dir: str) -> int:

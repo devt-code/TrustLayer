@@ -32,6 +32,26 @@ def approval_prompt(call: ToolCall, reasons: Sequence[Reason]) -> str:
     return f"The agent wants to run {call.name}. {_why(reasons, Action.ASK)} Allow it?"
 
 
+def approval_request(call: ToolCall, reasons: Sequence[Reason], arguments: Sequence[str]) -> str:
+    """The question put to the user in the client's own prompt: what the call would do,
+    with secrets masked, and why TrustLayer asks."""
+    shown = "\n".join(arguments) or "(no arguments)"
+    return (
+        f"TrustLayer is asking before the agent runs {call.name}.\n\n{shown}\n\n"
+        f"Why: {_why(reasons, Action.ASK)}"
+    )
+
+
+def held(call: ToolCall, reasons: Sequence[Reason], code: str, minutes: int) -> str:
+    """For a call held until the user approves it from a terminal."""
+    return (
+        f"TrustLayer is holding {call.name} until the user approves it. "
+        f"{_why(reasons, Action.ASK)} Tell the user to run `trustlayer approve {code}` in a "
+        f"terminal within {minutes} minutes, then try exactly the same call once more. Don't "
+        "try to reach the same result another way."
+    )
+
+
 def declined(call: ToolCall) -> str:
     return f"The user declined {call.name}. {_DONT_WORK_AROUND}"
 

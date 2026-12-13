@@ -29,6 +29,18 @@ When something fails (P7):
   if there was a prompt, are written to the audit log on disk. If the disk refuses, the
   call doesn't run. Reads always do; their records follow in the next batch.
 
+How the user is asked, when the core says to ask:
+- an answer the user already gave to this exact call, held under a code and approved with
+  `trustlayer approve`, is taken first. It answers this one call;
+- otherwise the approver the server passes for the call asks through the client's own
+  prompt, if the client offers one. On the 2026-07-28 protocol that takes two rounds: the
+  first returns an `AskClient`, and the client calls again with the user's answer;
+- if the client can't be asked, the guard's own approver gets the question: nobody in the
+  gateway, and the eval's simulated user in the tests;
+- with no one to ask, the call is held under a fresh code, and the agent is told to have
+  the user run `trustlayer approve <code>` and then retry. Without a state store it's
+  declined instead.
+
 Without a store, as in the tests, the records stay in `log`, in memory. With one, they go
 to disk, and closing the guard writes the record that closes the session's chain.
 """
@@ -36,6 +48,8 @@ to disk, and closing the guard writes the record that closes the session's chain
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -54,8 +68,17 @@ from trustlayer.core.events import (
     ToolResult,
     ToolsDecision,
 )
-from trustlayer.core.records import Record, log_answer, log_decision, log_end, log_tools
+from trustlayer.core.records import (
+    Record,
+    log_answer,
+    log_decision,
+    log_end,
+    log_held,
+    log_tools,
+    masked_arguments,
+)
 from trustlayer.gateway.auditlog import AuditLog
+from trustlayer.gateway.state import HOLD_MINUTES, StateStore
 
 # Every layer the gateway runs today. The judge comes later.
 LAYERS = frozenset({"pinning", "rules", "detectors", "taint", "classifier", "scorecard"})
@@ -72,13 +95,34 @@ class Answer:
     remember: bool = False
 
 
-# Asks the user about a call and returns the answer, or None when nobody could be asked.
-Approver = Callable[[ToolCall, Decision], Awaitable[Answer | None]]
+@dataclass(frozen=True, slots=True)
+class AskClient:
+    """The approver's way of asking on the 2026-07-28 protocol: send `result` back instead
+    of running the call, and the client returns with the user's answer attached."""
+
+    result: Any  # the protocol's InputRequiredResult; the guard never looks inside
 
 
-async def no_approver(call: ToolCall, decision: Decision) -> Answer | None:
-    """Until approvals are wired up: nobody can be asked, so asked calls don't run."""
+# Asks the user about a call: their answer, a request to send the client, or None when
+# nobody can be asked.
+Approver = Callable[[ToolCall, Decision], Awaitable[Answer | AskClient | None]]
+
+
+async def no_approver(call: ToolCall, decision: Decision) -> Answer | AskClient | None:
+    """Nobody can be asked: a call that needs approval is held, or declined."""
     return None
+
+
+def call_key(call: ToolCall) -> str:
+    """Which call this is, whatever its number: the server, the tool and the arguments,
+    hashed. A held call's approval, or the client's answer, fits only this call."""
+    canonical = json.dumps(
+        {"server": call.server, "tool": call.tool, "arguments": call.arguments},
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +135,7 @@ class Outcome:
     proceed: bool
     message: str = ""  # for the agent, when the call doesn't run
     answer: Answer | None = None
+    ask: AskClient | None = None  # sent to the client instead, when it's asked to come back
 
 
 class Guard:
@@ -104,6 +149,7 @@ class Guard:
         approver: Approver = no_approver,
         call_timeout: float = CALL_TIMEOUT,
         store: AuditLog | None = None,
+        state: StateStore | None = None,
     ) -> None:
         self.config = config
         self.servers = frozenset(servers)
@@ -112,6 +158,7 @@ class Guard:
         self.approver = approver
         self.call_timeout = call_timeout
         self.store = store
+        self.state = state
         self.log: list[Record] = []  # the records, when there's no store to write them to
         self._last: Record | None = None  # the newest record: the next one links to it
         self._turn = asyncio.Condition()  # its lock covers the session and the log
@@ -175,9 +222,15 @@ class Guard:
         if self.store is not None and not self._closed:
             self.store.flush()
 
-    async def begin(self, server: str, tool: str, arguments: Mapping[str, Any]) -> Outcome:
+    async def begin(
+        self,
+        server: str,
+        tool: str,
+        arguments: Mapping[str, Any],
+        approver: Approver | None = None,
+    ) -> Outcome:
         """Decide a call, after the calls ahead of it if it sends data, and ask the user when
-        the core says to."""
+        the core says to: through `approver` if given, the guard's own otherwise."""
         async with self._turn:
             if self.sends(server, tool):
                 self._sends_waiting += 1
@@ -185,13 +238,13 @@ class Guard:
                     async with asyncio.timeout(self.call_timeout + BARRIER_MARGIN):
                         await self._turn.wait_for(lambda: self._running == 0)
                 except TimeoutError as exc:
-                    return await self._decide(server, tool, arguments, failure=exc)
+                    return await self._decide(server, tool, arguments, approver, failure=exc)
                 finally:
                     self._sends_waiting -= 1
                     self._turn.notify_all()
             else:
                 await self._turn.wait_for(lambda: self._sends_waiting == 0)
-            outcome = await self._decide(server, tool, arguments)
+            outcome = await self._decide(server, tool, arguments, approver)
             if outcome.proceed:
                 self._running += 1
             return outcome
@@ -228,6 +281,7 @@ class Guard:
         server: str,
         tool: str,
         arguments: Mapping[str, Any],
+        approver: Approver | None = None,
         *,
         failure: Exception | None = None,
     ) -> Outcome:
@@ -259,10 +313,12 @@ class Guard:
         if decision.action == Action.ALLOW:
             return Outcome(call, decision, proceed=True)
 
-        try:
-            answer = await self.approver(call, decision)
-        except Exception:  # an approval that couldn't be asked for counts as declined
-            answer = None
+        answer = await self._ask(call, decision, approver)
+        if isinstance(answer, AskClient):  # the client asks the user and calls again
+            self._write(log_held(self._last, call, "asked the client", self._canaries), urgent=True)
+            return Outcome(call, decision, proceed=False, ask=answer)
+        if answer is None and self.state is not None:
+            return self._hold(call, decision)
         approved = answer is not None and answer.approved
         remember = approved and answer is not None and answer.remember
         self.session = engine.record_answer(
@@ -279,6 +335,53 @@ class Guard:
         else:
             message = messages.declined(call)
         return Outcome(call, decision, proceed=False, message=message, answer=answer)
+
+    async def _ask(
+        self, call: ToolCall, decision: Decision, approver: Approver | None
+    ) -> Answer | AskClient | None:
+        """The user's answer: one already given to this held call, then one from the
+        approver passed for this call, then one from the guard's own approver."""
+        if self.state is not None:
+            try:
+                held = self.state.take_answer(call.session_id, call_key(call))
+            except Exception:  # if the state can't be read, ask again rather than guess
+                held = None
+            if held is not None:
+                return Answer(approved=held.approved, remember=held.remember)
+        for ask in (approver, self.approver):  # the client's prompt first, then the guard's own
+            if ask is None:
+                continue
+            try:
+                found = await ask(call, decision)
+            except Exception:  # an approval that couldn't be asked for counts as unanswered
+                found = None
+            if found is not None:
+                return found
+        return None
+
+    def _hold(self, call: ToolCall, decision: Decision) -> Outcome:
+        """Hold a call for the user to approve from a terminal. Nothing is settled in the
+        core: the user hasn't said no, and the same call may come back approved."""
+        record = log_decision(None, call, decision, self._canaries)
+        try:
+            hold = self.state.hold(  # type: ignore[union-attr]
+                call.session_id, call_key(call), call.name, record.arguments, record.reasons
+            )
+        except Exception:  # no way to hold it: declined, as if nobody had been asked
+            self.session = engine.record_answer(self.config, self.session, call, approved=False)
+            self._write(
+                log_answer(self._last, call, approved=False, canaries=self._canaries), urgent=True
+            )
+            return Outcome(
+                call, decision, proceed=False, message=messages.unanswered(call, decision.reasons)
+            )
+        self._write(log_held(self._last, call, f"code {hold.code}", self._canaries), urgent=True)
+        message = messages.held(call, decision.reasons, hold.code, HOLD_MINUTES)
+        return Outcome(call, decision, proceed=False, message=message)
+
+    def masked_arguments(self, call: ToolCall) -> tuple[str, ...]:
+        """A call's arguments with every secret masked, for an approval prompt."""
+        return masked_arguments(call, self._canaries)
 
     @property
     def _canaries(self) -> tuple[str, ...]:

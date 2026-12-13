@@ -11,7 +11,7 @@ endif
 # The data the models train and test on stays outside the project, which may sync to iCloud.
 DATA ?= $(HOME)/.cache/trustlayer/data
 
-.PHONY: install fmt lint test eval site check clean web-install web-test web-dev web data audit dataset train card challenger heldout scorecard bench
+.PHONY: install fmt lint test eval site check clean web-install web-test web-dev web data audit dataset train card challenger heldout scorecard bench package
 
 install:  ## Create the environment and install the project plus dev tools
 	uv sync
@@ -73,6 +73,15 @@ scorecard:  ## Train the risk scorecard on the benchmark's calls, out of fold: s
 
 bench:  ## Time calls through the MCP gateway, end to end, in memory and through a child process
 	uv run python -m trustlayer.gateway.bench
+
+CLEAN ?= $(HOME)/.cache/trustlayer/clean
+
+package:  ## Build the package, install it into a clean environment and smoke-test it, as CI does
+	rm -rf dist "$(CLEAN)"
+	uv build
+	uv venv --python 3.12 "$(CLEAN)"
+	uv pip install --python "$(CLEAN)/bin/python" dist/*.whl
+	"$(CLEAN)/bin/python" scripts/smoke_installed.py
 
 check: lint test eval site web-test web  ## Everything CI runs, in the same order
 

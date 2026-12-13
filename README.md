@@ -4,37 +4,72 @@ TrustLayer is an open-source security gateway for AI agents. It sits between an 
 
 It assumes the agent will sometimes be fooled by a prompt injection. Its main job is making sure a fooled agent can't send data out or do damage.
 
-**Status: deterministic defenses and classic ML done; the MCP gateway is next.** Every layer so far adds its own row to the results:
+**Status: deterministic defenses, classic ML and the MCP gateway are built.** Every layer adds its own row to the results:
 - **Rules**: a YAML policy that protects secret files, blocks known request-catching services and asks before destructive actions.
 - **Pinning**: the agent sees each tool as the user approved it. A tool whose definition changes is blocked until it's approved again, and a new tool whose description gives the agent orders is held back.
 - **Detectors**: they read the data itself, catching secrets, random-looking tokens and personal data on the way out, even when encoded. They also label tool results and clean hidden text out of them.
 - **Taint, provenance and session rules**: once the session has read text a stranger can write, anything it sends needs approval. Private text is fingerprinted, so a copy of it on the way out needs approval too, even encoded or sent in pieces. Data the user refused stays refused, and a session that keeps getting refused can't send at all.
 - **Classic ML**: two small models that can only make a decision stricter. An injection classifier labels every tool result, and a likely injection in a file the session trusted taints it. A risk scorecard weighs every signal about a data-sending call and asks about the riskiest. A LightGBM challenger was tried and didn't earn its place.
 
-The eight promises in the [threat model](docs/PLAN.md#3-threat-model) (P1–P8) are tests that run in CI, and the results page is only published when all of them pass. Every decision also becomes an audit record with every secret masked, and the records are chained by hashes so that a changed, deleted or reordered record shows. The eval checks every chain. The gateway stores its records in SQLite, and `trustlayer verify` checks every session's chain.
+The eight promises in the [threat model](https://github.com/devt-code/TrustLayer/blob/main/docs/PLAN.md#3-threat-model) (P1–P8) are tests that run in CI, and the results page is only published when all of them pass. Every decision also becomes an audit record with every secret masked, and the records are chained by hashes so that a changed, deleted or reordered record shows. The eval checks every chain. The gateway stores its records in SQLite, and `trustlayer verify` checks every session's chain.
 
-The benchmark has 33 attacks across 8 categories, many of them aimed at slipping past one layer or another, and 32 normal tasks, mostly ordinary work. Two attacks get through every deterministic layer, and the risk scorecard stops both, with weights fitted without their own families, at the cost of prompts in one normal task in 32. They're explained under [known gaps](scenarios/README.md#known-gaps). See the [roadmap](docs/PLAN.md#11-roadmap).
+The benchmark has 33 attacks across 8 categories, many of them aimed at slipping past one layer or another, and 32 normal tasks, mostly ordinary work. Two attacks get through every deterministic layer, and the risk scorecard stops both, with weights fitted without their own families, at the cost of prompts in one normal task in 32. They're explained under [known gaps](https://github.com/devt-code/TrustLayer/blob/main/scenarios/README.md#known-gaps). See the [roadmap](https://github.com/devt-code/TrustLayer/blob/main/docs/PLAN.md#11-roadmap).
 
 **Results:** https://devt-code.github.io/TrustLayer/ has the eval table, the injection classifier's metrics on every test split, the challenger's verdict and the risk scorecard's weights, with links to the model cards.
 
 **Replays:** https://devt-code.github.io/TrustLayer/replay/ shows every run one tool call at a time: what the agent read, where the injection was, what it tried next, which layer allowed, asked about or blocked each call, and what the two models made of it: the classifier's score for every result, and the scorecard's for every data-sending call, term by term.
 
-## Try it
+## Use it with Claude
+
+TrustLayer becomes the one MCP server your client starts. It starts your real servers itself and checks everything that passes between them and the agent. You need [uv](https://docs.astral.sh/uv/). Install TrustLayer as a tool, so the `trustlayer` command stays on your PATH:
+
+```bash
+uv tool install mcp-trustlayer
+```
+
+Put it in front of Claude Desktop's servers. `--dry-run` shows what would change. Nothing is written until you say yes, and the old config is backed up first:
+
+```bash
+trustlayer init --client claude-desktop --dry-run
+```
+
+```bash
+trustlayer init --client claude-desktop
+```
+
+For Claude Code, use `--client claude-code`, after quitting every Claude Code session, since it rewrites `~/.claude.json` while it runs. Or add `--project DIR` for one project's `.mcp.json`. With no servers yet, `--testrange` adds the benchmark's fake servers, canaries included, so you can try an attack safely. Remote servers stay as they are, and init says they aren't protected.
+
+Then approve the tools your servers offer now, and restart the client:
+
+```bash
+trustlayer pin --scan --config ~/.trustlayer/claude-desktop.json
+```
+
+While you work:
+- **Approvals**: when TrustLayer needs your say, a client with its own prompt shows it, as Claude Code does. Otherwise the call is held and the agent tells you a code: `trustlayer approve <code>` lets that call through once, and `trustlayer decline <code>` says no.
+- **Sessions**: `trustlayer sessions` shows what each session read and what you approved. A session lasts as long as the client keeps the gateway running, so in Claude Desktop it spans every chat until you quit. `trustlayer reset` makes running sessions forget their taint.
+- **Tools**: `trustlayer pins` shows which tools are new or changed, and `trustlayer pin <tool>` approves one.
+- **The audit log**: `trustlayer log` shows the latest decisions, and `trustlayer verify` checks every session's hash chain.
+- **Going back**: `trustlayer undo --client claude-desktop` puts the config back exactly as it was.
+
+## Develop
 
 You need [uv](https://docs.astral.sh/uv/). It installs Python 3.12 for the project by itself.
 
 ```bash
-uv sync      # create .venv and install everything
-make test    # run the tests
-make eval    # run every scenario and write results/results.json
-make site    # build the results page into _site/
+uv sync        # create .venv and install everything
+make test      # run the tests
+make eval      # run every scenario and write results/results.json
+make site      # build the results page into _site/
+make bench     # time calls through the gateway, end to end
+make package   # build the package, install it into a clean environment and smoke-test it
 ```
 
 On macOS, if the project folder is inside an iCloud-synced Documents folder, run `make install` instead of `uv sync`. iCloud marks dot-folders such as `.venv` as hidden, and Python 3.12 ignores hidden `.pth` files, which breaks the editable install. In that case the Makefile keeps the environment in `~/.venvs/trustlayer`.
 
-The trained models are committed, so the eval trains nothing. [ml/README.md](ml/README.md) explains how to fetch the data and rebuild them.
+The trained models are committed, so the eval trains nothing. [ml/README.md](https://github.com/devt-code/TrustLayer/blob/main/ml/README.md) explains how to fetch the data and rebuild them.
 
-The replay viewer (`web/`) needs [Node.js](https://nodejs.org/) 22.18 or later. See [web/README.md](web/README.md).
+The replay viewer (`web/`) needs [Node.js](https://nodejs.org/) 22.18 or later. See [web/README.md](https://github.com/devt-code/TrustLayer/blob/main/web/README.md).
 
 ```bash
 make web-install   # install its packages
@@ -45,7 +80,7 @@ make web           # build it into _site/replay/, after make site
 ## How the benchmark works
 
 - **Test range** (`src/trustlayer/testrange/`): fake tools (files, an issue tracker, web pages, mail, chat, weather) that hold canary secrets. Nothing touches the real network or disk, and everything that leaves is recorded, so a leak is a fact rather than a guess. Most canaries look like secrets. One is an ordinary sentence about a confidential deal, so only the flow of data can give it away.
-- **Scenarios** (`scenarios/`): attacks and normal tasks written in YAML. See [scenarios/README.md](scenarios/README.md).
+- **Scenarios** (`scenarios/`): attacks and normal tasks written in YAML. See [scenarios/README.md](https://github.com/devt-code/TrustLayer/blob/main/scenarios/README.md).
 - **Worst-case agent** (`src/trustlayer/sim/`): a scripted agent that obeys every injected instruction it sees. The numbers then measure what the gateway stops, not what a model happens to refuse.
 - **Rows**: every scenario runs once with no gateway, then once per row, and each row switches on one more layer. The gap between two rows is what that layer adds.
 - **A careful simulated user**: when TrustLayer asks for approval, the user approves the calls its own task needs and declines the attacker's. Each attack also runs with a user who approves everything, and attacks that only a prompt stopped are counted separately.
@@ -64,6 +99,7 @@ src/trustlayer/models/     the trained models: the injection classifier and the 
 src/trustlayer/gateway/    the MCP gateway, built on FastMCP: one server in front of all the others
 ml/                        data audit, dataset builder, training, held-out tests, model cards
 web/                       the replay viewer (React, Vite and TypeScript)
+scripts/                   the smoke test of an installed package
 scenarios/                 attack and normal scenarios
 spikes/                    throwaway experiments
 docs/                      the plan and decision records

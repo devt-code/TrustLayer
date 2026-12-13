@@ -1,0 +1,134 @@
+name: Release
+
+# Pushing a tag like v0.1.0 publishes that version. Every tag goes to TestPyPI first; the
+# release is then installed from there into a clean environment and smoke-tested. A final
+# version (digits and dots only) then goes on to PyPI; a pre-release like v0.1.0rc1 stops
+# after TestPyPI, so publishing can be rehearsed.
+#
+# Publishing uses PyPI's trusted publishing: each index trusts this workflow, in this
+# repository, in its environment (testpypi or pypi), and no token is stored anywhere. The
+# pypi environment can require an approval in the repository's settings.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      final: ${{ steps.version.outputs.final }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "0.11.7"
+
+      - name: Check that the tag matches the version
+        id: version
+        run: |
+          version="$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "The tag $GITHUB_REF_NAME doesn't match version $version in pyproject.toml." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "final=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "final=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build the wheel and the source distribution
+        run: uv build
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+
+  testpypi:
+    name: Publish to TestPyPI
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/mcp-trustlayer/${{ needs.build.outputs.version }}/
+    permissions:
+      id-token: write  # trusted publishing
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  check:
+    name: Install from TestPyPI and smoke-test it
+    needs: [build, testpypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "0.11.7"
+
+      # Only the package itself comes from TestPyPI. Its dependencies come from PyPI, so
+      # nothing someone else put on TestPyPI can stand in for them.
+      - name: Install the release from TestPyPI into a clean environment
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/clean"
+          python="$RUNNER_TEMP/clean/bin/python"
+          found=""
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if uv pip install --python "$python" --no-deps --no-cache \
+                --index-url https://test.pypi.org/simple/ "mcp-trustlayer==$VERSION"; then
+              found="yes"
+              break
+            fi
+            echo "mcp-trustlayer $VERSION isn't on TestPyPI yet; trying again in 30 seconds."
+            sleep 30
+          done
+          if [ -z "$found" ]; then
+            echo "mcp-trustlayer $VERSION never showed up on TestPyPI." >&2
+            exit 1
+          fi
+          "$python" -c "import importlib.metadata as m; print('\n'.join(r for r in m.requires('mcp-trustlayer') or [] if 'extra ==' not in r))" > "$RUNNER_TEMP/requirements.txt"
+          uv pip install --python "$python" -r "$RUNNER_TEMP/requirements.txt"
+
+      - name: Smoke-test the installed package
+        run: '"$RUNNER_TEMP/clean/bin/python" scripts/smoke_installed.py'
+
+  pypi:
+    name: Publish to PyPI
+    if: needs.build.outputs.final == 'true'
+    needs: [build, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/mcp-trustlayer/${{ needs.build.outputs.version }}/
+    permissions:
+      id-token: write  # trusted publishing
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1

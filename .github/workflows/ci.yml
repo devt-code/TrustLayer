@@ -63,6 +63,31 @@ jobs:
         with:
           path: _site
 
+  package:
+    name: Build and install the package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "0.11.7"
+          enable-cache: true
+
+      - name: Build the wheel and the source distribution
+        run: uv build
+
+      # A fresh environment with nothing but the wheel and what it pulls from PyPI, as a
+      # user gets it, so the smoke test can't lean on this checkout.
+      - name: Install the wheel into a clean environment
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/clean"
+          uv pip install --python "$RUNNER_TEMP/clean/bin/python" dist/*.whl
+
+      - name: Smoke-test the installed package
+        run: '"$RUNNER_TEMP/clean/bin/python" scripts/smoke_installed.py'
+
   deploy:
     name: Deploy the results page
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

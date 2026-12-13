@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from trustlayer import __version__
 from trustlayer.gateway.auditlog import trustlayer_home
 from trustlayer.gateway.config import SERVER_NAME, ConfigError, config_from_dict
 from trustlayer.testrange import POLICY_FILE
@@ -116,8 +117,8 @@ def gateway_command() -> list[str]:
     servers with a short PATH. Run from a throwaway `uvx` environment, it's `uvx` itself,
     since that environment can be cleared away later."""
     uvx = shutil.which("uvx")
-    if uvx and "archive-v0" in sys.prefix:
-        return [uvx, "mcp-trustlayer"]
+    if uvx and "archive-v0" in sys.prefix:  # pinned, so a later release can't slip in
+        return [uvx, f"mcp-trustlayer=={__version__}"]
     return [sys.executable, "-m", "trustlayer.cli"]
 
 

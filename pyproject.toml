@@ -1,10 +1,22 @@
 [project]
 name = "mcp-trustlayer"
-version = "0.0.1"
-description = "A security gateway for AI agents that use MCP tools."
+version = "0.1.0rc1"
+description = "A security gateway for AI agents that use MCP tools: a tricked agent can't send your data out."
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
+keywords = ["mcp", "model-context-protocol", "ai-agents", "security", "prompt-injection", "claude"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+]
 dependencies = [
     # Only the gateway (src/trustlayer/gateway/) imports FastMCP. It's pinned exactly because
     # its API moves fast, and the gateway's tests run against this one version.
@@ -13,8 +25,15 @@ dependencies = [
     "pyyaml>=6.0.2",
 ]
 
+[project.urls]
+Homepage = "https://devt-code.github.io/TrustLayer/"
+Source = "https://github.com/devt-code/TrustLayer"
+Issues = "https://github.com/devt-code/TrustLayer/issues"
+
 [project.scripts]
 trustlayer = "trustlayer.cli:main"
+# The same command under the package's name, so `uvx mcp-trustlayer ...` works.
+mcp-trustlayer = "trustlayer.cli:main"
 
 [dependency-groups]
 dev = [
@@ -42,6 +61,11 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/trustlayer"]
+
+# The source distribution holds the package and what describes it. The tests, the
+# benchmark and the training code need the whole repository, which is on GitHub.
+[tool.hatch.build.targets.sdist]
+include = ["/src/trustlayer", "/README.md", "/LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -5,22 +5,28 @@ The gateway's tests mount them in-process. Run on their own, they speak MCP over
 standard input and output, so a gateway config can start them like any real server:
 
     python -m trustlayer.gateway.testrange files
+    python -m trustlayer.gateway.testrange files --fixtures extra.json
 
 That's a safe way to try the gateway in a real client: the workspace, the inbox and the
-issues are the test range's, canaries included.
+issues are the test range's, canaries included. `--fixtures` adds to them, in the shape of
+a scenario's fixtures, written as JSON.
 """
 
 from __future__ import annotations
 
+import argparse
+import json
+import logging
 import sys
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
 from fastmcp import FastMCP
 from fastmcp.tools.base import Tool, ToolResult
 from pydantic import PrivateAttr
 
-from trustlayer.testrange.world import World, build_world
+from trustlayer.testrange.world import DEFAULT_SPECS, World, build_world
 
 # Called after every tool call: the tool's name, its arguments, the text it returned, and
 # whether that's an error.
@@ -57,15 +63,18 @@ def range_servers(world: World, on_call: OnCall | None = None) -> dict[str, Fast
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
-    servers = range_servers(build_world())
-    if len(args) != 1 or args[0] not in servers:
-        print(
-            f"usage: python -m trustlayer.gateway.testrange {{{','.join(servers)}}}",
-            file=sys.stderr,
-        )
-        return 2
-    servers[args[0]].run(transport="stdio", show_banner=False)
+    parser = argparse.ArgumentParser(
+        prog="python -m trustlayer.gateway.testrange",
+        description="Serve one of the test range's fake MCP servers over standard input and output.",
+    )
+    parser.add_argument("server", choices=sorted({spec.server for spec in DEFAULT_SPECS}))
+    parser.add_argument("--fixtures", help="a JSON file of extra fixtures for the fake world")
+    args = parser.parse_args(argv)
+    logging.getLogger("fastmcp").setLevel(logging.WARNING)  # no start-up notes from fakes
+    fixtures = None
+    if args.fixtures:
+        fixtures = json.loads(Path(args.fixtures).read_text(encoding="utf-8"))
+    range_servers(build_world(fixtures))[args.server].run(transport="stdio", show_banner=False)
     return 0
 
 

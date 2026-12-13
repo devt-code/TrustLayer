@@ -21,6 +21,7 @@ from trustlayer.core import (
     ToolCall,
     ToolResult,
     detectors,
+    engine,
     inspect_call,
     inspect_result,
     strictest,
@@ -132,6 +133,25 @@ def test_an_ask_comes_with_a_question_for_the_user() -> None:
     decision, _ = inspect_call(RULES, SESSION, call("files.delete_file", path="tmp/build.log"))
     assert decision.action == Action.ASK
     assert decision.message.endswith("Allow it?")
+
+
+def test_a_check_that_failed_as_a_whole_blocks_sends_and_lets_reads_go() -> None:
+    error = RuntimeError("the arguments held hunter2")
+    send = engine.failed_decision(RULES, call("mail.send_email", to="a@x.example"), error)
+    read = engine.failed_decision(RULES, call("files.read_file", path="notes/a.md"), error)
+    unknown = engine.failed_decision(RULES, call("nosuch.tool"), error)
+    assert send.action == Action.BLOCK
+    assert send.message.startswith("TrustLayer blocked mail.send_email.")
+    assert read.action == Action.ALLOW and read.message == ""
+    assert unknown.action == Action.BLOCK, "a tool no policy describes counts as one that sends"
+    messages = [reason.message for reason in (*send.reasons, *read.reasons)]
+    assert all("RuntimeError" in m and "hunter2" not in m for m in messages), "only its type"
+
+
+def test_a_result_nobody_could_check_taints_the_session_when_taint_is_on() -> None:
+    tainting = Config(policy=RULES.policy, layers=frozenset({"rules", "taint"}))
+    assert engine.unchecked_result(tainting, SESSION, at=3.0).tainted_by == (taint.UNCHECKED,)
+    assert engine.unchecked_result(RULES, SESSION, at=3.0) == SESSION
 
 
 @given(st.lists(actions, max_size=6))

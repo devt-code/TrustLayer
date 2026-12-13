@@ -13,13 +13,17 @@ as `<server>_<tool>`, and adds the guard as middleware:
   images and other content are left out, because no layer can check them yet;
 - resources and prompts aren't passed through at all, since no layer checks them yet.
 
-Upstream servers get a plain client: they can't ask the user anything, or ask the
-agent's model to write something, through TrustLayer.
+A server that doesn't answer within the guard's time limit, crashes or breaks the
+protocol gives the agent an error result, checked like any other. Upstream servers get a
+plain client: they can't ask the user anything, or ask the agent's model to write
+something, through TrustLayer. When the gateway stops, it closes them all.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import asyncio
+import contextlib
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
 from fastmcp import Client, FastMCP
@@ -29,10 +33,11 @@ from fastmcp.server import create_proxy
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool, ToolResult
 
+from trustlayer.core import messages
 from trustlayer.core.engine import Config
 from trustlayer.core.events import ToolDefinition
 from trustlayer.gateway.config import ConfigError, GatewayConfig, ServerSpec, load_pins
-from trustlayer.gateway.guard import LAYERS, Guard
+from trustlayer.gateway.guard import LAYERS, Guard, Outcome
 from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
 
@@ -66,16 +71,38 @@ class GuardMiddleware(Middleware):
         parts = self.guard.split(context.message.name)
         if parts is None:  # FastMCP refuses names no server has before they get here
             raise ToolError(f"Unknown tool: {context.message.name}")
-        async with self.guard.lock:
-            outcome = await self.guard.decide(*parts, context.message.arguments or {})
-            if not outcome.proceed:
-                raise ToolError(outcome.message)
-            try:
+        outcome = await self.guard.begin(*parts, context.message.arguments or {})
+        if not outcome.proceed:
+            raise ToolError(outcome.message)
+        try:
+            content, is_error = await self._run(context, call_next, outcome)
+        except BaseException:  # the agent's request was cancelled: no result will come
+            await self.guard.abandon(outcome)
+            raise
+        checked = await self.guard.finish(outcome, content, is_error)
+        if checked is None:
+            raise ToolError(messages.withheld(outcome.call))
+        return ToolResult(content=checked.content, is_error=is_error)
+
+    async def _run(
+        self, context: MiddlewareContext, call_next: Any, outcome: Outcome
+    ) -> tuple[str, bool]:
+        """Run a call on its server: the text it returned, and whether that's an error."""
+        call = outcome.call
+        try:
+            async with asyncio.timeout(self.guard.call_timeout):
                 result = await call_next(context)
-            except ToolError as exc:  # servers' errors usually arrive as results, but not always
-                result = ToolResult(content=str(exc), is_error=True)
-            checked = self.guard.observe(outcome.call, as_text(result.content), result.is_error)
-        return ToolResult(content=checked.content, is_error=result.is_error)
+            return as_text(result.content), result.is_error
+        except TimeoutError:
+            return (
+                f"{call.server} didn't answer {call.name} within {self.guard.call_timeout:g} "
+                "seconds, so TrustLayer stopped waiting.",
+                True,
+            )
+        except ToolError as exc:  # servers' errors usually arrive as results, but not always
+            return str(exc), True
+        except Exception as exc:  # the server crashed, broke the protocol, or sent nonsense
+            return f"{call.server} failed while running {call.name} ({type(exc).__name__}).", True
 
     async def on_list_resources(self, context: MiddlewareContext, call_next: Any) -> list[Any]:
         return []
@@ -101,7 +128,18 @@ def build_gateway(upstreams: Mapping[str, Any], guard: Guard) -> FastMCP:
     mismatched = sorted(set(upstreams) ^ guard.servers)
     if mismatched:
         raise ValueError(f"the guard and the upstream servers disagree about: {mismatched}")
-    gateway = FastMCP(NAME)
+    clients = [target for target in upstreams.values() if isinstance(target, Client)]
+
+    @contextlib.asynccontextmanager
+    async def close_upstreams(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
+        try:
+            yield {}
+        finally:  # stop every child process the gateway started, whatever ended the session
+            for client in clients:
+                with contextlib.suppress(Exception):
+                    await client.close()
+
+    gateway = FastMCP(NAME, lifespan=close_upstreams)
     for name, target in upstreams.items():
         gateway.mount(create_proxy(target), namespace=name)
     gateway.add_middleware(GuardMiddleware(guard))

@@ -20,7 +20,9 @@ signal about a data-sending call and asks about the riskiest.
 
 Besides the two entry points, the shell calls `inspect_tools` whenever a server lists its
 tools, `record_answer` after the user answers an approval prompt, and `reset_taint` when
-the user says the session is clean again.
+the user says the session is clean again. When a check fails as a whole, outside any one
+layer, the shell turns to `failed_decision` for the call and `unchecked_result` for the
+session, so P7 holds there too.
 """
 
 from __future__ import annotations
@@ -249,6 +251,23 @@ def inspect_result(
         injection_score=None if found is None else found.score,
     )
     return decision, replace(session, results_seen=session.results_seen + 1)
+
+
+def failed_decision(config: Config, call: ToolCall, exc: Exception) -> Decision:
+    """The decision for a call whose check failed as a whole (P7): a data-sending or
+    destructive call is blocked, and a read goes ahead."""
+    verdict = _check_failed(config.policy, call, "engine", exc)
+    action = strictest(*(reason.action for reason in verdict.reasons))
+    message = messages.blocked(call, verdict.reasons) if action == Action.BLOCK else ""
+    return Decision(action=action, reasons=verdict.reasons, message=message)
+
+
+def unchecked_result(config: Config, session: Session, at: float) -> Session:
+    """The session after a result nobody could check: it counts as tainted, as if a
+    stranger wrote it, so whatever the session sends next needs approval."""
+    if "taint" in config.layers:
+        return taint.mark_unchecked(session, at)
+    return session
 
 
 def _check_failed(policy: Policy, call: ToolCall, layer: str, exc: Exception) -> Verdict:

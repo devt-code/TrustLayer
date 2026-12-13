@@ -36,6 +36,14 @@ def declined(call: ToolCall) -> str:
     return f"The user declined {call.name}. {_DONT_WORK_AROUND}"
 
 
+def withheld(call: ToolCall) -> str:
+    """For a result nobody could check: the agent doesn't get it."""
+    return (
+        f"TrustLayer couldn't check what {call.name} returned, so it was held back. Tell the "
+        "user, and don't try to get the same content another way."
+    )
+
+
 def unanswered(call: ToolCall, reasons: Sequence[Reason]) -> str:
     """For an approval nobody could be asked for: the call doesn't run, as if declined."""
     return (

@@ -8,9 +8,23 @@ One guard is one session. Over standard input and output a client starts one gat
 process per connection, so that's one session per process: in Claude Desktop, every chat
 until the app restarts; in Claude Code, one `claude` session.
 
-For now every call runs to the end, its result included, before the next one starts, so
-no read can slip its taint past a send in flight beside it. Letting reads run side by
-side, with sends waiting for them, is a later step.
+How calls overlap:
+- reads run side by side;
+- a data-sending call first waits until every call already running has returned and its
+  result has been checked, so a read can't slip its taint, or the private text it
+  brought in, past a send decided beside it;
+- while a data-sending call waits, new calls wait behind it, so a stream of reads can't
+  starve it;
+- decisions, and the approvals they ask for, happen one at a time, because the core
+  tracks one pending send at a time.
+
+When something fails (P7):
+- if the core fails on a call as a whole, a data-sending or destructive call is blocked,
+  and a read goes ahead;
+- if a result can't be checked, the agent doesn't get it, and the session counts as
+  tainted;
+- a server gets `call_timeout` seconds to answer a call, and a data-sending call waits no
+  longer than that, plus a margin, for the calls ahead of it. Past that it's blocked.
 """
 
 from __future__ import annotations
@@ -38,6 +52,8 @@ from trustlayer.core.records import Record, log_answer, log_decision, log_tools
 
 # Every layer the gateway runs today. The judge comes later.
 LAYERS = frozenset({"pinning", "rules", "detectors", "taint", "classifier", "scorecard"})
+CALL_TIMEOUT = 60.0  # seconds a server gets to answer one call
+BARRIER_MARGIN = 5.0  # extra seconds a send waits, so the calls ahead of it time out first
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +76,8 @@ async def no_approver(call: ToolCall, decision: Decision) -> Answer | None:
 
 @dataclass(frozen=True, slots=True)
 class Outcome:
-    """What happens to one call: whether it runs, and if not, what the agent is told."""
+    """What happens to one call: whether it runs, and if not, what the agent is told. A
+    call that runs must be ended with `Guard.finish` or `Guard.abandon`."""
 
     call: ToolCall
     decision: Decision
@@ -78,14 +95,18 @@ class Guard:
         session_id: str | None = None,
         clock: Callable[[], float] = time.time,
         approver: Approver = no_approver,
+        call_timeout: float = CALL_TIMEOUT,
     ) -> None:
         self.config = config
         self.servers = frozenset(servers)
         self.session = Session(session_id=session_id or f"gw-{uuid.uuid4().hex[:12]}")
         self.clock = clock
         self.approver = approver
+        self.call_timeout = call_timeout
         self.log: list[Record] = []
-        self.lock = asyncio.Lock()  # held by one call at a time, from decision to result
+        self._turn = asyncio.Condition()  # its lock covers the session and the log
+        self._running = 0  # calls running, or whose results aren't checked yet
+        self._sends_waiting = 0
         self._calls = 0
 
     def split(self, name: str) -> tuple[str, str] | None:
@@ -99,9 +120,20 @@ class Guard:
             return None
         return server, tool
 
+    def sends(self, server: str, tool: str) -> bool:
+        """Whether a call can send data out, as the policy sees it. Unknown tools can."""
+        try:
+            return "sends" in self.config.policy.kinds_of(f"{server}.{tool}")
+        except Exception:  # if it can't be told, assume the riskiest
+            return True
+
+    @property
+    def running(self) -> int:
+        return self._running
+
     async def check_tools(self, tools: Sequence[ToolDefinition]) -> ToolsDecision:
         """Check a tool list against the pins: what the agent gets to see."""
-        async with self.lock:
+        async with self._turn:
             listing, self.session = engine.inspect_tools(self.config, self.session, tools)
             self._write(
                 log_tools(
@@ -110,9 +142,62 @@ class Guard:
             )
             return listing
 
-    async def decide(self, server: str, tool: str, arguments: Mapping[str, Any]) -> Outcome:
-        """Decide a call, asking the user when the core says to. Hold `lock` around this,
-        the call itself and `observe`."""
+    async def begin(self, server: str, tool: str, arguments: Mapping[str, Any]) -> Outcome:
+        """Decide a call, after the calls ahead of it if it sends data, and ask the user when
+        the core says to."""
+        async with self._turn:
+            if self.sends(server, tool):
+                self._sends_waiting += 1
+                try:
+                    async with asyncio.timeout(self.call_timeout + BARRIER_MARGIN):
+                        await self._turn.wait_for(lambda: self._running == 0)
+                except TimeoutError as exc:
+                    return await self._decide(server, tool, arguments, failure=exc)
+                finally:
+                    self._sends_waiting -= 1
+                    self._turn.notify_all()
+            else:
+                await self._turn.wait_for(lambda: self._sends_waiting == 0)
+            outcome = await self._decide(server, tool, arguments)
+            if outcome.proceed:
+                self._running += 1
+            return outcome
+
+    async def finish(self, outcome: Outcome, content: str, is_error: bool) -> ResultDecision | None:
+        """Check what a call returned: what the agent gets back. None means it couldn't be
+        checked, so the agent mustn't get it, and the session now counts as tainted."""
+        async with self._turn:
+            try:
+                result = ToolResult(outcome.call.call_id, content, is_error, at=self.clock())
+                checked, self.session = engine.inspect_result(
+                    self.config, self.session, outcome.call, result
+                )
+                return checked
+            except Exception:
+                self.session = engine.unchecked_result(self.config, self.session, self.clock())
+                return None
+            finally:
+                self._running -= 1
+                self._turn.notify_all()
+
+    async def abandon(self, outcome: Outcome) -> None:
+        """End a call whose result will never come, because the agent's request was
+        cancelled. Shielded, so a second cancellation can't leave the barrier closed."""
+        await asyncio.shield(self._release())
+
+    async def _release(self) -> None:
+        async with self._turn:
+            self._running -= 1
+            self._turn.notify_all()
+
+    async def _decide(
+        self,
+        server: str,
+        tool: str,
+        arguments: Mapping[str, Any],
+        *,
+        failure: Exception | None = None,
+    ) -> Outcome:
         self._calls += 1
         session_id = self.session.session_id
         call = ToolCall(
@@ -123,7 +208,13 @@ class Guard:
             arguments=dict(arguments),
             at=self.clock(),
         )
-        decision, self.session = engine.inspect_call(self.config, self.session, call)
+        if failure is None:
+            try:
+                decision, self.session = engine.inspect_call(self.config, self.session, call)
+            except Exception as exc:
+                decision = engine.failed_decision(self.config, call, exc)
+        else:
+            decision = engine.failed_decision(self.config, call, failure)
         self._write(log_decision(self._last, call, decision, self._canaries))
         if decision.action == Action.ALLOW:
             return Outcome(call, decision, proceed=True)
@@ -147,12 +238,6 @@ class Guard:
         else:
             message = messages.declined(call)
         return Outcome(call, decision, proceed=False, message=message, answer=answer)
-
-    def observe(self, call: ToolCall, content: str, is_error: bool) -> ResultDecision:
-        """Check what a call returned: what the agent gets back. Hold `lock`."""
-        result = ToolResult(call.call_id, content, is_error, at=self.clock())
-        checked, self.session = engine.inspect_result(self.config, self.session, call, result)
-        return checked
 
     @property
     def _last(self) -> Record | None:

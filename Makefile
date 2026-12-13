@@ -11,7 +11,7 @@ endif
 # The data the models train and test on stays outside the project, which may sync to iCloud.
 DATA ?= $(HOME)/.cache/trustlayer/data
 
-.PHONY: install fmt lint test eval site check clean web-install web-test web-dev web data audit dataset train card challenger heldout scorecard
+.PHONY: install fmt lint test eval site check clean web-install web-test web-dev web data audit dataset train card challenger heldout scorecard bench
 
 install:  ## Create the environment and install the project plus dev tools
 	uv sync
@@ -70,6 +70,9 @@ heldout:  ## Test the injection classifier on text training never saw, in ml/rep
 
 scorecard:  ## Train the risk scorecard on the benchmark's calls, out of fold: src/trustlayer/models/scorecard.json and ml/reports/scorecard.md
 	uv run python -m ml.scorecard --scenarios scenarios --out ml/reports
+
+bench:  ## Time calls through the MCP gateway, end to end, in memory and through a child process
+	uv run python -m trustlayer.gateway.bench
 
 check: lint test eval site web-test web  ## Everything CI runs, in the same order
 

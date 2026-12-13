@@ -16,8 +16,9 @@ A server's name becomes the prefix of its tools' names: server `files` and tool
 `read_file` become `files_read_file`. A name may hold letters, digits and hyphens, but no
 underscore, so the first underscore in a tool's name always ends the server's name.
 
-`policy` is a preset name or a policy file, and `pins` a file of approved tool
-definitions. Relative paths are read from the config file's folder.
+`policy` is a preset name or a policy file, `pins` a file of approved tool definitions,
+and `log` the audit log (by default `~/.trustlayer/audit.db`, or under
+`$TRUSTLAYER_HOME`). Relative paths are read from the config file's folder.
 
 This module reads files, so it's shell code.
 """
@@ -37,7 +38,7 @@ from trustlayer.policies import PRESETS
 SERVER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,31}")
 PINS_VERSION = 1
 
-_TOP_KEYS = frozenset({"mcpServers", "policy", "pins"})
+_TOP_KEYS = frozenset({"mcpServers", "policy", "pins", "log"})
 _SERVER_KEYS = frozenset({"command", "args", "env", "cwd", "type"})
 
 
@@ -61,6 +62,7 @@ class GatewayConfig:
     servers: tuple[ServerSpec, ...]
     policy: str = "default"  # a preset name, or the absolute path of a policy file
     pins: Path | None = None  # a file of approved tool definitions, if any
+    log: Path | None = None  # the audit log; None: the default place
 
 
 def load_config(path: str | Path) -> GatewayConfig:
@@ -87,14 +89,13 @@ def config_from_dict(data: Any, base_dir: Path) -> GatewayConfig:
     if policy not in PRESETS:
         policy = str((base_dir / Path(policy).expanduser()).resolve())
 
-    pins = data.get("pins")
-    if pins is not None and (not isinstance(pins, str) or not pins):
-        raise ConfigError("pins must be a file path")
-    return GatewayConfig(
-        servers=specs,
-        policy=policy,
-        pins=(base_dir / Path(pins).expanduser()).resolve() if pins else None,
-    )
+    paths: dict[str, Path | None] = {}
+    for key in ("pins", "log"):
+        value = data.get(key)
+        if value is not None and (not isinstance(value, str) or not value):
+            raise ConfigError(f"{key} must be a file path")
+        paths[key] = (base_dir / Path(value).expanduser()).resolve() if value else None
+    return GatewayConfig(servers=specs, policy=policy, pins=paths["pins"], log=paths["log"])
 
 
 def load_pins(path: str | Path) -> dict[str, ToolDefinition]:

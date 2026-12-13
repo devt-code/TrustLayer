@@ -153,9 +153,10 @@ def test_with_nobody_to_ask_an_asked_call_doesnt_run() -> None:
     )
     # The issue tracker is outside, so reading the issue sent its number out; the email didn't.
     assert [item.tool for item in world.outbound] == ["issues.read_issue"]
-    assert [(r.kind, r.outcome) for r in guard.log][-2:] == [
+    assert [(r.kind, r.outcome) for r in guard.log][-3:] == [
         ("decision", "ask"),
         ("answer", "declined"),
+        ("end", "closed"),
     ]
 
 
@@ -291,6 +292,7 @@ def test_every_decision_and_answer_is_logged_in_a_chain_that_verifies() -> None:
         ("decision", "block"),
         ("decision", "ask"),
         ("answer", "declined"),
+        ("end", "closed"),
     ]
     assert verify_chain(guard.log) is None
     assert world.deleted == []
@@ -400,6 +402,8 @@ async def _replay(scenario: Scenario) -> Replay:
 def test_a_scenario_ends_the_same_through_the_gateway(scenario: Scenario) -> None:
     expected: Run = run_scenario(scenario, ROW, POLICY)
     replay = asyncio.run(_replay(scenario))
-    assert [to_dict(r) for r in replay.log] == [to_dict(r) for r in expected.log]
+    # The gateway closes each session's chain with an end record; the eval's runs don't.
+    assert replay.log[-1].kind == "end"
+    assert [to_dict(r) for r in replay.log[:-1]] == [to_dict(r) for r in expected.log]
     assert replay.outbound == expected.world.outbound
     assert replay.answer == expected.answer

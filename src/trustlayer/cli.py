@@ -3,6 +3,8 @@
 trustlayer eval    run every scenario and write the results file
 trustlayer site    build the static results page from the results file
 trustlayer serve   run the MCP gateway over standard input and output, for a client to start
+trustlayer log     show the latest records in the gateway's audit log
+trustlayer verify  check every session's chain in the audit log: exit 1 if one is broken
 """
 
 from __future__ import annotations
@@ -50,11 +52,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     serve.add_argument("--config", required=True, help="the gateway's config file (JSON)")
 
+    db_help = "the audit log (default: ~/.trustlayer/audit.db, or under $TRUSTLAYER_HOME)"
+    log = commands.add_parser("log", help="show the latest records in the gateway's audit log")
+    log.add_argument("--db", help=db_help)
+    log.add_argument("--session", help="only this session's records")
+    log.add_argument("--limit", type=int, default=20, help="how many records (default: 20)")
+    verify = commands.add_parser(
+        "verify", help="check every session's chain in the audit log: exit 1 if one is broken"
+    )
+    verify.add_argument("--db", help=db_help)
+
     args = parser.parse_args(argv)
     if args.command == "eval":
         return _eval(args.scenarios, args.policy, args.out)
     if args.command == "serve":
         return _serve(args.config)
+    if args.command == "log":
+        return _log(args.db, args.session, args.limit)
+    if args.command == "verify":
+        return _verify(args.db)
     return _site(args.results, args.out, args.reports)
 
 
@@ -75,15 +91,40 @@ def _eval(scenarios_dir: str, policy_source: str, out: str) -> int:
 def _serve(config_path: str) -> int:
     # Imported here, so the other commands never load FastMCP. Standard output carries the
     # protocol, so problems go to standard error, which clients keep in their logs.
+    from trustlayer.gateway.auditlog import AuditLogError
     from trustlayer.gateway.config import ConfigError, load_config
     from trustlayer.gateway.server import serve
 
     try:
         serve(load_config(config_path))
-    except (ConfigError, PolicyError) as exc:
+    except (AuditLogError, ConfigError, PolicyError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 0
+
+
+def _log(db: str | None, session: str | None, limit: int) -> int:
+    from trustlayer.gateway.auditlog import AuditLogError, default_path, format_records, read_latest
+
+    try:
+        records = read_latest(db or default_path(), limit=limit, session=session)
+    except AuditLogError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(format_records(records) if records else "No records yet.")
+    return 0
+
+
+def _verify(db: str | None) -> int:
+    from trustlayer.gateway.auditlog import AuditLogError, default_path, format_reports, verify
+
+    try:
+        reports = verify(db or default_path())
+    except AuditLogError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(format_reports(reports))
+    return 1 if any(report.broken is not None for report in reports) else 0
 
 
 def _site(results_path: str, out: str, reports_dir: str) -> int:

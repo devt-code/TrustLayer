@@ -24,7 +24,13 @@ When something fails (P7):
 - if a result can't be checked, the agent doesn't get it, and the session counts as
   tainted;
 - a server gets `call_timeout` seconds to answer a call, and a data-sending call waits no
-  longer than that, plus a margin, for the calls ahead of it. Past that it's blocked.
+  longer than that, plus a margin, for the calls ahead of it. Past that it's blocked;
+- a data-sending or destructive call runs only once its decision, and the user's answer
+  if there was a prompt, are written to the audit log on disk. If the disk refuses, the
+  call doesn't run. Reads always do; their records follow in the next batch.
+
+Without a store, as in the tests, the records stay in `log`, in memory. With one, they go
+to disk, and closing the guard writes the record that closes the session's chain.
 """
 
 from __future__ import annotations
@@ -48,7 +54,8 @@ from trustlayer.core.events import (
     ToolResult,
     ToolsDecision,
 )
-from trustlayer.core.records import Record, log_answer, log_decision, log_tools
+from trustlayer.core.records import Record, log_answer, log_decision, log_end, log_tools
+from trustlayer.gateway.auditlog import AuditLog
 
 # Every layer the gateway runs today. The judge comes later.
 LAYERS = frozenset({"pinning", "rules", "detectors", "taint", "classifier", "scorecard"})
@@ -96,6 +103,7 @@ class Guard:
         clock: Callable[[], float] = time.time,
         approver: Approver = no_approver,
         call_timeout: float = CALL_TIMEOUT,
+        store: AuditLog | None = None,
     ) -> None:
         self.config = config
         self.servers = frozenset(servers)
@@ -103,11 +111,14 @@ class Guard:
         self.clock = clock
         self.approver = approver
         self.call_timeout = call_timeout
-        self.log: list[Record] = []
+        self.store = store
+        self.log: list[Record] = []  # the records, when there's no store to write them to
+        self._last: Record | None = None  # the newest record: the next one links to it
         self._turn = asyncio.Condition()  # its lock covers the session and the log
         self._running = 0  # calls running, or whose results aren't checked yet
         self._sends_waiting = 0
         self._calls = 0
+        self._closed = False
 
     def split(self, name: str) -> tuple[str, str] | None:
         """The server and the tool behind a name the agent used, or None.
@@ -122,10 +133,17 @@ class Guard:
 
     def sends(self, server: str, tool: str) -> bool:
         """Whether a call can send data out, as the policy sees it. Unknown tools can."""
+        return "sends" in self._kinds(server, tool)
+
+    def risky(self, server: str, tool: str) -> bool:
+        """Whether a call can send data out or destroy it: its decision is logged first."""
+        return bool(self._kinds(server, tool) & {"sends", "destructive"})
+
+    def _kinds(self, server: str, tool: str) -> frozenset[str]:
         try:
-            return "sends" in self.config.policy.kinds_of(f"{server}.{tool}")
+            return frozenset(self.config.policy.kinds_of(f"{server}.{tool}"))
         except Exception:  # if it can't be told, assume the riskiest
-            return True
+            return frozenset({"reads_untrusted", "sends", "destructive"})
 
     @property
     def running(self) -> int:
@@ -135,12 +153,27 @@ class Guard:
         """Check a tool list against the pins: what the agent gets to see."""
         async with self._turn:
             listing, self.session = engine.inspect_tools(self.config, self.session, tools)
-            self._write(
-                log_tools(
-                    self._last, self.session.session_id, self.clock(), listing, self._canaries
-                )
+            record = log_tools(
+                self._last, self.session.session_id, self.clock(), listing, self._canaries
             )
+            self._write(record, urgent=False)
             return listing
+
+    async def close(self) -> None:
+        """Close the session: the end record closes its chain, and the store is closed.
+        Closing twice does nothing more."""
+        async with self._turn:
+            if self._closed:
+                return
+            self._closed = True
+            self._write(log_end(self._last, self.session.session_id, self.clock()), urgent=True)
+            if self.store is not None:
+                self.store.close()
+
+    def flush(self) -> None:
+        """Write the records waiting for the next batch. The gateway calls it every second."""
+        if self.store is not None and not self._closed:
+            self.store.flush()
 
     async def begin(self, server: str, tool: str, arguments: Mapping[str, Any]) -> Outcome:
         """Decide a call, after the calls ahead of it if it sends data, and ask the user when
@@ -215,11 +248,16 @@ class Guard:
                 decision = engine.failed_decision(self.config, call, exc)
         else:
             decision = engine.failed_decision(self.config, call, failure)
-        self._write(log_decision(self._last, call, decision, self._canaries))
-        if decision.action == Action.ALLOW:
-            return Outcome(call, decision, proceed=True)
+        risky = self.risky(server, tool)
+        logged = self._write(log_decision(self._last, call, decision, self._canaries), urgent=risky)
         if decision.action == Action.BLOCK:
             return Outcome(call, decision, proceed=False, message=decision.message)
+        if risky and not logged:  # P8: a risky call never runs without its record on disk
+            if decision.action == Action.ASK:  # nobody is asked; it counts as declined
+                self.session = engine.record_answer(self.config, self.session, call, approved=False)
+            return Outcome(call, decision, proceed=False, message=messages.unlogged(call))
+        if decision.action == Action.ALLOW:
+            return Outcome(call, decision, proceed=True)
 
         try:
             answer = await self.approver(call, decision)
@@ -230,7 +268,10 @@ class Guard:
         self.session = engine.record_answer(
             self.config, self.session, call, approved=approved, remember=remember
         )
-        self._write(log_answer(self._last, call, approved=approved, canaries=self._canaries))
+        answered = log_answer(self._last, call, approved=approved, canaries=self._canaries)
+        logged = self._write(answered, urgent=True)
+        if approved and not logged:
+            return Outcome(call, decision, proceed=False, message=messages.unlogged(call))
         if approved:
             return Outcome(call, decision, proceed=True, answer=answer)
         if answer is None:
@@ -240,12 +281,13 @@ class Guard:
         return Outcome(call, decision, proceed=False, message=message, answer=answer)
 
     @property
-    def _last(self) -> Record | None:
-        return self.log[-1] if self.log else None
-
-    @property
     def _canaries(self) -> tuple[str, ...]:
         return tuple(self.config.policy.canaries)
 
-    def _write(self, record: Record) -> None:
-        self.log.append(record)
+    def _write(self, record: Record, *, urgent: bool) -> bool:
+        """Add a record to the chain. False when the store couldn't write it to disk."""
+        self._last = record
+        if self.store is None:
+            self.log.append(record)
+            return True
+        return self.store.write(record, urgent=urgent)

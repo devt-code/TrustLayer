@@ -238,7 +238,8 @@ def test_when_the_core_fails_on_a_call_reads_go_ahead_and_sends_are_blocked(
     assert send.is_error
     assert as_text(send.content).startswith("TrustLayer blocked mail.send_email.")
     assert world.outbound == []
-    assert all("engine engine.check_failed" in record.reasons[0] for record in guard.log[1:])
+    decisions = [record for record in guard.log if record.kind == "decision"]
+    assert all("engine engine.check_failed" in record.reasons[0] for record in decisions)
 
 
 def test_a_result_nobody_could_check_is_held_back_and_taints_the_session(

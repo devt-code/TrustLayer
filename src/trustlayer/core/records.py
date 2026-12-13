@@ -2,17 +2,20 @@
 
 Every decision gets a record: the call, what was decided and why, and the call's arguments
 with every secret masked (a short preview and a hash, never the value). So does every
-answer the user gives to a prompt, and every check of a tool list.
+answer the user gives to a prompt, and every check of a tool list. When the gateway closes
+a session, an end record closes its chain.
 
 Each record holds the digest of the record before it, and its own digest covers everything
 in it, that link included. Change any field of any record and its digest stops matching.
-Delete or reorder records and the links break. `verify_chain` finds the first record that
-doesn't fit.
+Delete or reorder records and the links break. `find_break` finds the first record that
+doesn't fit, and says how.
 
 What a chain like this can't catch on its own: records cut off the end, or a whole log
-rewritten from scratch by someone who can also recompute every digest. Keeping the latest
-digest somewhere else closes both gaps. Writing records to SQLite and the `trustlayer
-verify` command come with the gateway; this module stays pure.
+rewritten from scratch by someone who can also recompute every digest. A missing end
+record hints at the first, unless whoever cut the records wrote a fresh one; keeping the
+latest digest somewhere else closes both gaps. The gateway stores records in SQLite
+(`trustlayer.gateway.auditlog`), and `trustlayer verify` checks them; this module stays
+pure.
 """
 
 from __future__ import annotations
@@ -33,7 +36,7 @@ MAX_TEXT = 4096  # characters kept per argument or reason
 @dataclass(frozen=True, slots=True)
 class Record:
     seq: int  # 0 for the first record of a log, then 1, 2, ...
-    kind: str  # decision, answer or tools
+    kind: str  # decision, answer, tools or end
     session_id: str
     call_id: str
     tool: str
@@ -104,15 +107,48 @@ def log_tools(
     )
 
 
-def verify_chain(records: Sequence[Record]) -> int | None:
-    """The index of the first record that doesn't fit the chain, or None if all of them do."""
+def log_end(previous: Record | None, session_id: str, at: float) -> Record:
+    """The record that closes a session's chain, when the gateway closes the session."""
+    return _seal(
+        previous,
+        kind="end",
+        session_id=session_id,
+        call_id="",
+        tool="",
+        at=at,
+        outcome="closed",
+        reasons=(),
+        arguments=(),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Break:
+    """Where a chain stops fitting, and how."""
+
+    index: int  # of the first record that doesn't fit
+    why: str  # "digest": its contents changed; "link": a record before it is missing,
+    # was replaced, or is out of order; "seq": its number is wrong
+
+
+def find_break(records: Sequence[Record]) -> Break | None:
+    """The first record that doesn't fit the chain, or None if all of them do."""
     link = GENESIS
     for index, record in enumerate(records):
-        fields = _fields(record)
-        if record.seq != index or record.previous != link or record.digest != _digest(fields):
-            return index
+        if record.digest != _digest(_fields(record)):
+            return Break(index, "digest")
+        if record.previous != link:
+            return Break(index, "link")
+        if record.seq != index:
+            return Break(index, "seq")
         link = record.digest
     return None
+
+
+def verify_chain(records: Sequence[Record]) -> int | None:
+    """The index of the first record that doesn't fit the chain, or None if all of them do."""
+    found = find_break(records)
+    return None if found is None else found.index
 
 
 def to_dict(record: Record) -> dict[str, Any]:

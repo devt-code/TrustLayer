@@ -26,7 +26,7 @@ from trustlayer.core import (
     to_dict,
     verify_chain,
 )
-from trustlayer.core.records import GENESIS, MAX_TEXT
+from trustlayer.core.records import GENESIS, MAX_TEXT, Break, _digest, _fields, find_break, log_end
 
 RANDOM = "9fK2xQ7vL1pZ8mW3tR6yB4nH"  # random-looking, so the masking treats it as a secret
 SEND = ToolCall(
@@ -119,6 +119,28 @@ def test_cutting_records_off_the_end_takes_a_digest_kept_elsewhere_to_catch() ->
     cut = log[:4]
     assert verify_chain(cut) is None, "a chain alone can't tell a cut log from a short one"
     assert cut[-1].digest != log[-1].digest, "the latest digest, kept somewhere else, can"
+
+
+def test_a_break_says_how_the_chain_was_broken() -> None:
+    log = _log(3)
+    assert find_break(log) is None
+    edited = [*log[:2], replace(log[2], outcome="approved"), *log[3:]]
+    assert find_break(edited) == Break(2, "digest")
+    assert find_break([*log[:2], *log[3:]]) == Break(2, "link")
+    first = replace(log[0], seq=1)  # a first record numbered 1, with a digest to match
+    assert find_break([replace(first, digest=_digest(_fields(first)))]) == Break(0, "seq")
+
+
+def test_an_end_record_closes_the_chain() -> None:
+    log = _log(2)
+    end = log_end(log[-1], "s1", 9.0)
+    assert (end.kind, end.outcome, end.seq, end.previous) == (
+        "end",
+        "closed",
+        len(log),
+        log[-1].digest,
+    )
+    assert verify_chain([*log, end]) is None
 
 
 def test_a_log_read_back_from_json_still_verifies() -> None:

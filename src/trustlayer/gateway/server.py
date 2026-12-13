@@ -16,7 +16,10 @@ as `<server>_<tool>`, and adds the guard as middleware:
 A server that doesn't answer within the guard's time limit, crashes or breaks the
 protocol gives the agent an error result, checked like any other. Upstream servers get a
 plain client: they can't ask the user anything, or ask the agent's model to write
-something, through TrustLayer. When the gateway stops, it closes them all.
+something, through TrustLayer.
+
+While the gateway runs, it writes the waiting batch of audit records every second. When
+it stops, it closes the session's chain and stops every server it started.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ from fastmcp.tools.base import Tool, ToolResult
 from trustlayer.core import messages
 from trustlayer.core.engine import Config
 from trustlayer.core.events import ToolDefinition
+from trustlayer.gateway.auditlog import FLUSH_SECONDS, AuditLog, default_path
 from trustlayer.gateway.config import ConfigError, GatewayConfig, ServerSpec, load_pins
 from trustlayer.gateway.guard import LAYERS, Guard, Outcome
 from trustlayer.models import load_injection, load_scorecard
@@ -131,15 +135,21 @@ def build_gateway(upstreams: Mapping[str, Any], guard: Guard) -> FastMCP:
     clients = [target for target in upstreams.values() if isinstance(target, Client)]
 
     @contextlib.asynccontextmanager
-    async def close_upstreams(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
+    async def lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
+        flusher = asyncio.create_task(_flush_every(FLUSH_SECONDS, guard))
         try:
             yield {}
-        finally:  # stop every child process the gateway started, whatever ended the session
+        finally:  # whatever ended the session: close its chain, then stop every child process
+            flusher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await flusher
+            with contextlib.suppress(Exception):
+                await guard.close()
             for client in clients:
                 with contextlib.suppress(Exception):
                     await client.close()
 
-    gateway = FastMCP(NAME, lifespan=close_upstreams)
+    gateway = FastMCP(NAME, lifespan=lifespan)
     for name, target in upstreams.items():
         gateway.mount(create_proxy(target), namespace=name)
     gateway.add_middleware(GuardMiddleware(guard))
@@ -156,7 +166,8 @@ def upstream_client(spec: ServerSpec) -> Client:
 
 
 def guard_for(config: GatewayConfig) -> Guard:
-    """A guard with every layer on, the configured policy and pins, and both models."""
+    """A guard with every layer on, the configured policy and pins, both models, and the
+    audit log on disk."""
     pins = load_pins(config.pins) if config.pins is not None else {}
     core = Config(
         policy=load_policy(config.policy),
@@ -165,7 +176,15 @@ def guard_for(config: GatewayConfig) -> Guard:
         classifier=load_injection(),
         scorecard=load_scorecard(),
     )
-    return Guard(core, servers=(spec.name for spec in config.servers))
+    store = AuditLog(config.log or default_path())
+    return Guard(core, servers=(spec.name for spec in config.servers), store=store)
+
+
+async def _flush_every(seconds: float, guard: Guard) -> None:
+    """Write the waiting batch of records every so often, so none waits long on disk."""
+    while True:
+        await asyncio.sleep(seconds)
+        guard.flush()
 
 
 def serve(config: GatewayConfig) -> None:

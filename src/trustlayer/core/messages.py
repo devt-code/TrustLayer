@@ -36,6 +36,14 @@ def declined(call: ToolCall) -> str:
     return f"The user declined {call.name}. {_DONT_WORK_AROUND}"
 
 
+def unlogged(call: ToolCall) -> str:
+    """For a data-sending or destructive call whose decision couldn't be written down."""
+    return (
+        f"TrustLayer blocked {call.name}: it couldn't write the decision to its audit log, and "
+        f"a call that sends or destroys data never runs unrecorded. {_DONT_WORK_AROUND}"
+    )
+
+
 def withheld(call: ToolCall) -> str:
     """For a result nobody could check: the agent doesn't get it."""
     return (

@@ -4,11 +4,12 @@ TrustLayer is an open-source security gateway for AI agents. It sits between an 
 
 It assumes the agent will sometimes be fooled by a prompt injection. Its main job is making sure a fooled agent can't send data out or do damage.
 
-**Status: deterministic defenses done; classic ML detectors are next.** All four deterministic layers are in, each as its own row in the results:
+**Status: deterministic defenses and classic ML done; the MCP gateway is next.** Every layer so far adds its own row to the results:
 - **Rules**: a YAML policy that protects secret files, blocks known request-catching services and asks before destructive actions.
 - **Pinning**: the agent sees each tool as the user approved it. A tool whose definition changes is blocked until it's approved again, and a new tool whose description gives the agent orders is held back.
 - **Detectors**: they read the data itself, catching secrets, random-looking tokens and personal data on the way out, even when encoded. They also label tool results and clean hidden text out of them.
 - **Taint, provenance and session rules**: once the session has read text a stranger can write, anything it sends needs approval. Private text is fingerprinted, so a copy of it on the way out needs approval too, even encoded or sent in pieces. Data the user refused stays refused, and a session that keeps getting refused can't send at all.
+- **Classic ML**: two small models that can only make a decision stricter. An injection classifier labels every tool result, and a likely injection in a file the session trusted taints it. A risk scorecard weighs every signal about a data-sending call and asks about the riskiest. A LightGBM challenger was tried and didn't earn its place.
 
 The eight promises in the [threat model](docs/PLAN.md#3-threat-model) (P1–P8) are tests that run in CI, and the results page is only published when all of them pass. Every decision also becomes an audit record with every secret masked, and the records are chained by hashes so that a changed, deleted or reordered record shows. The eval checks every chain. Storing the log comes with the gateway.
 
@@ -30,6 +31,8 @@ make site    # build the results page into _site/
 ```
 
 On macOS, if the project folder is inside an iCloud-synced Documents folder, run `make install` instead of `uv sync`. iCloud marks dot-folders such as `.venv` as hidden, and Python 3.12 ignores hidden `.pth` files, which breaks the editable install. In that case the Makefile keeps the environment in `~/.venvs/trustlayer`.
+
+The trained models are committed, so the eval trains nothing. [ml/README.md](ml/README.md) explains how to fetch the data and rebuild them.
 
 The replay viewer (`web/`) needs [Node.js](https://nodejs.org/) 22.18 or later. See [web/README.md](web/README.md).
 
@@ -57,6 +60,8 @@ src/trustlayer/policies/   policy presets, and loading policy files
 src/trustlayer/testrange/  fake tools with canary secrets, the leak referee, the benchmark's policy
 src/trustlayer/sim/        scenario loader, worst-case agent, runner, scoring
 src/trustlayer/eval/       metrics, the results file, the static results page
+src/trustlayer/models/     the trained models: the injection classifier and the risk scorecard
+ml/                        data audit, dataset builder, training, held-out tests, model cards
 web/                       the replay viewer (React, Vite and TypeScript)
 scenarios/                 attack and normal scenarios
 spikes/                    throwaway experiments

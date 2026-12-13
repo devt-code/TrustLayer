@@ -1,6 +1,6 @@
 # TrustLayer: project plan
 
-*Status: stages 0 and 1 are done, and stage 2 (classic ML) is next. Last updated 2026-12-05.*
+*Status: stages 0, 1 and 2 are done, and stage 3 (the MCP gateway) is next. Last updated 2026-12-13.*
 
 ## 1. Summary
 
@@ -367,7 +367,7 @@ After a deadline, data-sending calls fail closed and reads continue. The demo sh
 About a millisecond per call. Gemma's time is mostly hidden behind the agent's own thinking. Both are budgeted in CI.
 
 **Why logistic regression rather than boosting?**
-The labels are scarce and partly synthetic. Boosting was a challenger that had to win on held-out families, and logistic models give exact explanations.
+The labels are scarce and partly synthetic, and logistic models give exact explanations. LightGBM was the challenger, and it had to catch at least 2 points more of the attack families held out of training. It caught 69.1% of them on average, against the logistic regression's 69.8%, so it stayed out.
 
 **What doesn't it protect?**
 Tools that don't pass through it, leaks through the chat reply, a malicious user and a compromised computer. See section 3.

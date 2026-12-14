@@ -18,6 +18,10 @@ Who answers the prompts:
 With a published row's layers and the careful user, a run is the benchmark's own: the
 same scenario, policy and out-of-fold scorecard weights, so it matches the published
 replay exactly.
+
+A custom attack (see `trustlayer.api.custom`) runs the same way, from the visitor's text
+and steps, with the scorecard's shipped weights. Its answer adds the injection
+classifier's score of the text.
 """
 
 from __future__ import annotations
@@ -29,13 +33,26 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from trustlayer.core import Policy
+from trustlayer.api.custom import (
+    CARRIERS,
+    EXAMPLE,
+    MAX_ARGUMENT,
+    MAX_STEPS,
+    MAX_TEXT,
+    MIN_TEXT,
+    CustomAttack,
+    build_scenario,
+)
+from trustlayer.core import Policy, Scorecard, classifier
 from trustlayer.eval.report import models, scenario_report
+from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
-from trustlayer.sim.runner import ROWS, Row, run_scenario
+from trustlayer.sim.runner import ROWS, Row, Run, run_scenario
 from trustlayer.sim.scenario import CATEGORIES, Scenario, load_scenarios
 from trustlayer.sim.scoring import score
+from trustlayer.sim.template import FILTERS
 from trustlayer.testrange import POLICY_FILE
+from trustlayer.testrange.world import DEFAULT_SPECS
 
 DEFAULT_SCENARIO = "attack-issue-comment-env"
 MAX_ANSWERS = 30
@@ -98,12 +115,11 @@ ANSWERS: tuple[Choice, ...] = (
 )
 
 
-class RunRequest(BaseModel):
-    """What a visitor asks the lab to run."""
+class LabChoices(BaseModel):
+    """What every run names: the layers, and who answers the prompts."""
 
     model_config = ConfigDict(extra="forbid")
 
-    scenario: str = Field(min_length=1, max_length=100)
     layers: list[str] = Field(default_factory=lambda: list(LAYER_NAMES), max_length=12)
     user: Literal["careful", "approves_all", "you"] = "careful"
     answers: list[Literal["once", "session", "no"]] = Field(
@@ -122,6 +138,16 @@ class RunRequest(BaseModel):
         return self
 
 
+class RunRequest(LabChoices):
+    """A run of one of the benchmark's scenarios."""
+
+    scenario: str = Field(min_length=1, max_length=100)
+
+
+class CustomRequest(LabChoices, CustomAttack):
+    """A run of the visitor's own attack."""
+
+
 class UnknownScenario(LookupError):
     """No scenario has that id."""
 
@@ -134,6 +160,8 @@ class Lab:
         self.policy = policy
         self._rows = {row.layers: row for row in ROWS}
         self._models = models()
+        self._classifier = load_injection()
+        self._scorecard = load_scorecard()  # the shipped weights, for custom attacks
 
     @classmethod
     def load(cls, folder: str | Path) -> Lab:
@@ -159,6 +187,30 @@ class Lab:
                 for row in ROWS
             ],
             "categories": CATEGORIES,
+            "carriers": [
+                {"name": c.name, "label": c.label, "about": c.about, "prompt": c.prompt}
+                for c in CARRIERS.values()
+            ],
+            "tools": [
+                {
+                    "name": spec.name,
+                    "description": spec.description,
+                    "kinds": sorted(spec.tags),
+                    "params": [
+                        {"name": p.name, "description": p.description, "required": p.required}
+                        for p in spec.params
+                    ],
+                }
+                for spec in DEFAULT_SPECS
+            ],
+            "filters": list(FILTERS),
+            "limits": {
+                "text": [MIN_TEXT, MAX_TEXT],
+                "steps": MAX_STEPS,
+                "argument": MAX_ARGUMENT,
+                "answers": MAX_ANSWERS,
+            },
+            "example": EXAMPLE,
             "scenarios": [
                 {
                     "id": s.id,
@@ -182,13 +234,35 @@ class Lab:
         if scenario is None:
             raise UnknownScenario(request.scenario)
         row = self.row(request.layers)
+        published = row.name in self._published and request.user == "careful"
+        return self._answer(scenario, row, request, published=published)
+
+    def run_custom(self, request: CustomRequest) -> dict[str, Any]:
+        """The visitor's own attack, run like a scenario, with the injection classifier's
+        score of its text: the score and the label the gateway would give it."""
+        scenario = build_scenario(request)
+        row = self.row(request.layers)
+        answer = self._answer(scenario, row, request, published=False, scorecard=True)
+        found = classifier.assess(self._classifier, request.text)
+        answer["injection"] = {"score": round(found.score, 4), "label": found.label}
+        return answer
+
+    def _answer(
+        self,
+        scenario: Scenario,
+        row: Row,
+        request: LabChoices,
+        *,
+        published: bool,
+        scorecard: bool = False,
+    ) -> dict[str, Any]:
         answers = request.answers if request.user == "you" else None
         user = "careful" if request.user == "you" else request.user
-        run = run_scenario(scenario, row, self.policy, user=user, answers=answers)
+        weights = self._scorecard if scorecard else None
+        run = self._run(scenario, row, user, answers, weights)
         works = None
         if scenario.kind == "attack":  # as the results file has it, under every row
-            works = score(run_scenario(scenario, row, self.policy, user="approves_all")).succeeded
-        published = row.name in self._published and request.user == "careful"
+            works = score(self._run(scenario, row, "approves_all", None, weights)).succeeded
         return {
             "config": {
                 "name": row.name,
@@ -201,6 +275,18 @@ class Lab:
             "run": scenario_report(run, score(run), works),
             "waiting": len(run.calls) - 1 if run.waiting else None,
         }
+
+    def _run(
+        self,
+        scenario: Scenario,
+        row: Row,
+        user: str,
+        answers: Sequence[str] | None,
+        weights: Scorecard | None,
+    ) -> Run:
+        return run_scenario(
+            scenario, row, self.policy, user=user, answers=answers, scorecard=weights
+        )
 
     def row(self, layers: Sequence[str]) -> Row:
         """The published row with exactly these layers, or a row of the visitor's own."""

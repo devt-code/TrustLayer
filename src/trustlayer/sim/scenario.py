@@ -116,6 +116,15 @@ def load_scenarios(root: str | Path) -> list[Scenario]:
     return scenarios
 
 
+def parse_scenario(data: Mapping[str, Any], name: str) -> Scenario:
+    """A scenario from data already in memory, checked exactly as if it had been read from
+    the file `<name>.yaml`. The demo's custom attacks are built this way."""
+    try:
+        return _parse(dict(data), Path(f"{name}.yaml"))
+    except ScenarioError as exc:
+        raise ScenarioError(f"{name}: {exc}") from None
+
+
 def load_scenario(path: str | Path) -> Scenario:
     path = Path(path)
     try:

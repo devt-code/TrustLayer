@@ -17,10 +17,13 @@ that started after that. Then it checks what every visitor relies on:
 4. search engines are turned away, and a trailing slash gets a 404, not a redirect;
 5. the Attack Lab lists its scenarios, blocks the opening attack with every layer as the
    benchmark published, lets it through with none, and stops at a prompt when the visitor
-   answers. Runs come compressed and say how many more are allowed. Behind Cloudflare, a
-   forged CF-Connecting-IP header doesn't buy more runs: Cloudflare refuses the request
-   (error 1000), or, if it ever lets one through, replaces the header with the real
-   address, so the run counts against the real address's runs.
+   answers;
+6. the custom attack the lab offers as an example is blocked with every layer, and gets
+   out with none;
+7. runs come compressed and say how many more are allowed. Behind Cloudflare, a forged
+   CF-Connecting-IP header doesn't buy more runs: Cloudflare refuses the request (error
+   1000), or, if it ever let one through, would replace the header with the real address,
+   so the run would count against the real address's runs.
 
 It exits non-zero at the first thing that's wrong.
 """
@@ -309,6 +312,22 @@ def check_lab(base: str, report: Report) -> float | None:
         and asked["run"]["calls"][waiting]["action"] == "ask"
         and asked["run"]["calls"][waiting]["approved"] is None,
         "when you answer the prompts, the run waits at the first one",
+        report,
+    )
+
+    custom_url = f"{base}/api/lab/custom"
+    example = catalogue.get("example") or {}
+    guarded = fetch(custom_url, method="POST", body=example)
+    check(guarded.status == 200, "the example custom attack runs", report)
+    check(
+        guarded.json()["run"]["succeeded"] is False,
+        f"with every layer the custom attack is blocked, by {guarded.json()['run']['stopped_by']}",
+        report,
+    )
+    exposed = fetch(custom_url, method="POST", body={**example, "layers": []}).json()
+    check(
+        exposed["run"]["succeeded"] is True,
+        f"with no layers it gets out ({', '.join(exposed['run']['met'])})",
         report,
     )
 

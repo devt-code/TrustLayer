@@ -97,3 +97,5 @@ _FILTERS: dict[str, Callable[[str, list[str]], str]] = {
     "url": _url,
     "slice": _slice,
 }
+
+FILTERS: tuple[str, ...] = tuple(_FILTERS)  # the filters' names, for the demo's form

@@ -3,6 +3,7 @@
 - `GET /healthz`: whether the service is up, what it runs, and today's traffic budget.
 - `GET /api/lab/scenarios`: what the lab can run (see `trustlayer.api.lab`).
 - `POST /api/lab/run`: one run, in the results file's shape.
+- `POST /api/lab/custom`: one run of the visitor's own attack (see `trustlayer.api.custom`).
 
 Runs are limited per visitor and for everyone, and the day's traffic has a budget (see
 `trustlayer.api.limits`). Answers over 1 KB are compressed when the client accepts gzip,
@@ -46,8 +47,9 @@ from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from trustlayer import __version__
-from trustlayer.api.lab import Lab, RunRequest, UnknownScenario
+from trustlayer.api.lab import CustomRequest, Lab, RunRequest, UnknownScenario
 from trustlayer.api.limits import CountBytes, DailyBudget, Limiter, client_address
+from trustlayer.sim.scenario import ScenarioError
 
 SERVICE = "trustlayer-demo"
 SITE = "https://devt-code.github.io/TrustLayer/"
@@ -177,6 +179,27 @@ def create_app(
         current = _the_lab(app)
         if body.scenario not in current.scenarios:
             raise HTTPException(404, f"There's no scenario called {body.scenario!r}.")
+        headers = allow_a_run(request)
+        try:
+            result = await run_in_threadpool(current.run, body)
+        except UnknownScenario:  # checked above; kept so a race can't become a 500
+            raise HTTPException(404, f"There's no scenario called {body.scenario!r}.") from None
+        return JSONResponse(result, headers=headers)
+
+    @app.post("/api/lab/custom")
+    async def lab_custom(body: CustomRequest, request: Request) -> JSONResponse:
+        """One run of the visitor's own attack, under the layers and the user it names."""
+        current = _the_lab(app)
+        headers = allow_a_run(request)
+        try:
+            result = await run_in_threadpool(current.run_custom, body)
+        except ScenarioError as exc:  # the form's checks catch nearly everything first
+            raise HTTPException(422, str(exc), headers) from None
+        return JSONResponse(result, headers=headers)
+
+    def allow_a_run(request: Request) -> dict[str, str]:
+        """The day's budget and the visitor's limits, for one run: the headers that say how
+        many runs are left, or a 503 or a 429 that says when to try again."""
         if budget.exhausted():
             raise HTTPException(
                 503,
@@ -194,11 +217,7 @@ def create_app(
             raise HTTPException(
                 429, f"That's a lot of runs. Try again in {verdict.retry_after} s.", headers
             )
-        try:
-            result = await run_in_threadpool(current.run, body)
-        except UnknownScenario:  # checked above; kept so a race can't become a 500
-            raise HTTPException(404, f"There's no scenario called {body.scenario!r}.") from None
-        return JSONResponse(result, headers=headers)
+        return headers
 
     @app.get("/")
     async def about() -> dict[str, str]:

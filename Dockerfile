@@ -24,6 +24,8 @@ ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app
+# The benchmark's scenarios, for the Attack Lab. The package doesn't hold them.
+COPY scenarios ./scenarios
 USER trustlayer
 EXPOSE 10000
 # The command reads the port from PORT, which Render sets (10000 unless told otherwise).

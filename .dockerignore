@@ -6,6 +6,7 @@
 !README.md
 !LICENSE
 !src
+!scenarios
 **/__pycache__
 **/*.pyc
 **/.DS_Store

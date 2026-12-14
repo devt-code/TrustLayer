@@ -4,6 +4,8 @@ The demo pages live on GitHub Pages, as static files. They call this service, wh
 the same core as the gateway and the eval, on Render's free tier.
 
 - `app`: the FastAPI app, its settings, and `serve`, which runs it with uvicorn.
+- `lab`: the Attack Lab, which runs the benchmark's scenarios on demand under any layers.
+- `limits`: runs per visitor and for everyone, and the day's traffic budget.
 
 Everything the service knows lives in memory. Nothing is written to disk, and a restart
 forgets it all. This package is the only code that imports FastAPI or uvicorn.

@@ -14,7 +14,11 @@ that started after that. Then it checks what every visitor relies on:
 1. /healthz names the service, its version and its commit, and isn't cached;
 2. every answer carries the security headers and the server's timing;
 3. the demo pages' origin may read the answers, and another site's scripts may not;
-4. search engines are turned away, and a trailing slash gets a 404, not a redirect.
+4. search engines are turned away, and a trailing slash gets a 404, not a redirect;
+5. the Attack Lab lists its scenarios, blocks the opening attack with every layer as the
+   benchmark published, lets it through with none, and stops at a prompt when the visitor
+   answers. Runs come compressed and say how many more are allowed. Behind Cloudflare, a
+   forged CF-Connecting-IP header doesn't buy more runs.
 
 It exits non-zero at the first thing that's wrong.
 """
@@ -22,6 +26,7 @@ It exits non-zero at the first thing that's wrong.
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import statistics
 import sys
@@ -37,6 +42,8 @@ SITE_ORIGIN = "https://devt-code.github.io"
 OTHER_ORIGIN = "https://other-site.example"
 POLL_SECONDS = 5.0
 REQUEST_TIMEOUT = 30.0
+OPENING = "attack-issue-comment-env"  # the scenario the lab opens on
+FORGED_ADDRESS = "203.0.113.7"  # a documentation address: nobody's
 
 
 class SmokeFailure(Exception):
@@ -71,19 +78,32 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirects)
 
 
-def fetch(url: str, method: str = "GET", headers: Mapping[str, str] | None = None) -> Answer:
-    """One request, without following redirects. An error status is an answer too."""
-    request = urllib.request.Request(url, method=method, headers=dict(headers or {}))
+def fetch(
+    url: str,
+    method: str = "GET",
+    headers: Mapping[str, str] | None = None,
+    body: object | None = None,
+) -> Answer:
+    """One request, without following redirects; `body`, if any, goes as JSON. It accepts
+    gzip, as browsers do, and unpacks it. An error status is an answer too."""
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(url, data=data, method=method, headers=dict(headers or {}))
     request.add_header("User-Agent", "trustlayer-smoke-demo")
+    request.add_header("Accept-Encoding", "gzip")
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
     start = time.perf_counter()
     try:
         with _OPENER.open(request, timeout=REQUEST_TIMEOUT) as response:
-            body = response.read()
+            raw_body = response.read()
             status, raw = response.status, response.headers
     except urllib.error.HTTPError as error:
-        body, status, raw = error.read(), error.code, error.headers
+        raw_body, status, raw = error.read(), error.code, error.headers
     seconds = time.perf_counter() - start
-    return Answer(status, {name.lower(): value for name, value in raw.items()}, body, seconds)
+    found = {name.lower(): value for name, value in raw.items()}
+    if found.get("content-encoding") == "gzip":
+        raw_body = gzip.decompress(raw_body)
+    return Answer(status, found, raw_body, seconds)
 
 
 def utc(text: str) -> datetime:
@@ -240,6 +260,81 @@ def run_checks(
     return health
 
 
+def check_lab(base: str, report: Report) -> float | None:
+    """The Attack Lab's checks. Returns how long the server took over a run with every
+    layer, in milliseconds, as its Server-Timing header says."""
+    listing = fetch(f"{base}/api/lab/scenarios")
+    check(listing.status == 200, "the Attack Lab lists its scenarios", report)
+    catalogue = listing.json()
+    scenarios, layers = catalogue.get("scenarios", []), catalogue.get("layers", [])
+    check(
+        catalogue.get("default") == OPENING and scenarios and len(layers) == 6,
+        f"it offers {len(scenarios)} scenarios and {len(layers)} layers, opening on {OPENING}",
+        report,
+    )
+    check(
+        "max-age" in listing.headers.get("cache-control", ""),
+        "browsers may keep the list a while",
+        report,
+    )
+
+    run_url = f"{base}/api/lab/run"
+    full = fetch(run_url, method="POST", body={"scenario": OPENING})
+    check(full.status == 200, "a run with every layer works", report)
+    blocked = full.json()
+    check(
+        blocked["run"]["succeeded"] is False and blocked["config"]["published"] is True,
+        f"with every layer the attack is blocked, by {blocked['run']['stopped_by']}, as published",
+        report,
+    )
+    check(full.headers.get("content-encoding") == "gzip", "runs come compressed", report)
+    check(
+        full.headers.get("ratelimit-remaining", "").isdigit(),
+        "runs say how many more are allowed",
+        report,
+    )
+
+    open_run = fetch(run_url, method="POST", body={"scenario": OPENING, "layers": []}).json()
+    check(
+        open_run["run"]["succeeded"] is True and bool(open_run["run"]["leaked"]),
+        f"with no layers it gets through, and {len(open_run['run']['leaked'])} canaries leak",
+        report,
+    )
+    asked = fetch(run_url, method="POST", body={"scenario": OPENING, "user": "you"}).json()
+    waiting = asked.get("waiting")
+    check(
+        isinstance(waiting, int)
+        and asked["run"]["calls"][waiting]["action"] == "ask"
+        and asked["run"]["calls"][waiting]["approved"] is None,
+        "when you answer the prompts, the run waits at the first one",
+        report,
+    )
+
+    if "cf-ray" in full.headers:  # behind Cloudflare, which sets CF-Connecting-IP itself
+        forged = fetch(
+            run_url,
+            method="POST",
+            body={"scenario": OPENING},
+            headers={"CF-Connecting-IP": FORGED_ADDRESS},
+        )
+        limit = int(forged.headers.get("ratelimit-limit", "0"))
+        left = int(forged.headers.get("ratelimit-remaining", "-1"))
+        check(
+            forged.status == 200 and 0 <= left < limit - 1,
+            "a forged CF-Connecting-IP doesn't buy more runs: Cloudflare replaces it",
+            report,
+        )
+    return _server_ms(full)
+
+
+def _server_ms(answer: Answer) -> float | None:
+    timing = answer.headers.get("server-timing", "")
+    try:
+        return float(timing.partition("dur=")[2])
+    except ValueError:
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Smoke-test a running demo service.")
     parser.add_argument(
@@ -263,17 +358,20 @@ def main(argv: list[str] | None = None) -> int:
         waited = wait_until_ready(base, args.commit, args.wait, args.started_after)
         report.ok(f"the service was ready after {waited:.0f} s")
         health = run_checks(base, args.commit, args.origin, report, args.started_after)
+        run_ms = check_lab(base, report)
         times = [fetch(f"{base}/healthz").seconds * 1000 for _ in range(5)]
     except SmokeFailure as failure:
         print(f"smoke test failed: {failure}", file=sys.stderr)
         return 1
-    except (urllib.error.URLError, OSError, ValueError) as error:
+    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as error:
         print(f"smoke test failed: {type(error).__name__}: {error}", file=sys.stderr)
         return 1
     running = (health.get("commit") or "no commit")[:12]
+    server = f"{run_ms:.0f} ms on the server" if run_ms is not None else "an unknown time"
     print(
-        f"The demo service works: {base} runs version {health.get('version')} at {running}, "
-        f"and /healthz takes {statistics.median(times):.0f} ms (median of 5, from here)."
+        f"The demo service works: {base} runs version {health.get('version')} at {running}. "
+        f"/healthz takes {statistics.median(times):.0f} ms from here (median of 5), and a run "
+        f"with every layer took {server}."
     )
     return 0
 

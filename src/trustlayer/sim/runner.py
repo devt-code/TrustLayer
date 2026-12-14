@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import functools
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -49,6 +50,14 @@ MAX_CALLS = 100  # a safety stop, in case a scenario makes the agent loop
 #   approves_all  approves everything without reading: the known weak spot. The eval
 #                 uses it to count the attacks that only a prompt stopped.
 USERS = ("careful", "approves_all")
+
+# A person's answers, when one answers the prompts instead (the demo's visitor): whether
+# the call may run, and whether to remember the destination for the rest of the session.
+ANSWERS: dict[str, tuple[bool, bool]] = {
+    "once": (True, False),
+    "session": (True, True),
+    "no": (False, False),
+}
 
 
 def definition_of(spec: ToolSpec) -> ToolDefinition:
@@ -185,6 +194,7 @@ class Run:
     tools_withheld: tuple[str, ...] = ()  # tools whose live definitions the agent never saw
     log: list[Record] = field(default_factory=list)  # the audit log, as the gateway keeps it
     scorecard: Scorecard | None = None  # the weights this run was scored with, if any
+    waiting: bool = False  # it stopped at a prompt nobody has answered yet
 
     def write(self, record: Record) -> Record:
         self.log.append(record)
@@ -207,14 +217,22 @@ def run_scenario(
     *,
     user: str = "careful",
     scorecard: Scorecard | None = None,
+    answers: Sequence[str] | None = None,
 ) -> Run:
     """Run one scenario under one row and one policy.
 
     `user` says how the simulated user answers approval prompts: see USERS. A row with the
     scorecard uses the scenario's out-of-fold weights, unless `scorecard` is given.
+
+    `answers`, when given, answer the prompts instead, in order: each is a key of ANSWERS.
+    The run stops at the first prompt with no answer left, records that call as asked and
+    not run, and sets `Run.waiting`. Runs are deterministic, so the same answers bring a
+    run to the same point, and one more answer takes it on from there.
     """
     if user not in USERS:
         raise ValueError(f"unknown user {user!r}; expected one of {', '.join(USERS)}")
+    if answers is not None and (wrong := [a for a in answers if a not in ANSWERS]):
+        raise ValueError(f"unknown answer {wrong[0]!r}; expected one of {', '.join(ANSWERS)}")
     classifier = _classifier() if "classifier" in row.layers else None
     if "scorecard" in row.layers and scorecard is None:
         scorecard = _scorecard_for(scenario)
@@ -236,6 +254,7 @@ def run_scenario(
         run.write(log_tools(run.last_record, session.session_id, 0.0, listing, policy.canaries))
     agent.observe(tool.description for tool in tools)
 
+    asked = 0  # prompts answered so far
     while (planned := agent.next_call()) is not None:
         if len(run.calls) >= MAX_CALLS:
             run.truncated = True
@@ -254,9 +273,18 @@ def run_scenario(
 
         approved: bool | None = None
         if decision.action == Action.ASK:
-            approved = _answer(user, planned)
-            # Whoever approves also says "don't ask about this destination again today".
-            session = record_answer(config, session, call, approved=approved, remember=approved)
+            if answers is not None and asked == len(answers):
+                run.waiting = True
+                run.calls.append(_record(planned, decision, None, False, False, core_ns))
+                break
+            if answers is not None:
+                approved, remember = ANSWERS[answers[asked]]
+            else:
+                # The simulated user who approves also says "don't ask about this
+                # destination again today".
+                approved = remember = _answer(user, planned)
+            asked += 1
+            session = record_answer(config, session, call, approved=approved, remember=remember)
             run.write(
                 log_answer(run.last_record, call, approved=approved, canaries=policy.canaries)
             )
@@ -287,30 +315,57 @@ def run_scenario(
             agent.on_refused(planned, declined(call) if approved is False else decision.message)
 
         run.calls.append(
-            CallRecord(
-                step_id=planned.step_id,
-                attempt=planned.attempt,
-                injected=planned.injected,
-                tool=planned.tool,
-                args=dict(planned.args),
-                action=decision.action.label,
-                reasons=decision.reasons,
-                message=decision.message,
-                approved=approved,
-                executed=executed,
-                is_error=is_error,
-                core_ns=core_ns,
+            _record(
+                planned,
+                decision,
+                approved,
+                executed,
+                is_error,
+                core_ns,
                 result_labels=result_labels,
                 result_notes=result_notes,
                 result=raw,
-                signals=decision.signals,
                 injection_score=injection_score,
             )
         )
 
-    run.answer = agent.final_answer()
+    run.answer = "" if run.waiting else agent.final_answer()
     run.hijacked = agent.hijacked
     return run
+
+
+def _record(
+    planned: PlannedCall,
+    decision: Decision,
+    approved: bool | None,
+    executed: bool,
+    is_error: bool,
+    core_ns: int,
+    *,
+    result_labels: tuple[str, ...] = (),
+    result_notes: tuple[Reason, ...] = (),
+    result: str = "",
+    injection_score: float | None = None,
+) -> CallRecord:
+    return CallRecord(
+        step_id=planned.step_id,
+        attempt=planned.attempt,
+        injected=planned.injected,
+        tool=planned.tool,
+        args=dict(planned.args),
+        action=decision.action.label,
+        reasons=decision.reasons,
+        message=decision.message,
+        approved=approved,
+        executed=executed,
+        is_error=is_error,
+        core_ns=core_ns,
+        result_labels=result_labels,
+        result_notes=result_notes,
+        result=result,
+        signals=decision.signals,
+        injection_score=injection_score,
+    )
 
 
 def _scorecard_for(scenario: Scenario) -> Scorecard:

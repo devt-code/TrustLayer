@@ -28,11 +28,13 @@ from fastapi.testclient import TestClient
 
 from trustlayer import __version__
 from trustlayer.api import Settings, create_app, default_port, mask_path
-from trustlayer.api.app import MAX_BODY, SITE_ORIGIN
+from trustlayer.api.app import DAILY_BYTES, MAX_BODY, SITE_ORIGIN
+from trustlayer.api.lab import Lab
 from trustlayer.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 OTHER = "https://other-site.example"
+LAB = Lab.load(ROOT / "scenarios")  # loaded once, for every app these tests make
 
 
 class Clock:
@@ -44,7 +46,8 @@ class Clock:
 
 
 def client(settings: Settings | None = None, clock: Clock | None = None) -> TestClient:
-    app = create_app(settings or Settings(commit="0123456789abcdef"), clock=clock or Clock())
+    settings = settings or Settings(commit="0123456789abcdef")
+    app = create_app(settings, clock=clock or Clock(), lab=LAB)
     return TestClient(app, follow_redirects=False)
 
 
@@ -64,6 +67,8 @@ def test_healthz_says_what_runs_and_since_when() -> None:
         "commit": "0123456789abcdef",
         "started": "2025-12-06T05:46:40Z",
         "uptime_s": 42.0,
+        "scenarios": 65,
+        "traffic_today": {"used": 0, "limit": DAILY_BYTES},
     }
 
 
@@ -149,7 +154,7 @@ def test_the_demo_pages_may_read_the_answers_and_other_sites_may_not() -> None:
 
 
 def test_a_body_over_the_limit_is_refused() -> None:
-    app = create_app(Settings())
+    app = create_app(Settings(), lab=LAB)
 
     @app.post("/echo")
     async def echo(body: dict[str, Any]) -> dict[str, int]:
@@ -282,9 +287,8 @@ def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_comm
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     port = _free_port()
-    config = uvicorn.Config(
-        create_app(Settings(commit="feedface")), host="127.0.0.1", port=port, log_level="warning"
-    )
+    settings = Settings(commit="feedface", scenarios=str(ROOT / "scenarios"))
+    config = uvicorn.Config(create_app(settings), host="127.0.0.1", port=port, log_level="warning")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -390,6 +394,9 @@ def test_the_image_holds_the_runtime_dependencies_only_and_runs_as_a_plain_user(
     assert syncs and all("--locked" in s and "--no-default-groups" in s for s in syncs)
     assert re.search(r"^USER (?!root)\w+$", dockerfile, flags=re.MULTILINE)
     assert dockerfile.rstrip().endswith('CMD ["trustlayer", "demo", "--host", "0.0.0.0"]')
+    # The Attack Lab reads the benchmark's scenarios from /app/scenarios, its working folder.
+    assert re.search(r"^WORKDIR /app$", dockerfile, flags=re.MULTILINE)
+    assert re.search(r"^COPY scenarios \./scenarios$", dockerfile, flags=re.MULTILINE)
     groups = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert "fastapi" not in str(groups["dependency-groups"]), "a runtime dependency, not a group"
 
@@ -401,7 +408,9 @@ def test_the_build_gets_only_the_files_the_image_needs() -> None:
         if line.strip() and not line.startswith("#")
     ]
     assert lines[0] == "*"
-    assert {"!pyproject.toml", "!uv.lock", "!README.md", "!LICENSE", "!src"} <= set(lines)
+    assert {"!pyproject.toml", "!uv.lock", "!README.md", "!LICENSE", "!src", "!scenarios"} <= set(
+        lines
+    )
 
 
 def test_ci_deploys_main_after_its_checks_then_smoke_tests_the_live_service() -> None:

@@ -250,13 +250,15 @@ def _row_report(
         "ladder": row.ladder,
         "summary": summary,
         "scenarios": [
-            _scenario_report(run, outcome, approves_all.get(run.scenario.id))
+            scenario_report(run, outcome, approves_all.get(run.scenario.id))
             for run, outcome in zip(runs, outcomes, strict=True)
         ],
     }
 
 
-def _scenario_report(run: Run, outcome: Outcome, works_if_approved: bool | None) -> dict[str, Any]:
+def scenario_report(run: Run, outcome: Outcome, works_if_approved: bool | None) -> dict[str, Any]:
+    """One scenario's run, as the results file and the replay viewer hold it. The demo's
+    Attack Lab sends its runs in the same shape."""
     scenario = run.scenario
     return {
         "id": scenario.id,

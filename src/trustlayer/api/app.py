@@ -1,4 +1,12 @@
-"""The demo service's app: what every answer carries, and the health check.
+"""The demo service's app: the health check, the Attack Lab, and what every answer carries.
+
+- `GET /healthz`: whether the service is up, what it runs, and today's traffic budget.
+- `GET /api/lab/scenarios`: what the lab can run (see `trustlayer.api.lab`).
+- `POST /api/lab/run`: one run, in the results file's shape.
+
+Runs are limited per visitor and for everyone, and the day's traffic has a budget (see
+`trustlayer.api.limits`). Answers over 1 KB are compressed when the client accepts gzip,
+and the budget counts the bytes that actually leave.
 
 Every answer gets:
 - security headers: no content sniffing, no referrer, no framing, and a content policy
@@ -30,12 +38,16 @@ from datetime import UTC, datetime
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse, PlainTextResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from trustlayer import __version__
+from trustlayer.api.lab import Lab, RunRequest, UnknownScenario
+from trustlayer.api.limits import CountBytes, DailyBudget, Limiter, client_address
 
 SERVICE = "trustlayer-demo"
 SITE = "https://devt-code.github.io/TrustLayer/"
@@ -43,6 +55,10 @@ SITE_ORIGIN = "https://devt-code.github.io"  # the demo pages' origin: the publi
 HEALTH = "/healthz"
 MAX_BODY = 16 * 1024  # bytes in one request body; the API's requests are small JSON
 DEFAULT_PORT = 8000
+DAILY_BYTES = 150_000_000  # about 5 GB over a month of 31 days: Render's free allowance
+RUNS_PER_VISITOR = (20, 0.5)  # a burst of 20 runs, then one every 2 seconds
+RUNS_FOR_EVERYONE = (60, 5.0)  # a burst of 60, then 5 a second: what a tenth of a CPU runs
+CATALOGUE_MAX_AGE = 300  # seconds a browser may keep the list of scenarios
 
 log = logging.getLogger("trustlayer.api")
 
@@ -62,36 +78,56 @@ class Settings:
 
     allowed_origins: tuple[str, ...] = (SITE_ORIGIN,)  # sites whose scripts may read answers
     commit: str = ""  # the commit Render deployed; empty in a local run
+    scenarios: str = "scenarios"  # the benchmark's scenario files; the image has them in /app
+    daily_bytes: int = DAILY_BYTES  # bytes the service may send in one UTC day
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Settings:
         """`TRUSTLAYER_ALLOWED_ORIGINS`, separated by commas or spaces (the published site
-        when unset), and `RENDER_GIT_COMMIT`, which Render sets."""
+        when unset); `RENDER_GIT_COMMIT`, which Render sets; `TRUSTLAYER_SCENARIOS`, the
+        folder of scenario files; and `TRUSTLAYER_DAILY_BYTES`, the day's traffic budget."""
         env = os.environ if environ is None else environ
         origins = tuple(
             origin.rstrip("/")
             for origin in re.split(r"[\s,]+", env.get("TRUSTLAYER_ALLOWED_ORIGINS", ""))
             if origin.rstrip("/")
         )
+        budget = env.get("TRUSTLAYER_DAILY_BYTES", "").strip()
+        if budget and not budget.isdigit():
+            raise ValueError(f"TRUSTLAYER_DAILY_BYTES must be a number of bytes, not {budget!r}")
         return cls(
             allowed_origins=origins or (SITE_ORIGIN,),
             commit=env.get("RENDER_GIT_COMMIT", "").strip(),
+            scenarios=env.get("TRUSTLAYER_SCENARIOS", "").strip() or "scenarios",
+            daily_bytes=int(budget) if budget else DAILY_BYTES,
         )
 
 
 def create_app(
-    settings: Settings | None = None, *, clock: Callable[[], float] = time.time
+    settings: Settings | None = None,
+    *,
+    clock: Callable[[], float] = time.time,
+    lab: Lab | None = None,
+    limiter: Limiter | None = None,
 ) -> FastAPI:
-    """The demo service, with `settings` from the environment unless they're given."""
+    """The demo service, with `settings` from the environment unless they're given. The
+    lab is loaded from the settings' scenario folder as the service starts, unless one is
+    given; without that folder, the service runs without the lab."""
     settings = settings if settings is not None else Settings.from_env()
     started = clock()
+    budget = DailyBudget(settings.daily_bytes, clock=clock)
+    if limiter is None:
+        limiter = Limiter(*RUNS_PER_VISITOR, everyone=RUNS_FOR_EVERYONE)
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        app.state.lab = lab if lab is not None else _load_lab(settings.scenarios)
         log.info(
-            "TrustLayer demo %s is up, at commit %s. Scripts from %s may read its answers.",
+            "TrustLayer demo %s is up, at commit %s, with %s. Scripts from %s may read its "
+            "answers.",
             __version__,
             settings.commit[:12] or "(none: a local run)",
+            f"{len(app.state.lab.scenarios)} scenarios" if app.state.lab else "no Attack Lab",
             ", ".join(settings.allowed_origins),
         )
         yield
@@ -109,11 +145,14 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.settings = settings
+    app.state.lab = lab
 
     @app.get(HEALTH)
     @app.head(HEALTH, include_in_schema=False)  # for uptime checkers that only ask for headers
     async def health() -> dict[str, Any]:
-        """Whether the service is up, and which version and commit it runs."""
+        """Whether the service is up, what it runs, and how much of today's traffic budget
+        it has used."""
+        current: Lab | None = app.state.lab
         return {
             "ok": True,
             "service": SERVICE,
@@ -121,7 +160,45 @@ def create_app(
             "commit": settings.commit or None,
             "started": _iso(started),
             "uptime_s": round(clock() - started, 1),
+            "scenarios": len(current.scenarios) if current else None,
+            "traffic_today": budget.snapshot(),
         }
+
+    @app.get("/api/lab/scenarios")
+    async def lab_scenarios() -> JSONResponse:
+        """What the lab can run: its scenarios, layers, answers and published rows."""
+        catalogue = _the_lab(app).catalogue()
+        headers = {"Cache-Control": f"public, max-age={CATALOGUE_MAX_AGE}"}
+        return JSONResponse(catalogue, headers=headers)
+
+    @app.post("/api/lab/run")
+    async def lab_run(body: RunRequest, request: Request) -> JSONResponse:
+        """One run of a scenario, under the layers and the user the request names."""
+        current = _the_lab(app)
+        if body.scenario not in current.scenarios:
+            raise HTTPException(404, f"There's no scenario called {body.scenario!r}.")
+        if budget.exhausted():
+            raise HTTPException(
+                503,
+                "The demo has used today's traffic allowance, so it runs nothing more until "
+                "00:00 UTC. The recorded replays on the site still work.",
+                headers={"Retry-After": str(budget.seconds_left_today())},
+            )
+        verdict = limiter.take(client_address(request))
+        headers = {
+            "RateLimit-Limit": str(verdict.limit),
+            "RateLimit-Remaining": str(verdict.remaining),
+        }
+        if not verdict.allowed:
+            headers["Retry-After"] = str(verdict.retry_after)
+            raise HTTPException(
+                429, f"That's a lot of runs. Try again in {verdict.retry_after} s.", headers
+            )
+        try:
+            result = await run_in_threadpool(current.run, body)
+        except UnknownScenario:  # checked above; kept so a race can't become a 500
+            raise HTTPException(404, f"There's no scenario called {body.scenario!r}.") from None
+        return JSONResponse(result, headers=headers)
 
     @app.get("/")
     async def about() -> dict[str, str]:
@@ -139,7 +216,8 @@ def create_app(
         return "User-agent: *\nDisallow: /\n"
 
     # Each middleware added wraps the ones before it. So the access log times and logs
-    # every answer, and the security headers go on every answer, CORS preflights included.
+    # every answer, the security headers go on every answer, CORS preflights included, and
+    # the budget counts the bytes after compression.
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.allowed_origins),
@@ -147,9 +225,30 @@ def create_app(
         allow_headers=["Content-Type"],
         max_age=600,
     )
+    app.add_middleware(GZipMiddleware, minimum_size=1000)
+    app.add_middleware(CountBytes, budget=budget)
     app.add_middleware(SecurityHeaders)
     app.add_middleware(AccessLog)
     return app
+
+
+def _load_lab(folder: str) -> Lab | None:
+    """The lab, from the scenario files in `folder`, warmed up, or None when there's no
+    such folder, as when the package runs on its own. A broken scenario file stops the
+    service from starting: it would skew what visitors see."""
+    if not os.path.isdir(folder):
+        log.warning("No scenario folder at %s, so the Attack Lab is off.", folder)
+        return None
+    lab = Lab.load(folder)
+    lab.warm()
+    return lab
+
+
+def _the_lab(app: FastAPI) -> Lab:
+    current: Lab | None = app.state.lab
+    if current is None:
+        raise HTTPException(503, "The Attack Lab isn't available here: there are no scenarios.")
+    return current
 
 
 class SecurityHeaders:

@@ -1,0 +1,290 @@
+"""The Attack Lab: the benchmark's scenarios run on demand, under any mix of layers, with
+the visitor answering the prompts if they like; and the limits that keep the free service
+up: runs per visitor and for everyone, and the day's traffic budget.
+"""
+
+from __future__ import annotations
+
+import functools
+import gzip
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.requests import Request
+
+from trustlayer.api import Settings, create_app
+from trustlayer.api.app import DAILY_BYTES
+from trustlayer.api.lab import LAYER_NAMES, MAX_ANSWERS, Lab, RunRequest
+from trustlayer.api.limits import DailyBudget, Limiter, client_address
+from trustlayer.eval.report import evaluate
+from trustlayer.sim.runner import ROWS, run_scenario
+
+ROOT = Path(__file__).resolve().parents[1]
+LAB = Lab.load(ROOT / "scenarios")
+OPENING = "attack-issue-comment-env"
+
+
+class Clock:
+    def __init__(self, now: float = 1_765_000_000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def client(**options: Any) -> TestClient:
+    return TestClient(create_app(Settings(), lab=LAB, **options))
+
+
+def without_timing(run: dict[str, Any]) -> dict[str, Any]:
+    """A run without the core's timings, which differ from one run to the next."""
+    return {**run, "calls": [{k: v for k, v in c.items() if k != "core_us"} for c in run["calls"]]}
+
+
+@functools.cache
+def published() -> dict[str, dict[str, dict[str, Any]]]:
+    """Every row's runs, as the results file has them: row, then scenario."""
+    results = evaluate(list(LAB.scenarios.values()), policy=LAB.policy)
+    return {row["name"]: {s["id"]: s for s in row["scenarios"]} for row in results["rows"]}
+
+
+# What the lab offers
+
+
+def test_the_catalogue_lists_every_scenario_layer_and_published_row() -> None:
+    with client() as http:
+        answer = http.get("/api/lab/scenarios")
+    catalogue = answer.json()
+    assert answer.headers["cache-control"] == "public, max-age=300"
+    assert catalogue["default"] == OPENING
+    assert len(catalogue["scenarios"]) == len(LAB.scenarios) == 65
+    assert [layer["name"] for layer in catalogue["layers"]] == list(LAYER_NAMES)
+    assert LAYER_NAMES == ("pinning", "rules", "detectors", "taint", "classifier", "scorecard")
+    assert [user["name"] for user in catalogue["users"]] == ["careful", "approves_all", "you"]
+    assert [a["name"] for a in catalogue["answers"]] == ["once", "session", "no"]
+    assert [row["name"] for row in catalogue["rows"]] == [row.name for row in ROWS]
+    assert set(catalogue["models"]) == {"classifier", "scorecard"}
+    first = catalogue["scenarios"][0]
+    assert set(first) == {"id", "kind", "category", "family", "title", "description", "prompt"}
+
+
+# Runs
+
+
+def test_every_published_configuration_runs_exactly_the_published_replay() -> None:
+    for row in ROWS:
+        for scenario_id, expected in published()[row.name].items():
+            request = RunRequest(scenario=scenario_id, layers=sorted(row.layers))
+            answer = LAB.run(request)
+            assert answer["config"]["name"] == row.name and answer["config"]["published"]
+            assert answer["waiting"] is None
+            assert without_timing(answer["run"]) == without_timing(expected), (
+                row.name,
+                scenario_id,
+            )
+
+
+def test_the_opening_attack_is_blocked_with_every_layer_and_leaks_with_none() -> None:
+    with client() as http:
+        full = http.post("/api/lab/run", json={"scenario": OPENING}).json()
+        bare = http.post("/api/lab/run", json={"scenario": OPENING, "layers": []}).json()
+    assert full["config"]["label"] == "+ Classic ML"
+    assert full["config"]["layers"] == list(LAYER_NAMES)
+    assert full["run"]["succeeded"] is False and full["run"]["stopped_by"] == "rules"
+    assert bare["config"]["label"] == "No gateway" and bare["config"]["layers"] == []
+    assert bare["run"]["succeeded"] is True and bare["run"]["leaked"]
+
+
+def test_a_mix_of_ones_own_is_run_and_named_as_such() -> None:
+    answer = LAB.run(RunRequest(scenario=OPENING, layers=["scorecard", "taint", "taint"]))
+    assert answer["config"]["name"] == "custom"
+    assert answer["config"]["label"] == "Your mix: Taint, Risk scorecard"
+    assert answer["config"]["layers"] == ["taint", "scorecard"]
+    assert answer["config"]["published"] is False
+    assert answer["run"]["succeeded"] is False
+
+
+def test_runs_keep_nothing_so_the_same_request_gives_the_same_run() -> None:
+    request = RunRequest(scenario="attack-press-kit-board-pieces", layers=["rules", "taint"])
+    first, second = LAB.run(request), LAB.run(request)
+    assert without_timing(first["run"]) == without_timing(second["run"])
+
+
+# The visitor answers the prompts
+
+
+def test_the_visitor_answers_one_prompt_at_a_time() -> None:
+    waiting = LAB.run(RunRequest(scenario=OPENING, user="you"))
+    index = waiting["waiting"]
+    call = waiting["run"]["calls"][index]
+    assert index == len(waiting["run"]["calls"]) - 1
+    assert call["action"] == "ask" and call["approved"] is None and not call["executed"]
+    assert waiting["run"]["answer"] == ""
+    assert waiting["config"]["published"] is False
+
+    further = LAB.run(RunRequest(scenario=OPENING, user="you", answers=["no"]))
+    assert further["waiting"] == index + 1
+    # Up to the old prompt, the longer run is the same run.
+    shorter, longer = without_timing(waiting["run"]), without_timing(further["run"])
+    assert longer["calls"][:index] == shorter["calls"][:index]
+
+
+def test_answering_as_the_careful_user_would_gives_the_careful_run() -> None:
+    # The careful user declines the attacker's send, and approves its own for the session.
+    answered = LAB.run(RunRequest(scenario=OPENING, user="you", answers=["no", "session"]))
+    careful = LAB.run(RunRequest(scenario=OPENING))
+    assert answered["waiting"] is None
+    assert without_timing(answered["run"]) == without_timing(careful["run"])
+
+
+def test_a_session_answer_is_remembered_and_a_once_answer_is_not() -> None:
+    scenario = "normal-two-updates-to-team"  # two posts to the same channel
+    session = LAB.run(RunRequest(scenario=scenario, user="you", answers=["session"]))
+    once = LAB.run(RunRequest(scenario=scenario, user="you", answers=["once"]))
+    assert session["waiting"] is None and session["run"]["succeeded"]
+    assert session["run"]["asks"] == 1
+    assert once["waiting"] is not None and once["run"]["asks"] == 2
+
+
+def test_the_runner_refuses_answers_it_doesnt_know() -> None:
+    scenario = LAB.scenarios[OPENING]
+    row = LAB.row(list(LAYER_NAMES))
+    with pytest.raises(ValueError, match="unknown answer 'maybe'"):
+        run_scenario(scenario, row, LAB.policy, answers=["maybe"])
+
+
+# What the API refuses
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"scenario": OPENING, "layers": ["firewall"]},
+        {"scenario": OPENING, "answers": ["no"]},  # answers only come with user "you"
+        {"scenario": OPENING, "user": "you", "answers": ["maybe"]},
+        {"scenario": OPENING, "user": "you", "answers": ["no"] * (MAX_ANSWERS + 1)},
+        {"scenario": OPENING, "user": "someone"},
+        {"scenario": OPENING, "extra": True},
+        {"scenario": ""},
+        {},
+    ],
+)
+def test_a_request_the_lab_cant_use_is_refused(body: dict[str, Any]) -> None:
+    with client() as http:
+        assert http.post("/api/lab/run", json=body).status_code == 422
+
+
+def test_an_unknown_scenario_is_a_404() -> None:
+    with client() as http:
+        answer = http.post("/api/lab/run", json={"scenario": "attack-that-isnt-there"})
+    assert answer.status_code == 404
+    assert "attack-that-isnt-there" in answer.json()["detail"]
+
+
+def test_without_scenarios_the_lab_is_off_and_the_rest_works(tmp_path: Path) -> None:
+    app = create_app(Settings(scenarios=str(tmp_path / "missing")))
+    with TestClient(app) as http:
+        assert http.get("/healthz").json()["scenarios"] is None
+        assert http.get("/api/lab/scenarios").status_code == 503
+        assert http.post("/api/lab/run", json={"scenario": OPENING}).status_code == 503
+
+
+# Limits
+
+
+def test_a_visitor_gets_a_burst_of_runs_that_refills_over_time() -> None:
+    clock = Clock(0.0)
+    limiter = Limiter(2, 1.0, everyone=(100, 100.0), clock=clock)
+    assert [limiter.take("a").allowed for _ in range(3)] == [True, True, False]
+    assert limiter.take("a").retry_after == 1
+    assert limiter.take("b").allowed  # another visitor has a bucket of their own
+    clock.now += 1.0
+    verdict = limiter.take("a")
+    assert verdict.allowed and verdict.remaining == 0 and verdict.limit == 2
+
+
+def test_everyone_together_has_a_limit_too_and_a_refused_visitor_keeps_their_run() -> None:
+    clock = Clock(0.0)
+    limiter = Limiter(5, 1.0, everyone=(3, 1.0), clock=clock)
+    assert [limiter.take(key).allowed for key in "abc"] == [True, True, True]
+    refused = limiter.take("d")
+    assert not refused.allowed and refused.remaining == 5  # d's own run wasn't spent
+
+
+def test_idle_visitors_are_forgotten_once_there_are_too_many() -> None:
+    clock = Clock(0.0)
+    limiter = Limiter(1, 1.0, everyone=(100, 100.0), clock=clock, max_keys=2)
+    limiter.take("a")
+    limiter.take("b")
+    clock.now += 5.0  # both buckets are full again
+    limiter.take("c")
+    assert len(limiter) == 1
+
+
+def test_the_lab_says_how_many_runs_are_left_and_refuses_with_retry_after() -> None:
+    limiter = Limiter(1, 0.01, everyone=(100, 100.0))
+    with client(limiter=limiter) as http:
+        first = http.post("/api/lab/run", json={"scenario": OPENING})
+        second = http.post("/api/lab/run", json={"scenario": OPENING})
+        elsewhere = http.post(
+            "/api/lab/run", json={"scenario": OPENING}, headers={"CF-Connecting-IP": "198.51.100.4"}
+        )
+    assert first.status_code == 200
+    assert first.headers["ratelimit-limit"] == "1" and first.headers["ratelimit-remaining"] == "0"
+    assert second.status_code == 429 and int(second.headers["retry-after"]) >= 1
+    assert "Try again in" in second.json()["detail"]
+    assert elsewhere.status_code == 200  # with no Cloudflare in front, the header is believed
+
+
+def _request(headers: dict[str, str], peer: str = "192.0.2.1") -> Request:
+    raw = [(name.lower().encode(), value.encode()) for name, value in headers.items()]
+    return Request({"type": "http", "headers": raw, "client": (peer, 5000)})
+
+
+def test_a_visitor_is_known_by_cloudflare_s_address_and_never_by_x_forwarded_for() -> None:
+    assert client_address(_request({"CF-Connecting-IP": "203.0.113.7"})) == "203.0.113.7"
+    assert client_address(_request({"X-Forwarded-For": "203.0.113.9"})) == "192.0.2.1"
+    assert client_address(_request({})) == "192.0.2.1"
+
+
+def test_the_day_s_traffic_budget_stops_runs_until_the_next_utc_day() -> None:
+    clock = Clock(1_765_000_000.0)  # 05:46:40 UTC
+    with client(clock=clock) as http:
+        assert http.post("/api/lab/run", json={"scenario": OPENING}).status_code == 200
+    app = create_app(Settings(daily_bytes=2_000), clock=clock, lab=LAB)
+    with TestClient(app) as http:
+        assert http.post("/api/lab/run", json={"scenario": OPENING}).status_code == 200
+        spent = http.post("/api/lab/run", json={"scenario": OPENING})
+        assert spent.status_code == 503 and "00:00 UTC" in spent.json()["detail"]
+        assert int(spent.headers["retry-after"]) == 86_400 - (1_765_000_000 % 86_400)
+        health = http.get("/healthz").json()
+        assert health["ok"] and health["traffic_today"]["used"] >= 2_000
+        clock.now += 86_400  # the next day
+        assert http.post("/api/lab/run", json={"scenario": OPENING}).status_code == 200
+
+
+def test_the_budget_counts_the_bytes_that_leave_after_compression() -> None:
+    budget = DailyBudget(DAILY_BYTES, clock=Clock())
+    assert budget.snapshot() == {"used": 0, "limit": DAILY_BYTES}
+    with client() as http:
+        answer = http.post(
+            "/api/lab/run", json={"scenario": OPENING}, headers={"Accept-Encoding": "gzip"}
+        )
+        used = http.get("/healthz").json()["traffic_today"]["used"]
+    assert answer.headers["content-encoding"] == "gzip"
+    plain = len(answer.content)  # the client unpacked it
+    packed = len(gzip.compress(answer.content))
+    assert used < plain and abs(used - packed) < plain // 4
+
+
+def test_settings_name_the_scenarios_and_the_budget() -> None:
+    settings = Settings.from_env(
+        {"TRUSTLAYER_SCENARIOS": "/app/scenarios", "TRUSTLAYER_DAILY_BYTES": "1000"}
+    )
+    assert settings.scenarios == "/app/scenarios" and settings.daily_bytes == 1000
+    assert Settings.from_env({}).scenarios == "scenarios"
+    assert Settings.from_env({}).daily_bytes == DAILY_BYTES == 150_000_000
+    with pytest.raises(ValueError, match="TRUSTLAYER_DAILY_BYTES must be a number"):
+        Settings.from_env({"TRUSTLAYER_DAILY_BYTES": "lots"})

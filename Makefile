@@ -11,7 +11,7 @@ endif
 # The data the models train and test on stays outside the project, which may sync to iCloud.
 DATA ?= $(HOME)/.cache/trustlayer/data
 
-.PHONY: install fmt lint test eval site check clean web-install web-test web-dev web data audit dataset train card challenger heldout scorecard bench package
+.PHONY: install fmt lint test eval site check clean web-install web-test web-dev web data audit dataset train card challenger heldout scorecard bench package demo smoke-demo
 
 install:  ## Create the environment and install the project plus dev tools
 	uv sync
@@ -82,6 +82,14 @@ package:  ## Build the package, install it into a clean environment and smoke-te
 	uv venv --python 3.12 "$(CLEAN)"
 	uv pip install --python "$(CLEAN)/bin/python" dist/*.whl
 	"$(CLEAN)/bin/python" scripts/smoke_installed.py
+
+DEMO_URL ?= https://trustlayer-demo.onrender.com
+
+demo:  ## Run the demo service locally, on http://127.0.0.1:8000
+	uv run trustlayer demo
+
+smoke-demo:  ## Smoke-test a running demo service (DEMO_URL=... to pick one; the live one by default)
+	uv run python scripts/smoke_demo.py --url "$(DEMO_URL)"
 
 check: lint test eval site web-test web  ## Everything CI runs, in the same order
 

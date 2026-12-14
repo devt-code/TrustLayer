@@ -88,6 +88,63 @@ jobs:
       - name: Smoke-test the installed package
         run: '"$RUNNER_TEMP/clean/bin/python" scripts/smoke_installed.py'
 
+  image:
+    name: Build and run the demo image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the image
+        run: docker build --tag trustlayer-demo .
+
+      # The same container Render runs, told the commit the way Render tells it.
+      - name: Start a container
+        run: >-
+          docker run --detach --name demo --publish 10000:10000
+          --env PORT=10000 --env RENDER_GIT_COMMIT="$GITHUB_SHA" trustlayer-demo
+
+      - name: Smoke-test it
+        run: python3 scripts/smoke_demo.py --url http://localhost:10000 --commit "$GITHUB_SHA" --wait 60
+
+      - name: Show its log
+        if: always()
+        run: docker logs demo
+
+  demo:
+    name: Deploy and smoke-test the demo service
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [check, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # A newer push takes over: Render then deploys that commit, and this one's wait ends.
+    concurrency:
+      group: demo
+      cancel-in-progress: true
+    env:
+      DEMO_URL: https://trustlayer-demo.onrender.com
+      RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Render deploys only what CI sends it: this commit, once its checks have passed.
+      - name: Ask Render to deploy this commit
+        id: deploy
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK" ]; then
+            echo "::notice::There's no RENDER_DEPLOY_HOOK secret yet, so the demo service wasn't deployed."
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          curl --fail --silent --show-error --max-time 60 --request POST \
+            --output /dev/null "${RENDER_DEPLOY_HOOK}&ref=${GITHUB_SHA}"
+          echo "Render is deploying ${GITHUB_SHA}."
+
+      # A build takes a few minutes, and a free service that slept takes about one more to wake.
+      - name: Wait for the live service to run it, then smoke-test it
+        if: steps.deploy.outputs.skipped != 'true'
+        run: python3 scripts/smoke_demo.py --url "$DEMO_URL" --commit "$GITHUB_SHA" --wait 1500
+
   deploy:
     name: Deploy the results page
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

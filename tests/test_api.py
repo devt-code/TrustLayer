@@ -1,0 +1,389 @@
+"""The demo service: its health check, what every answer carries, its log, the command
+that runs it, and how it's built and deployed.
+
+The service runs on Render's free plan, so the deployment files are tested too: the
+Blueprint must stay on the free plan, the image must use the Python and uv that CI uses,
+and CI must deploy only commits of main that passed their checks.
+"""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import logging
+import re
+import socket
+import sys
+import threading
+import time
+import tomllib
+from pathlib import Path
+from typing import Any
+
+import pytest
+import uvicorn
+import yaml
+from fastapi.testclient import TestClient
+
+from trustlayer import __version__
+from trustlayer.api import Settings, create_app, default_port, mask_path
+from trustlayer.api.app import MAX_BODY, SITE_ORIGIN
+from trustlayer.cli import main
+
+ROOT = Path(__file__).resolve().parents[1]
+OTHER = "https://other-site.example"
+
+
+class Clock:
+    def __init__(self, now: float = 1_765_000_000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def client(settings: Settings | None = None, clock: Clock | None = None) -> TestClient:
+    app = create_app(settings or Settings(commit="0123456789abcdef"), clock=clock or Clock())
+    return TestClient(app, follow_redirects=False)
+
+
+# The health check
+
+
+def test_healthz_says_what_runs_and_since_when() -> None:
+    clock = Clock()
+    with client(clock=clock) as http:
+        clock.now += 42.0
+        answer = http.get("/healthz")
+    assert answer.status_code == 200
+    assert answer.json() == {
+        "ok": True,
+        "service": "trustlayer-demo",
+        "version": __version__,
+        "commit": "0123456789abcdef",
+        "started": "2025-12-06T05:46:40Z",
+        "uptime_s": 42.0,
+    }
+
+
+def test_a_local_run_reports_no_commit() -> None:
+    with client(Settings()) as http:
+        assert http.get("/healthz").json()["commit"] is None
+
+
+def test_healthz_answers_head_too() -> None:
+    with client() as http:
+        answer = http.head("/healthz")
+    assert answer.status_code == 200
+
+
+def test_the_front_page_points_at_the_site() -> None:
+    with client() as http:
+        about = http.get("/").json()
+    assert about["site"] == "https://devt-code.github.io/TrustLayer/"
+    assert about["health"] == "/healthz"
+
+
+def test_search_engines_are_turned_away() -> None:
+    with client() as http:
+        answer = http.get("/robots.txt")
+    assert answer.status_code == 200
+    assert answer.text == "User-agent: *\nDisallow: /\n"
+
+
+def test_the_interactive_docs_are_off_and_the_api_description_stays() -> None:
+    with client() as http:
+        assert http.get("/docs").status_code == 404
+        assert http.get("/redoc").status_code == 404
+        assert http.get("/openapi.json").json()["info"]["title"] == "TrustLayer demo"
+
+
+# What every answer carries
+
+
+@pytest.mark.parametrize("path", ["/healthz", "/", "/robots.txt", "/no-such-page"])
+def test_every_answer_carries_the_security_headers(path: str) -> None:
+    with client() as http:
+        headers = http.get(path).headers
+    assert headers["x-content-type-options"] == "nosniff"
+    assert headers["referrer-policy"] == "no-referrer"
+    assert headers["x-frame-options"] == "DENY"
+    assert headers["content-security-policy"].startswith("default-src 'none'")
+    assert headers["cache-control"] == "no-store"
+    assert re.fullmatch(r"app;dur=\d+\.\d", headers["server-timing"])
+
+
+def test_a_trailing_slash_is_a_404_and_never_a_redirect() -> None:
+    with client() as http:
+        answer = http.get("/healthz/")
+    assert answer.status_code == 404
+    assert "location" not in answer.headers
+
+
+def test_the_demo_pages_may_read_the_answers_and_other_sites_may_not() -> None:
+    with client() as http:
+        allowed = http.get("/healthz", headers={"Origin": SITE_ORIGIN})
+        other = http.get("/healthz", headers={"Origin": OTHER})
+        preflight = http.options(
+            "/healthz",
+            headers={
+                "Origin": SITE_ORIGIN,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        refused = http.options(
+            "/healthz",
+            headers={"Origin": OTHER, "Access-Control-Request-Method": "POST"},
+        )
+    assert allowed.headers["access-control-allow-origin"] == SITE_ORIGIN
+    assert "access-control-allow-origin" not in other.headers
+    assert preflight.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == SITE_ORIGIN
+    assert "POST" in preflight.headers["access-control-allow-methods"]
+    assert "access-control-allow-credentials" not in preflight.headers
+    assert refused.status_code == 400
+    assert "access-control-allow-origin" not in refused.headers
+    assert refused.headers["x-content-type-options"] == "nosniff"  # preflights get them too
+
+
+def test_a_body_over_the_limit_is_refused() -> None:
+    app = create_app(Settings())
+
+    @app.post("/echo")
+    async def echo(body: dict[str, Any]) -> dict[str, int]:
+        return {"keys": len(body)}
+
+    with TestClient(app) as http:
+        small = http.post("/echo", json={"text": "x" * 100})
+        large = http.post("/echo", json={"text": "x" * MAX_BODY})
+    assert small.json() == {"keys": 1}
+    assert large.status_code == 413
+
+
+# Settings, the port and the log
+
+
+def test_settings_come_from_the_environment() -> None:
+    settings = Settings.from_env(
+        {
+            "TRUSTLAYER_ALLOWED_ORIGINS": " https://devt-code.github.io/, http://localhost:5173 ",
+            "RENDER_GIT_COMMIT": "abc123\n",
+        }
+    )
+    assert settings.allowed_origins == ("https://devt-code.github.io", "http://localhost:5173")
+    assert settings.commit == "abc123"
+    assert Settings.from_env({}) == Settings(allowed_origins=(SITE_ORIGIN,), commit="")
+    assert Settings.from_env({"TRUSTLAYER_ALLOWED_ORIGINS": " , "}).allowed_origins == (
+        SITE_ORIGIN,
+    )
+
+
+def test_the_port_comes_from_port_as_render_sets_it() -> None:
+    assert default_port({}) == 8000
+    assert default_port({"PORT": "10000"}) == 10000
+    for wrong in ("ten", "0", "70000", "-1"):
+        with pytest.raises(ValueError, match="PORT must be a port number"):
+            default_port({"PORT": wrong})
+
+
+def test_mask_path_cuts_a_link_token_to_four_characters() -> None:
+    assert mask_path("/c/k3j9x2m4p7q8r5t6/mcp") == "/c/k3j9…/mcp"
+    assert mask_path("/api/links/k3j9x2m4p7q8r5t6/events") == "/api/links/k3j9…/events"
+    assert mask_path("/api/lab/scenarios/attack-issue-comment-env") == (
+        "/api/lab/scenarios/attack-issue-comment-env"
+    )
+    assert mask_path("/healthz") == "/healthz"
+
+
+def test_the_log_has_one_line_per_request_and_no_addresses_or_tokens(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.INFO, logger="trustlayer.api"), client() as http:
+        http.get("/healthz")  # a healthy check isn't logged: Render sends one every few seconds
+        http.get("/c/k3j9x2m4p7q8r5t6/mcp")
+        http.get("/", headers={"X-Forwarded-For": "203.0.113.9"})
+    lines = [record.getMessage() for record in caplog.records if record.name == "trustlayer.api"]
+    assert lines[0].startswith("TrustLayer demo ")  # the start-up line
+    assert "commit 0123456789ab" in lines[0]
+    assert re.fullmatch(r"GET /c/k3j9…/mcp 404 \d+\.\dms", lines[1])
+    assert re.fullmatch(r"GET / 200 \d+\.\dms", lines[2])
+    assert len(lines) == 3
+    text = "\n".join(lines)
+    assert "x2m4p7q8r5t6" not in text and "203.0.113.9" not in text and "testclient" not in text
+
+
+# The command
+
+
+def test_demo_runs_one_worker_and_ignores_proxy_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **options: seen.update(app=app, **options))
+    monkeypatch.setenv("PORT", "10000")
+    monkeypatch.setenv("WEB_CONCURRENCY", "4")
+    assert main(["demo", "--host", "0.0.0.0"]) == 0
+    assert seen["host"] == "0.0.0.0" and seen["port"] == 10000
+    assert seen["workers"] == 1
+    assert seen["proxy_headers"] is False
+    assert seen["server_header"] is False
+    assert seen["access_log"] is False
+    assert seen["app"].title == "TrustLayer demo"
+    assert main(["demo", "--port", "8123"]) == 0
+    assert seen["host"] == "127.0.0.1" and seen["port"] == 8123
+
+
+def test_demo_refuses_a_port_it_cant_use(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(uvicorn, "run", lambda app, **options: pytest.fail("it ran"))
+    monkeypatch.setenv("PORT", "eighty")
+    assert main(["demo"]) == 2
+    assert "PORT must be a port number" in capsys.readouterr().err
+
+
+def test_only_the_demo_service_imports_fastapi_or_uvicorn() -> None:
+    package = ROOT / "src" / "trustlayer"
+    for path in sorted(package.rglob("*.py")):
+        if path.relative_to(package).parts[0] == "api":
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            else:
+                continue
+            for name in names:
+                assert name.split(".")[0] not in {"fastapi", "uvicorn"}, (
+                    f"{path.name} imports {name}"
+                )
+
+
+# The smoke test, against a real server
+
+
+def _smoke_script() -> Any:
+    spec = importlib.util.spec_from_file_location("smoke_demo", ROOT / "scripts" / "smoke_demo.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # its dataclasses look themselves up there
+    spec.loader.exec_module(module)
+    return module
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_commit(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    port = _free_port()
+    config = uvicorn.Config(
+        create_app(Settings(commit="feedface")), host="127.0.0.1", port=port, log_level="warning"
+    )
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(0.05)
+        smoke = _smoke_script()
+        url = f"http://127.0.0.1:{port}"
+        assert smoke.main(["--url", url, "--commit", "feedface", "--wait", "10"]) == 0
+        out = capsys.readouterr().out
+        assert "The demo service works" in out and "feedface" in out
+        assert smoke.main(["--url", url, "--commit", "c0ffee", "--wait", "0.3"]) == 1
+        captured = capsys.readouterr()
+        assert "it runs feedface, and c0ffee isn't live yet" in captured.out + captured.err
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+
+# How it's built and deployed
+
+
+def _blueprint() -> dict[str, Any]:
+    services = yaml.safe_load((ROOT / "render.yaml").read_text(encoding="utf-8"))["services"]
+    assert len(services) == 1, "one free web service: the free hours are per workspace"
+    return services[0]
+
+
+def test_the_blueprint_stays_on_the_free_plan() -> None:
+    service = _blueprint()
+    assert service["type"] == "web" and service["runtime"] == "docker"
+    assert service["plan"] == "free", "without it, Render picks a paid plan"
+    paid_only = {"preDeployCommand", "disk", "scaling", "numInstances", "previews"}
+    assert not paid_only & set(service), "free services can't have these"
+    assert service["healthCheckPath"] == "/healthz"
+    assert (ROOT / service["dockerfilePath"]).is_file()
+
+
+def test_render_deploys_only_what_ci_sends_it() -> None:
+    service = _blueprint()
+    # A string: YAML would read a bare off as False.
+    assert service["autoDeployTrigger"] == "off"
+    assert service["branch"] == "main"
+
+
+def test_the_blueprint_gives_the_service_its_origin_and_a_secret_nobody_sees() -> None:
+    variables = {item["key"]: item for item in _blueprint()["envVars"]}
+    assert variables["TRUSTLAYER_ALLOWED_ORIGINS"]["value"] == SITE_ORIGIN
+    secret = variables["TRUSTLAYER_LINK_SECRET"]
+    assert secret == {"key": "TRUSTLAYER_LINK_SECRET", "generateValue": True}
+
+
+def test_the_image_uses_the_python_and_uv_that_ci_uses() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    python = (ROOT / ".python-version").read_text(encoding="utf-8").strip()
+    bases = re.findall(r"^FROM python:(\S+)-slim", dockerfile, flags=re.MULTILINE)
+    assert len(bases) == 2 and len(set(bases)) == 1, "both stages use the same Python image"
+    assert bases[0].startswith(f"{python}."), f"Python {bases[0]} isn't {python}"
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    pinned = {
+        step["with"]["version"]
+        for job in ci["jobs"].values()
+        for step in job["steps"]
+        if step.get("uses", "").startswith("astral-sh/setup-uv")
+    }
+    uv = re.search(r"ghcr\.io/astral-sh/uv:(\S+) ", dockerfile)
+    assert uv is not None and pinned == {uv.group(1)}
+
+
+def test_the_image_holds_the_runtime_dependencies_only_and_runs_as_a_plain_user() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    syncs = re.findall(r"^RUN uv sync (.+)$", dockerfile, flags=re.MULTILINE)
+    assert syncs and all("--locked" in s and "--no-default-groups" in s for s in syncs)
+    assert re.search(r"^USER (?!root)\w+$", dockerfile, flags=re.MULTILINE)
+    assert dockerfile.rstrip().endswith('CMD ["trustlayer", "demo", "--host", "0.0.0.0"]')
+    groups = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "fastapi" not in str(groups["dependency-groups"]), "a runtime dependency, not a group"
+
+
+def test_the_build_gets_only_the_files_the_image_needs() -> None:
+    lines = [
+        line.strip()
+        for line in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    assert lines[0] == "*"
+    assert {"!pyproject.toml", "!uv.lock", "!README.md", "!LICENSE", "!src"} <= set(lines)
+
+
+def test_ci_deploys_main_after_its_checks_then_smoke_tests_the_live_service() -> None:
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    job = ci["jobs"]["demo"]
+    assert job["if"] == "github.ref == 'refs/heads/main' && github.event_name == 'push'"
+    assert set(job["needs"]) == {"check", "image"}
+    assert job["env"]["RENDER_DEPLOY_HOOK"] == "${{ secrets.RENDER_DEPLOY_HOOK }}"
+    url = job["env"]["DEMO_URL"]
+    assert url.startswith(f"https://{_blueprint()['name']}") and url.endswith(".onrender.com")
+    steps = " ".join(step.get("run", "") for step in job["steps"])
+    assert '"${RENDER_DEPLOY_HOOK}&ref=${GITHUB_SHA}"' in steps
+    assert 'smoke_demo.py --url "$DEMO_URL" --commit "$GITHUB_SHA"' in steps
+    image = " ".join(step.get("run", "") for step in ci["jobs"]["image"]["steps"])
+    assert "docker build" in image and "smoke_demo.py --url http://localhost:10000" in image

@@ -13,6 +13,7 @@ trustlayer pins    list the tools the gateway has seen, and how each stands
 trustlayer pin     approve tools as the gateway last saw them, or as a scan finds them
 trustlayer init    put TrustLayer in front of Claude Desktop's or Claude Code's MCP servers
 trustlayer undo    put the client's config back as it was before init
+trustlayer demo    run the demo service: the API behind the live demo
 """
 
 from __future__ import annotations
@@ -137,6 +138,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     undo.add_argument("--force", action="store_true", help="undo even if the file changed since")
 
+    demo = commands.add_parser("demo", help="run the demo service: the API behind the live demo")
+    demo.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="the address to listen on (default: 127.0.0.1; a container needs 0.0.0.0)",
+    )
+    demo.add_argument("--port", type=int, help="the port (default: $PORT, or 8000)")
+
     args = parser.parse_args(argv)
     if args.command == "eval":
         return _eval(args.scenarios, args.policy, args.out)
@@ -173,6 +182,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "init":
             return _init(target, dry_run=args.dry_run, testrange=args.testrange, yes=args.yes)
         return _undo(target, force=args.force, yes=args.yes)
+    if args.command == "demo":
+        return _demo(args.host, args.port)
     return _site(args.results, args.out, args.reports)
 
 
@@ -202,6 +213,20 @@ def _serve(config_path: str) -> int:
     except (AuditLogError, ConfigError, PolicyError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    return 0
+
+
+def _demo(host: str, port: int | None) -> int:
+    # Imported here, so the other commands never load FastAPI or uvicorn.
+    from trustlayer.api import default_port, serve
+
+    if port is None:
+        try:
+            port = default_port()
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    serve(host=host, port=port)
     return 0
 
 

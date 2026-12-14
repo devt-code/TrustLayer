@@ -18,6 +18,9 @@ classifiers = [
     "Topic :: Security",
 ]
 dependencies = [
+    # Only the demo service (src/trustlayer/api/) imports FastAPI. Starlette, Pydantic and
+    # uvicorn come with FastMCP already, so it adds little.
+    "fastapi>=0.168",
     # Only the gateway (src/trustlayer/gateway/) imports FastMCP. It's pinned exactly because
     # its API moves fast, and the gateway's tests run against this one version.
     "fastmcp==4.2.9",

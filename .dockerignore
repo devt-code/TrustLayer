@@ -1,0 +1,11 @@
+# The image needs only these. Everything else in the checkout (results, caches, local
+# notes) stays out of the build, and so out of the image.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!src
+**/__pycache__
+**/*.pyc
+**/.DS_Store

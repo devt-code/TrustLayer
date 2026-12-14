@@ -13,7 +13,8 @@ process:
 3. a real `trustlayer serve` over stdio: 13 tools listed, a normal read allowed, the
    protected `.env` blocked;
 4. `trustlayer verify` finds one closed, intact chain;
-5. `trustlayer undo` puts the config back byte for byte.
+5. `trustlayer undo` puts the config back byte for byte;
+6. the demo service's app answers its health check.
 
 Everything lives in a temporary folder, through $TRUSTLAYER_HOME; nothing touches a real
 client. It exits non-zero at the first thing that's wrong.
@@ -91,6 +92,14 @@ def main() -> None:
         undone = run("undo", *target, "--yes")
         check(undone.returncode == 0, "undo works")
         check(desktop.read_bytes() == original, "undo puts the config back byte for byte")
+
+    from starlette.testclient import TestClient
+
+    from trustlayer.api import Settings, create_app
+
+    with TestClient(create_app(Settings(commit="installed"))) as http:
+        health = http.get("/healthz").json()
+    check(health["ok"] is True and health["commit"] == "installed", "the demo service answers")
     print("The installed package works.")
 
 

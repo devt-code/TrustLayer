@@ -1,0 +1,25 @@
+# The live demo service, as a Render Blueprint: https://render.com/docs/blueprint-spec
+#
+# It runs on the free plan and stays there: without `plan: free`, Render picks a paid
+# plan. Render doesn't deploy on its own. CI deploys each commit of main that passed its
+# checks, through the service's deploy hook, then smoke-tests the live service
+# (.github/workflows/ci.yml).
+services:
+  - type: web
+    name: trustlayer-demo
+    runtime: docker
+    plan: free
+    region: virginia
+    branch: main
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    autoDeployTrigger: "off"
+    envVars:
+      # The demo pages' origin: the only site whose scripts may read the service's answers.
+      - key: TRUSTLAYER_ALLOWED_ORIGINS
+        value: https://devt-code.github.io
+      # Signs personal connector links. Render makes a random value once; nobody needs to
+      # see it, and changing it ends every link handed out.
+      - key: TRUSTLAYER_LINK_SECRET
+        generateValue: true

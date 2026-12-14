@@ -63,6 +63,7 @@ make eval      # run every scenario and write results/results.json
 make site      # build the results page into _site/
 make bench     # time calls through the gateway, end to end
 make package   # build the package, install it into a clean environment and smoke-test it
+make demo      # run the demo service locally, on http://127.0.0.1:8000
 ```
 
 On macOS, if the project folder is inside an iCloud-synced Documents folder, run `make install` instead of `uv sync`. iCloud marks dot-folders such as `.venv` as hidden, and Python 3.12 ignores hidden `.pth` files, which breaks the editable install. In that case the Makefile keeps the environment in `~/.venvs/trustlayer`.
@@ -97,9 +98,11 @@ src/trustlayer/sim/        scenario loader, worst-case agent, runner, scoring
 src/trustlayer/eval/       metrics, the results file, the static results page
 src/trustlayer/models/     the trained models: the injection classifier and the risk scorecard
 src/trustlayer/gateway/    the MCP gateway, built on FastMCP: one server in front of all the others
+src/trustlayer/api/        the demo service, built on FastAPI: the API behind the live demo
 ml/                        data audit, dataset builder, training, held-out tests, model cards
 web/                       the replay viewer (React, Vite and TypeScript)
-scripts/                   the smoke test of an installed package
+scripts/                   smoke tests: an installed package, and a running demo service
+Dockerfile, render.yaml    the demo service's image, and its Render Blueprint (free plan)
 scenarios/                 attack and normal scenarios
 spikes/                    throwaway experiments
 docs/                      the plan and decision records

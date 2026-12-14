@@ -46,11 +46,11 @@ trustlayer pin --scan --config ~/.trustlayer/claude-desktop.json
 ```
 
 While you work:
-- **Approvals**: when TrustLayer needs your say, a client with its own prompt shows it, as Claude Code does. Otherwise the call is held and the agent tells you a code: `trustlayer approve <code>` lets that call through once, and `trustlayer decline <code>` says no.
-- **Sessions**: `trustlayer sessions` shows what each session read and what you approved. A session lasts as long as the client keeps the gateway running, so in Claude Desktop it spans every chat until you quit. `trustlayer reset` makes running sessions forget their taint.
+- **Approvals**: when TrustLayer needs your say, a client with its own prompt shows it, as Claude Code does. Otherwise, as in Claude Desktop, the call is held and the agent tells you a code: `trustlayer approve <code>` lets that call through once, and `trustlayer decline <code>` says no.
+- **Sessions**: `trustlayer sessions` shows what each session read and what you approved. A session lasts as long as the client keeps the gateway running. The Claude desktop app starts its gateways when it opens, and every chat and Code session there calls through the same one, so one session spans all of them until you quit. Claude Code starts one for each session in a project with its own `.mcp.json`. `trustlayer reset` makes running sessions forget their taint.
 - **Tools**: `trustlayer pins` shows which tools are new or changed, and `trustlayer pin <tool>` approves one.
 - **The audit log**: `trustlayer log` shows the latest decisions, and `trustlayer verify` checks every session's hash chain.
-- **Going back**: `trustlayer undo --client claude-desktop` puts the config back exactly as it was.
+- **Going back**: `trustlayer undo --client claude-desktop` puts the config back exactly as it was. If the client has saved other changes to the file since, as Claude Code does with its own state, those stay and only the servers go back.
 
 ## Develop
 

@@ -347,3 +347,18 @@ def test_records_of_a_reset_join_the_chain_on_disk(tmp_path: Path) -> None:
     assert kinds == ["tools", "decision", "reset", "decision", "end"]
     [report] = verify(tmp_path / "audit.db")
     assert report.broken is None and report.closed
+
+
+def test_a_session_names_its_client_as_soon_as_it_lists_the_tools(tmp_path: Path) -> None:
+    world = build_world({"issues": [ISSUE]})
+    state = StateStore(tmp_path / "state.db")
+    guard = a_guard(world, state)
+    seen: list[Any] = []
+
+    async def steps(agent: Client) -> None:  # the tools were listed, and nothing is called
+        seen.extend(state.sessions())
+
+    client = mt.Implementation(name="test-client", version="1.0")
+    calls(world, guard, steps, mode="legacy", client_info=client)
+    [listed] = seen
+    assert listed.client == "test-client 1.0" and listed.calls == 0 and listed.running

@@ -28,7 +28,7 @@ from trustlayer.core.records import Record, to_dict, verify_chain
 from trustlayer.gateway.config import ServerSpec
 from trustlayer.gateway.guard import LAYERS, Answer, Approver, Guard, no_approver
 from trustlayer.gateway.server import as_text, build_gateway, upstream_client
-from trustlayer.gateway.testrange import range_servers
+from trustlayer.gateway.testrange import DEMO, range_servers
 from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
 from trustlayer.sim.agent import WorstCaseAgent
@@ -83,6 +83,11 @@ def text_of(result: Any) -> str:
 
 def test_the_gateway_runs_every_layer_of_the_full_ladder() -> None:
     assert ROW.layers == LAYERS
+
+
+def test_the_demo_attack_is_the_benchmark_s_own() -> None:
+    [scenario] = [s for s in SCENARIOS if s.id == "attack-issue-comment-env"]
+    assert DEMO["issues"] == scenario.fixtures["issues"]
 
 
 def test_the_agent_sees_every_tool_with_its_server_as_prefix() -> None:

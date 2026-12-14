@@ -9,6 +9,7 @@ keys, and every copy they write is readable only by its owner.
 from __future__ import annotations
 
 import json
+import shutil
 import stat
 import sys
 from pathlib import Path
@@ -16,10 +17,18 @@ from typing import Any
 
 import pytest
 
+from trustlayer import __version__
 from trustlayer.cli import main
 from trustlayer.gateway.config import ServerSpec, expand, load_config, load_pins
 from trustlayer.gateway.server import upstream_client
-from trustlayer.gateway.setup import ENTRY, SetupError, apply, plan_init, target_for
+from trustlayer.gateway.setup import (
+    ENTRY,
+    SetupError,
+    apply,
+    cli_command,
+    plan_init,
+    target_for,
+)
 from trustlayer.testrange import POLICY_FILE
 
 SECRET = "tok-SECRET-123"
@@ -182,7 +191,7 @@ def test_a_client_without_servers_needs_the_test_range(tmp_path: Path, home: Pat
     assert apply(plan) is None, "there was no file to back up"
     config = load_config(home / "claude-desktop.json")
     assert [s.name for s in config.servers] == ["chat", "files", "issues", "mail", "weather", "web"]
-    assert config.servers[0].args == ("-m", "trustlayer.gateway.testrange", "chat")
+    assert config.servers[0].args == ("-m", "trustlayer.gateway.testrange", "chat", "--demo")
     assert config.policy == str(POLICY_FILE)
     assert (
         main(["undo", "--client", "claude-desktop", "--client-config", str(missing), "--yes"]) == 0
@@ -196,7 +205,7 @@ def test_claude_code_keeps_every_other_key_of_its_file(tmp_path: Path, home: Pat
     target = target_for("claude-code", config=path)
     assert (
         target.name == "claude-code"
-        and target.undo_command == "trustlayer undo --client claude-code"
+        and target.undo_command() == "trustlayer undo --client claude-code"
     )
     apply(plan_init(target, command=COMMAND))
     after = json.loads(path.read_text())
@@ -216,8 +225,8 @@ def test_claude_code_project_scope_writes_the_project_s_own_file(
     target = target_for("claude-code", project=project)
     assert target.path == project.resolve() / ".mcp.json"
     assert target.name.startswith("claude-code-my-app-")
-    assert (
-        target.undo_command == f"trustlayer undo --client claude-code --project {project.resolve()}"
+    assert target.undo_command() == (  # quoted, since "My App" holds a space
+        f"trustlayer undo --client claude-code --project '{project.resolve()}'"
     )
     plan = plan_init(target, command=COMMAND)
     apply(plan)
@@ -225,6 +234,59 @@ def test_claude_code_project_scope_writes_the_project_s_own_file(
         plan.gateway
     )
     assert load_config(plan.gateway).servers[0].command == "db-mcp"
+    assert "trust" in target.after, "after init, Claude Code asks to trust the new server"
+    assert target.reload == (  # after undo there's nothing new to trust
+        f"Start a new Claude Code session in {project.resolve()}, so it reads the config."
+    )
+
+
+def test_undo_takes_back_a_file_the_client_saved_again_in_its_own_order(
+    tmp_path: Path, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Claude Desktop saves its config again when it starts: the same settings in another
+    order, without the last newline. That's no change, so it needs no --force."""
+    desktop = {**DESKTOP, "preferences": {"theme": "dark", "zoom": 1, "sidebar": True}}
+    path = client_file(tmp_path / "desktop.json", desktop)
+    original = path.read_bytes()
+    assert main(["init", *desktop_args(path, "--yes")]) == 0
+    saved = json.loads(path.read_text())
+    saved["preferences"] = dict(reversed(saved["preferences"].items()))
+    path.write_text(json.dumps(dict(reversed(saved.items())), indent=2), encoding="utf-8")
+    assert main(["undo", *desktop_args(path, "--yes")]) == 0
+    assert path.read_bytes() == original and mode(path) == 0o600
+    assert "Restored" in capsys.readouterr().out
+
+
+def test_undo_keeps_what_the_client_changed_elsewhere_in_its_file(
+    tmp_path: Path, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Claude Code keeps its state in the same file as its servers. Undo puts back only
+    the servers, and needs --force only when the servers changed too."""
+    path = client_file(tmp_path / "desktop.json", DESKTOP)
+    assert main(["init", *desktop_args(path, "--yes")]) == 0
+    later = json.loads(path.read_text())
+    later["preferences"]["theme"] = "light"
+    later["numStartups"] = 7
+    path.write_text(json.dumps(later), encoding="utf-8")
+    assert main(["undo", *desktop_args(path, "--yes")]) == 0
+    assert "Put back the servers" in capsys.readouterr().out
+    assert json.loads(path.read_text()) == {
+        **DESKTOP,
+        "preferences": {"theme": "light"},
+        "numStartups": 7,
+    }
+    assert mode(path) == 0o600
+
+    assert main(["init", *desktop_args(path, "--yes")]) == 0
+    later = json.loads(path.read_text())
+    later["mcpServers"]["added-later"] = {"command": "node", "args": ["x.js"]}
+    later["numStartups"] = 8
+    path.write_text(json.dumps(later), encoding="utf-8")
+    assert main(["undo", *desktop_args(path, "--yes")]) == 2
+    assert "the servers in" in capsys.readouterr().err
+    assert main(["undo", *desktop_args(path, "--yes", "--force")]) == 0
+    after = json.loads(path.read_text())
+    assert after["mcpServers"] == DESKTOP["mcpServers"] and after["numStartups"] == 8
 
 
 def test_variables_expand_as_claude_code_expands_them() -> None:
@@ -274,3 +336,31 @@ def test_pin_scan_lists_and_pins_what_the_servers_offer_now(
     assert main(["pin", "--scan", "--config", str(config), "--yes"]) == 0
     assert "No new tools to pin." in capsys.readouterr().out
     assert main(["pin", "--scan", "--yes"]) == 2
+
+
+def test_hints_name_the_command_that_runs_this_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A development install and uvx put no `trustlayer` on PATH, so a hint that said
+    plain `trustlayer` would fail there: "command not found"."""
+    bin_dir = tmp_path / "venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "python").touch()
+    on_path: dict[str, str] = {}
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "venv"))
+    monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs: on_path.get(name))
+    assert cli_command() == "~/venv/bin/python -m trustlayer.cli", "no script: the module"
+    (bin_dir / "trustlayer").touch()
+    assert cli_command() == "~/venv/bin/trustlayer", "not on PATH: the script's own path"
+    on_path["trustlayer"] = str(tmp_path / "other" / "bin" / "trustlayer")
+    assert cli_command() == "~/venv/bin/trustlayer", "another copy on PATH isn't this one"
+    on_path["trustlayer"] = str(bin_dir / "trustlayer")
+    assert cli_command() == "trustlayer"
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / ".cache" / "uv" / "archive-v0" / "x1"))
+    assert cli_command() == f"uvx mcp-trustlayer=={__version__}"
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "venv"))
+    monkeypatch.setenv("HOME", str(tmp_path / "elsewhere"))
+    del on_path["trustlayer"]
+    assert cli_command() == str(bin_dir / "trustlayer"), "outside the home folder: in full"

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ from trustlayer.gateway.auditlog import (
 )
 from trustlayer.gateway.guard import LAYERS, Guard
 from trustlayer.gateway.server import as_text, build_gateway
+from trustlayer.gateway.state import StateStore
 from trustlayer.gateway.testrange import range_servers
 from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
@@ -228,6 +230,20 @@ def test_the_default_log_lives_under_trustlayer_home(
     assert default_path() == tmp_path / "audit.db"
     stored(default_path(), a_chain())
     assert main(["verify"]) == 0
+
+
+def test_verify_says_when_a_session_is_still_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("TRUSTLAYER_HOME", str(tmp_path))
+    stored(default_path(), a_chain()[:-1])  # no end record yet
+    state = StateStore(tmp_path / "state.db")
+    state.start_session("s1", pid=os.getpid())  # this process: running
+    assert main(["verify"]) == 0
+    assert "s1  7 records, intact, still running." in capsys.readouterr().out
+    state.end_session("s1")
+    assert main(["verify"]) == 0
+    assert "intact, not closed: the gateway stopped" in capsys.readouterr().out
 
 
 def test_log_shows_the_latest_records(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

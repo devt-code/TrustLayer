@@ -222,8 +222,9 @@ def format_records(records: Sequence[Record]) -> str:
     return "\n".join(lines)
 
 
-def format_reports(reports: Sequence[ChainReport]) -> str:
-    """What `trustlayer verify` prints."""
+def format_reports(reports: Sequence[ChainReport], running: frozenset[str] = frozenset()) -> str:
+    """What `trustlayer verify` prints. `running` names the sessions whose gateway is still
+    running, which haven't been closed yet for that reason."""
     lines = []
     for report in reports:
         size = f"{report.records} record{'' if report.records == 1 else 's'}"
@@ -231,6 +232,8 @@ def format_reports(reports: Sequence[ChainReport]) -> str:
             state = f"BROKEN at record {report.broken.index}: {_WHY[report.broken.why]}"
         elif report.closed:
             state = f"intact, closed. Latest digest {report.head[:12]}…"
+        elif report.session_id in running:
+            state = f"intact, still running. Latest digest {report.head[:12]}…"
         else:
             state = (
                 f"intact, not closed: the gateway stopped without closing the session, or "

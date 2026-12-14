@@ -358,3 +358,15 @@ def test_decline_answers_a_held_call_with_a_no(
     answer = state.take_answer("s", "k")
     assert answer is not None and not answer.approved
     assert main(["decline", "ABCDEF", "--state", str(path)]) == 2
+
+
+def test_a_held_call_names_the_command_that_runs_this_copy(tmp_path: Path) -> None:
+    world = build_world({"issues": [ISSUE]})
+    state = StateStore(tmp_path / "state.db")
+    guard = guard_for(world, state=state, cli="~/.venvs/trustlayer/bin/trustlayer")
+    held = session(world, guard, [("issues_read_issue", {"id": "7"}), ("mail_send_email", SEND)])
+    [hold] = state.waiting()
+    assert held[-1].is_error
+    assert f"run `~/.venvs/trustlayer/bin/trustlayer approve {hold.code}` in a terminal" in (
+        as_text(held[-1].content)
+    )

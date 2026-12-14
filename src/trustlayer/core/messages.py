@@ -42,11 +42,14 @@ def approval_request(call: ToolCall, reasons: Sequence[Reason], arguments: Seque
     )
 
 
-def held(call: ToolCall, reasons: Sequence[Reason], code: str, minutes: int) -> str:
-    """For a call held until the user approves it from a terminal."""
+def held(
+    call: ToolCall, reasons: Sequence[Reason], code: str, minutes: int, command: str = "trustlayer"
+) -> str:
+    """For a call held until the user approves it from a terminal. `command` is how the
+    user runs TrustLayer there: plain `trustlayer` only if it's on their PATH."""
     return (
         f"TrustLayer is holding {call.name} until the user approves it. "
-        f"{_why(reasons, Action.ASK)} Tell the user to run `trustlayer approve {code}` in a "
+        f"{_why(reasons, Action.ASK)} Tell the user to run `{command} approve {code}` in a "
         f"terminal within {minutes} minutes, then try exactly the same call once more. Don't "
         "try to reach the same result another way."
     )

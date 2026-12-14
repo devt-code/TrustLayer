@@ -59,6 +59,7 @@ from trustlayer.gateway.config import (
     expand,
 )
 from trustlayer.gateway.guard import LAYERS, Answer, Approver, AskClient, Guard, Outcome, call_key
+from trustlayer.gateway.setup import cli_command
 from trustlayer.gateway.state import StateStore
 from trustlayer.gateway.state import default_path as state_path
 from trustlayer.models import load_injection, load_scorecard
@@ -287,8 +288,8 @@ async def scan_tools(
 
 
 def guard_for(config: GatewayConfig) -> Guard:
-    """A guard with every layer on, the configured policy and pins, both models, and the
-    audit log on disk."""
+    """A guard with every layer on, the configured policy and pins, both models, the
+    audit log on disk, and the command a held call tells the user to run."""
     core = Config(
         policy=load_policy(config.policy),
         layers=LAYERS,
@@ -299,7 +300,7 @@ def guard_for(config: GatewayConfig) -> Guard:
     state = StateStore(state_path())
     servers = (spec.name for spec in config.servers)
     pins = config.pins or default_pins_path()  # the guard reads it, and again when it changes
-    return Guard(core, servers=servers, store=store, state=state, pins_path=pins)
+    return Guard(core, servers=servers, store=store, state=state, pins_path=pins, cli=cli_command())
 
 
 async def _flush_every(seconds: float, guard: Guard) -> None:

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -204,6 +205,21 @@ def _serve(config_path: str) -> int:
     return 0
 
 
+def _running_sessions() -> frozenset[str]:
+    """The sessions whose gateway is still running, if TrustLayer's state says so."""
+    from trustlayer.gateway.state import StateStore, default_path
+
+    if not default_path().exists():
+        return frozenset()
+    try:
+        store = StateStore(default_path())
+        running = frozenset(info.session_id for info in store.sessions() if info.running)
+        store.close()
+    except Exception:  # the state only adds a word to the report; verify works without it
+        return frozenset()
+    return running
+
+
 def _log(db: str | None, session: str | None, limit: int) -> int:
     from trustlayer.gateway.auditlog import AuditLogError, default_path, format_records, read_latest
 
@@ -224,7 +240,7 @@ def _verify(db: str | None) -> int:
     except AuditLogError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    print(format_reports(reports))
+    print(format_reports(reports, _running_sessions()))
     return 1 if any(report.broken is not None for report in reports) else 0
 
 
@@ -472,7 +488,7 @@ def _target(client: str, project: str | None, client_config: str | None) -> Any:
 
 
 def _init(target: Any, *, dry_run: bool, testrange: bool, yes: bool) -> int:
-    from trustlayer.gateway.setup import SetupError, apply, format_plan, plan_init
+    from trustlayer.gateway.setup import SetupError, apply, cli_command, format_plan, plan_init
 
     try:
         plan = plan_init(target, testrange=testrange)
@@ -500,12 +516,12 @@ def _init(target: Any, *, dry_run: bool, testrange: bool, yes: bool) -> int:
         if backup
         else "Done. There was no file to back up."
     )
+    cli = cli_command()  # plain `trustlayer` only when that's this copy on PATH
+    gateway = shlex.quote(str(plan.gateway))
     print("\nNext:")
-    print(
-        f"1. Approve the tools your servers offer now: trustlayer pin --scan --config {plan.gateway}"
-    )
+    print(f"1. Approve the tools your servers offer now: {cli} pin --scan --config {gateway}")
     print(f"2. {target.after}")
-    print(f"3. To go back at any time: {target.undo_command}")
+    print(f"3. To go back at any time: {target.undo_command(cli)}")
     return 0
 
 
@@ -522,11 +538,16 @@ def _undo(target: Any, *, force: bool, yes: bool) -> int:
     except (OSError, SetupError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if done.restored is None:
+    if done.how == "removed":
         print(f"Removed {done.path}: there was no file there before init.")
+    elif done.how == "restored":
+        print(f"Restored {done.path} from {done.backup}.")
     else:
-        print(f"Restored {done.path} from {done.restored}.")
-    print(target.after)
+        print(
+            f"Put back the servers in {done.path} as they were before init. The client's "
+            "other changes to the file since then stay."
+        )
+    print(target.reload)  # not target.after: that's init's next step
     return 0
 
 

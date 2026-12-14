@@ -16,10 +16,16 @@
    you, and nothing here ever prints an entry's arguments or environment.
 
 `--testrange` adds the test range's fake servers too: a safe way to try the gateway in a
-real client, canaries included. The gateway config then uses the test range's policy.
+real client, canaries included, with one attack planted in the issues (see
+`trustlayer.gateway.testrange`). The gateway config then uses the test range's policy.
 
-`undo` puts the backup back, byte for byte, unless the file changed since `init`, say
-because a server was added there: then it says so, and needs `--force`.
+`undo` puts the backup back, byte for byte, when the file holds what `init` wrote. Clients
+save their own files again, though: Claude Desktop puts its settings in another order when
+it starts, and Claude Code keeps its state in the same file as its servers. So the same
+JSON in another order or spacing counts as unchanged, and when only the rest of the file
+changed since `init`, undo puts back just the servers and keeps the rest. If the servers
+themselves changed, say because one was added there, it says so and needs `--force`, which
+puts back the servers from before `init` all the same.
 
 Claude Code rewrites `~/.claude.json` while it runs, so quit every Claude Code session
 before running `init` or `undo` for it. A project's `.mcp.json` has no such problem.
@@ -34,6 +40,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import time
@@ -70,10 +77,18 @@ class Target:
     client: str = ""  # as `--client` names it
     project: Path | None = None  # for a project's .mcp.json
 
+    def undo_command(self, cli: str = "trustlayer") -> str:
+        """The command that puts the client's file back, with `cli` running TrustLayer."""
+        project = f" --project {shlex.quote(str(self.project))}" if self.project else ""
+        return f"{cli} undo --client {self.client}{project}"
+
     @property
-    def undo_command(self) -> str:
-        project = f" --project {self.project}" if self.project else ""
-        return f"trustlayer undo --client {self.client}{project}"
+    def reload(self) -> str:
+        """What the user does after undo, for the client to read its file again."""
+        if self.client == "claude-desktop":
+            return f"Quit {self.label} completely and open it again, so it reads the config."
+        where = f" in {self.project}" if self.project else ""
+        return f"Start a new {self.label} session{where}, so it reads the config."
 
 
 def target_for(client: str, *, project: Path | None = None, config: Path | None = None) -> Target:
@@ -120,6 +135,29 @@ def gateway_command() -> list[str]:
     if uvx and "archive-v0" in sys.prefix:  # pinned, so a later release can't slip in
         return [uvx, f"mcp-trustlayer=={__version__}"]
     return [sys.executable, "-m", "trustlayer.cli"]
+
+
+def cli_command() -> str:
+    """How the user runs this TrustLayer's commands in a terminal, for the next steps init
+    prints and a held call's code: plain `trustlayer` only when that's this copy on PATH.
+    A development install and `uvx` put nothing there."""
+    if "archive-v0" in sys.prefix:  # a throwaway uvx environment, as in gateway_command
+        return f"uvx mcp-trustlayer=={__version__}"
+    script = Path(sys.executable).parent / "trustlayer"
+    found = shutil.which("trustlayer")
+    if found and script.exists() and Path(found).resolve() == script.resolve():
+        return "trustlayer"
+    if script.exists():
+        return _shown(script)
+    return f"{_shown(Path(sys.executable))} -m trustlayer.cli"
+
+
+def _shown(path: Path) -> str:
+    """A path as a shell takes it, with the home folder written as ~."""
+    try:
+        return f"~/{shlex.quote(str(path.relative_to(Path.home())))}"
+    except ValueError:
+        return shlex.quote(str(path))
 
 
 @dataclass
@@ -186,7 +224,7 @@ def plan_init(
                 )
             gateway_servers[server] = {
                 "command": sys.executable,
-                "args": ["-m", "trustlayer.gateway.testrange", server],
+                "args": ["-m", "trustlayer.gateway.testrange", server, "--demo"],
             }
     if not gateway_servers:
         raise SetupError(
@@ -242,7 +280,8 @@ def apply(plan: Plan, *, home: Path | None = None) -> Path | None:
 @dataclass(frozen=True, slots=True)
 class Undone:
     path: Path
-    restored: Path | None  # the backup put back, or None when init created the file
+    how: str  # "restored": the backup, whole; "removed": init made the file; "servers": just those
+    backup: Path | None
     forced: bool
 
 
@@ -255,23 +294,87 @@ def undo(target: Target, *, home: Path | None = None, force: bool = False) -> Un
         raise SetupError(f"init hasn't changed {target.label}'s config, so there's nothing to undo")
     entry = entries[-1]
     path = Path(entry["path"])
+    backup = None if entry["backup"] is None else Path(entry["backup"])
+    original = None if backup is None else backup.read_bytes()
     current = path.read_bytes() if path.exists() else None
-    changed = current is None or hashlib.sha256(current).hexdigest() != entry["written"]
-    if changed and not force:
+    servers_kept, rest_kept, now = _since_init(current, original, entry, target)
+    if not servers_kept and not force:
         raise SetupError(
-            f"{path} changed since init, perhaps a server was added there. Undo would throw "
-            "those changes away; run it again with --force to restore the backup anyway"
+            f"the servers in {path} changed since init, perhaps one was added there. Undo "
+            "would put back the servers from before init and drop those changes; run it "
+            "again with --force to do that anyway"
         )
-    if entry["backup"] is None:  # there was no file before init
-        if path.exists():
-            path.unlink()
-        restored = None
-    else:
-        restored = Path(entry["backup"])
-        _write(path, restored.read_bytes(), int(entry["mode"]))
+    if now is None or rest_kept:  # nothing else to keep: the file as it was, whole
+        if original is None:  # there was no file before init
+            path.unlink(missing_ok=True)
+            how = "removed"
+        else:
+            _write(path, original, int(entry["mode"]))
+            how = "restored"
+    else:  # the client changed the rest since init: keep that, and put back the servers
+        _put_back_servers(now, original, target, path)
+        _write(path, _dump(now), path.stat().st_mode & 0o777)
+        how = "servers"
     entry["undone"] = time.strftime("%Y%m%d-%H%M%S")
     _write(home / "backups" / MANIFEST, _dump(manifest), 0o600)
-    return Undone(path, restored, changed)
+    return Undone(path, how, backup, forced=not servers_kept)
+
+
+def _since_init(
+    current: bytes | None, original: bytes | None, entry: dict[str, Any], target: Target
+) -> tuple[bool, bool, dict[str, Any] | None]:
+    """How the client's file changed since init: whether its servers are still the ones
+    init wrote, whether the rest is as it was before init (order and spacing aside), and
+    the file as it is now, or None when it's gone or can't be read."""
+    if current is None:
+        return True, True, None  # gone, so putting the backup back loses nothing
+    path = Path(entry["path"])
+    try:
+        now = _parse(current, path)
+        servers = _servers(now, target)
+        before = {} if original is None else _parse(original, path)
+    except SetupError:
+        return False, True, None
+    written = copy.deepcopy(before)  # what init wrote, if these are still its servers
+    _set_servers(written, target, copy.deepcopy(servers))
+    servers_kept = hashlib.sha256(_dump(written)).hexdigest() == entry["written"]
+    rest_kept = _canonical(_without_servers(now, target)) == _canonical(
+        _without_servers(before, target)
+    )
+    return servers_kept, rest_kept, now
+
+
+def _put_back_servers(
+    now: dict[str, Any], original: bytes | None, target: Target, path: Path
+) -> None:
+    """Give the file as it is now the servers it had before init, or none if it had none."""
+    found: Any = {} if original is None else _parse(original, path)
+    for key in target.keys:
+        found = found.get(key) if isinstance(found, dict) else None
+    if found is None:
+        _drop_servers(now, target)
+    else:
+        _set_servers(now, target, found)
+
+
+def _without_servers(data: dict[str, Any], target: Target) -> dict[str, Any]:
+    """A copy of the file without its servers: the part init leaves alone."""
+    rest = copy.deepcopy(data)
+    _drop_servers(rest, target)
+    return rest
+
+
+def _drop_servers(data: dict[str, Any], target: Target) -> None:
+    holder: Any = data
+    for key in target.keys[:-1]:
+        holder = holder.get(key) if isinstance(holder, dict) else None
+    if isinstance(holder, dict):
+        holder.pop(target.keys[-1], None)
+
+
+def _canonical(data: Any) -> str:
+    """The same JSON gives the same text, whatever the order of its keys and its spacing."""
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def format_plan(plan: Plan, *, dry_run: bool) -> str:

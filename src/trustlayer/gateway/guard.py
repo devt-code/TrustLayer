@@ -162,6 +162,7 @@ class Guard:
         store: AuditLog | None = None,
         state: StateStore | None = None,
         pins_path: Path | None = None,
+        cli: str = "trustlayer",
     ) -> None:
         self.config = config
         self.servers = frozenset(servers)
@@ -180,10 +181,11 @@ class Guard:
         self._closed = False
         self.client = ""  # the client's name and version, once the server learns them
         self.pins_path = pins_path
+        self.cli = cli  # how the user runs TrustLayer in a terminal, for held calls
         self._pins_stamp: int | None = None  # when the pins file last changed, as read
         self._listed: tuple[ToolDefinition, ...] | None = None  # the last tool list checked
         self._reset_seen = self.clock()  # resets asked for before this don't apply
-        self._touched: tuple[float, tuple[str, ...], tuple[str, ...]] = (0.0, (), ())
+        self._touched: tuple[float, tuple[str, ...], tuple[str, ...], str] = (0.0, (), (), "")
         self._reload_pins(refresh=False)
 
     def split(self, name: str) -> tuple[str, str] | None:
@@ -227,7 +229,9 @@ class Guard:
         """Check a tool list against the pins: what the agent gets to see."""
         async with self._turn:
             self._reload_pins(refresh=False)
-            return self._inspect_listing(tools)
+            listing = self._inspect_listing(tools)
+            self._touch()  # the client has said who it is by now: the row shows it at once
+            return listing
 
     def _inspect_listing(self, tools: Sequence[ToolDefinition]) -> ToolsDecision:
         listing, self.session = engine.inspect_tools(self.config, self.session, tools)
@@ -430,7 +434,7 @@ class Guard:
                 call, decision, proceed=False, message=messages.unanswered(call, decision.reasons)
             )
         self._write(log_held(self._last, call, f"code {hold.code}", self._canaries), urgent=True)
-        message = messages.held(call, decision.reasons, hold.code, HOLD_MINUTES)
+        message = messages.held(call, decision.reasons, hold.code, HOLD_MINUTES, self.cli)
         return Outcome(call, decision, proceed=False, message=message)
 
     def _apply_resets(self) -> None:
@@ -504,16 +508,16 @@ class Guard:
             pass
 
     def _touch(self, *, force: bool = False) -> None:
-        """Update the session's row: at once when its taint or approvals changed, and
-        otherwise every few seconds at most."""
+        """Update the session's row: at once when its taint, approvals or client changed,
+        and otherwise every few seconds at most."""
         if self.state is None:
             return
         session = self.session
         tainted = tuple(session.tainted_by)
         approved = tuple(sorted(session.approved_destinations | session.approved_tools))
         now = self.clock()
-        last_at, last_tainted, last_approved = self._touched
-        unchanged = tainted == last_tainted and approved == last_approved
+        last_at, last_tainted, last_approved, last_client = self._touched
+        unchanged = (tainted, approved, self.client) == (last_tainted, last_approved, last_client)
         if not force and unchanged and now - last_at < TOUCH_SECONDS:
             return
         try:
@@ -526,7 +530,7 @@ class Guard:
             )
         except Exception:
             return
-        self._touched = (now, tainted, approved)
+        self._touched = (now, tainted, approved, self.client)
 
     def masked_arguments(self, call: ToolCall) -> tuple[str, ...]:
         """A call's arguments with every secret masked, for an approval prompt."""

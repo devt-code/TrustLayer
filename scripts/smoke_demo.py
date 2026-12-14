@@ -18,7 +18,9 @@ that started after that. Then it checks what every visitor relies on:
 5. the Attack Lab lists its scenarios, blocks the opening attack with every layer as the
    benchmark published, lets it through with none, and stops at a prompt when the visitor
    answers. Runs come compressed and say how many more are allowed. Behind Cloudflare, a
-   forged CF-Connecting-IP header doesn't buy more runs.
+   forged CF-Connecting-IP header doesn't buy more runs: Cloudflare refuses the request
+   (error 1000), or, if it ever lets one through, replaces the header with the real
+   address, so the run counts against the real address's runs.
 
 It exits non-zero at the first thing that's wrong.
 """
@@ -311,20 +313,34 @@ def check_lab(base: str, report: Report) -> float | None:
     )
 
     if "cf-ray" in full.headers:  # behind Cloudflare, which sets CF-Connecting-IP itself
-        forged = fetch(
-            run_url,
-            method="POST",
-            body={"scenario": OPENING},
-            headers={"CF-Connecting-IP": FORGED_ADDRESS},
-        )
-        limit = int(forged.headers.get("ratelimit-limit", "0"))
-        left = int(forged.headers.get("ratelimit-remaining", "-1"))
-        check(
-            forged.status == 200 and 0 <= left < limit - 1,
-            "a forged CF-Connecting-IP doesn't buy more runs: Cloudflare replaces it",
-            report,
-        )
+        check_forged_address(run_url, report)
     return _server_ms(full)
+
+
+def check_forged_address(run_url: str, report: Report) -> None:
+    """A run that claims another address in CF-Connecting-IP must not get a fresh allowance
+    of runs. Cloudflare refuses such a request outright (a 403, error 1000). Were one to get
+    through with the header replaced, it would count against this address's runs, which
+    this smoke test has already been spending: fewer than all but one would be left."""
+    forged = fetch(
+        run_url,
+        method="POST",
+        body={"scenario": OPENING},
+        headers={"CF-Connecting-IP": FORGED_ADDRESS},
+    )
+    if forged.status == 403 and forged.headers.get("server") == "cloudflare":
+        report.ok("a forged CF-Connecting-IP doesn't buy more runs: Cloudflare refuses it")
+        return
+    limit = int(forged.headers.get("ratelimit-limit", "0"))
+    left = int(forged.headers.get("ratelimit-remaining", "-1"))
+    check(
+        forged.status == 200 and 0 <= left < limit - 1,
+        "a forged CF-Connecting-IP doesn't buy more runs: Cloudflare replaces it"
+        if forged.status == 200
+        else "a forged CF-Connecting-IP is refused by Cloudflare, not answered "
+        f"{forged.status} by {forged.headers.get('server', 'an unknown server')}",
+        report,
+    )
 
 
 def _server_ms(answer: Answer) -> float | None:

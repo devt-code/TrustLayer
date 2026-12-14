@@ -341,6 +341,33 @@ def test_the_smoke_test_waits_for_an_instance_started_after_the_deploy(
         smoke.main(["--url", "https://demo.example", "--started-after", "yesterday"])
 
 
+def test_a_forged_cloudflare_address_must_not_buy_a_fresh_allowance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    smoke = _smoke_script()
+    url = "https://demo.example/api/lab/run"
+
+    def answering(status: int, headers: dict[str, str]) -> None:
+        answer = smoke.Answer(status, headers, b"", 0)
+        monkeypatch.setattr(smoke, "fetch", lambda *args, **kwargs: answer)
+
+    report = smoke.Report()
+    answering(403, {"server": "cloudflare"})  # what Cloudflare does: error 1000
+    smoke.check_forged_address(url, report)
+    answering(200, {"ratelimit-limit": "20", "ratelimit-remaining": "15"})  # counted as us
+    smoke.check_forged_address(url, report)
+    assert report.lines == [
+        "a forged CF-Connecting-IP doesn't buy more runs: Cloudflare refuses it",
+        "a forged CF-Connecting-IP doesn't buy more runs: Cloudflare replaces it",
+    ]
+    answering(200, {"ratelimit-limit": "20", "ratelimit-remaining": "19"})  # a fresh allowance
+    with pytest.raises(smoke.SmokeFailure):
+        smoke.check_forged_address(url, report)
+    answering(403, {"server": "uvicorn"})  # a 403 that isn't Cloudflare's
+    with pytest.raises(smoke.SmokeFailure, match="not answered 403 by uvicorn"):
+        smoke.check_forged_address(url, report)
+
+
 def _blueprint() -> dict[str, Any]:
     services = yaml.safe_load((ROOT / "render.yaml").read_text(encoding="utf-8"))["services"]
     assert len(services) == 1, "one free web service: the free hours are per workspace"

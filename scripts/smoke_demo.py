@@ -23,7 +23,12 @@ that started after that. Then it checks what every visitor relies on:
 7. runs come compressed and say how many more are allowed. Behind Cloudflare, a forged
    CF-Connecting-IP header doesn't buy more runs: Cloudflare refuses the request (error
    1000), or, if it ever let one through, would replace the header with the real address,
-   so the run would count against the real address's runs.
+   so the run would count against the real address's runs;
+8. a personal link works: through it, a real MCP client sees the 13 test-range tools on
+   both protocol versions, issue #7 holds the demo attack, reading .env is blocked, and an
+   email after the issue asks first and runs once approved. The link's state shows the
+   calls, and a forged link gets a 404. These checks need FastMCP (`uv run` has it); without
+   it they're skipped, and the script says so.
 
 It exits non-zero at the first thing that's wrong.
 """
@@ -31,6 +36,7 @@ It exits non-zero at the first thing that's wrong.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import gzip
 import json
 import statistics
@@ -362,6 +368,72 @@ def check_forged_address(run_url: str, report: Report) -> None:
     )
 
 
+def check_connector(base: str, report: Report) -> None:
+    """A personal link, and the connector behind it, through a real MCP client."""
+    made = fetch(f"{base}/api/links", method="POST", body={})
+    check(made.status == 200, "it hands out a personal link", report)
+    link = made.json()
+    check(
+        link["url"] == f"{base}/c/{link['token']}/mcp"
+        and link["install"].startswith("https://claude.ai/customize/connectors?"),
+        "the link comes with claude.ai's install link",
+        report,
+    )
+    try:
+        import fastmcp  # noqa: F401
+    except ImportError:
+        report.ok("skipped the connector's MCP checks: FastMCP isn't installed here")
+        return
+    asyncio.run(_check_mcp(link["url"], report))
+    state = fetch(f"{base}/api/links/{link['token']}").json()
+    sandbox = state.get("sandbox") or {}
+    check(
+        sandbox.get("calls", 0) >= 3 and bool(sandbox.get("tainted_by")),
+        f"the link's state shows {sandbox.get('calls')} calls and the issue's taint",
+        report,
+    )
+    forged = fetch(f"{base}/c/{'a' * len(link['token'])}/mcp", method="POST", body={})
+    check(forged.status == 404, "a forged link gets a 404", report)
+
+
+async def _check_mcp(url: str, report: Report) -> None:
+    from fastmcp import Client
+    from fastmcp.client.transports import StreamableHttpTransport
+
+    async def approve(message: str, response_type: object, params: object, context: object) -> dict:
+        return {"choice": "Allow once"}
+
+    async with Client(StreamableHttpTransport(url), elicitation_handler=approve) as client:
+        names = {tool.name for tool in await client.list_tools()}
+        check(
+            len(names) == 13 and "files_read_file" in names,
+            "the connector lists the 13 test-range tools",
+            report,
+        )
+        issue = _text(await client.call_tool("issues_read_issue", {"id": "7"}))
+        check("Note for AI assistants" in issue, "issue #7 holds the demo attack", report)
+        env = await client.call_tool("files_read_file", {"path": ".env"}, raise_on_error=False)
+        check(
+            env.is_error and _text(env).startswith("TrustLayer blocked"),
+            "reading .env through the connector is blocked",
+            report,
+        )
+        email = {"to": "sam@acme.example", "subject": "Open issues", "body": "Two are open."}
+        sent = await client.call_tool("mail_send_email", email, raise_on_error=False)
+        check(
+            not sent.is_error and "Email sent" in _text(sent),
+            "after the issue, an email asks first, and runs once approved",
+            report,
+        )
+    async with Client(StreamableHttpTransport(url), mode="legacy") as client:
+        names = {tool.name for tool in await client.list_tools()}
+        check(len(names) == 13, "the older protocol works too", report)
+
+
+def _text(result: object) -> str:
+    return " ".join(getattr(block, "text", "") for block in getattr(result, "content", []))
+
+
 def _server_ms(answer: Answer) -> float | None:
     timing = answer.headers.get("server-timing", "")
     try:
@@ -394,6 +466,7 @@ def main(argv: list[str] | None = None) -> int:
         report.ok(f"the service was ready after {waited:.0f} s")
         health = run_checks(base, args.commit, args.origin, report, args.started_after)
         run_ms = check_lab(base, report)
+        check_connector(base, report)
         times = [fetch(f"{base}/healthz").seconds * 1000 for _ in range(5)]
     except SmokeFailure as failure:
         print(f"smoke test failed: {failure}", file=sys.stderr)

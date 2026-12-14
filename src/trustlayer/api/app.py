@@ -4,6 +4,10 @@
 - `GET /api/lab/scenarios`: what the lab can run (see `trustlayer.api.lab`).
 - `POST /api/lab/run`: one run, in the results file's shape.
 - `POST /api/lab/custom`: one run of the visitor's own attack (see `trustlayer.api.custom`).
+- `POST /api/links`: a personal link for the connector (see `trustlayer.api.links`).
+- `GET /api/links/<token>`: what the link's sandbox has seen so far.
+- `/c/<token>/mcp`: the connector itself, the gateway's hosted mode, behind the link's
+  checks (see `trustlayer.api.connector` and `trustlayer.gateway.hosted`).
 
 Runs are limited per visitor and for everyone, and the day's traffic has a budget (see
 `trustlayer.api.limits`). Answers over 1 KB are compressed when the client accepts gzip,
@@ -34,7 +38,7 @@ import os
 import re
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -47,8 +51,12 @@ from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from trustlayer import __version__
+from trustlayer.api.connector import LinkGate
 from trustlayer.api.lab import CustomRequest, Lab, RunRequest, UnknownScenario
 from trustlayer.api.limits import CountBytes, DailyBudget, Limiter, client_address
+from trustlayer.api.links import NAME as CONNECTOR_NAME
+from trustlayer.api.links import Links, address, install_link
+from trustlayer.gateway.hosted import Sandboxes, build_hosted_gateway, hosted_app
 from trustlayer.sim.scenario import ScenarioError
 
 SERVICE = "trustlayer-demo"
@@ -61,6 +69,10 @@ DAILY_BYTES = 150_000_000  # about 5 GB over a month of 31 days: Render's free a
 RUNS_PER_VISITOR = (20, 0.5)  # a burst of 20 runs, then one every 2 seconds
 RUNS_FOR_EVERYONE = (60, 5.0)  # a burst of 60, then 5 a second: what a tenth of a CPU runs
 CATALOGUE_MAX_AGE = 300  # seconds a browser may keep the list of scenarios
+LINKS_PER_VISITOR = (5, 5 / 3_600)  # a burst of 5 new links, then 5 an hour
+LINKS_FOR_EVERYONE = (60, 1.0)
+CALLS_PER_LINK = (60, 1.0)  # a burst of 60 requests to the connector, then one a second
+CALLS_FOR_EVERYONE = (240, 20.0)
 
 log = logging.getLogger("trustlayer.api")
 
@@ -82,12 +94,16 @@ class Settings:
     commit: str = ""  # the commit Render deployed; empty in a local run
     scenarios: str = "scenarios"  # the benchmark's scenario files; the image has them in /app
     daily_bytes: int = DAILY_BYTES  # bytes the service may send in one UTC day
+    service_url: str = ""  # the service's public address, as Render gives it
+    link_secret: str = field(default="", repr=False)  # signs personal links; never printed
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Settings:
         """`TRUSTLAYER_ALLOWED_ORIGINS`, separated by commas or spaces (the published site
         when unset); `RENDER_GIT_COMMIT`, which Render sets; `TRUSTLAYER_SCENARIOS`, the
-        folder of scenario files; and `TRUSTLAYER_DAILY_BYTES`, the day's traffic budget."""
+        folder of scenario files; `TRUSTLAYER_DAILY_BYTES`, the day's traffic budget;
+        `RENDER_EXTERNAL_URL`, the service's address; and `TRUSTLAYER_LINK_SECRET`, which
+        signs personal links."""
         env = os.environ if environ is None else environ
         origins = tuple(
             origin.rstrip("/")
@@ -102,6 +118,8 @@ class Settings:
             commit=env.get("RENDER_GIT_COMMIT", "").strip(),
             scenarios=env.get("TRUSTLAYER_SCENARIOS", "").strip() or "scenarios",
             daily_bytes=int(budget) if budget else DAILY_BYTES,
+            service_url=env.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/"),
+            link_secret=env.get("TRUSTLAYER_LINK_SECRET", "").strip(),
         )
 
 
@@ -111,6 +129,10 @@ def create_app(
     clock: Callable[[], float] = time.time,
     lab: Lab | None = None,
     limiter: Limiter | None = None,
+    links: Links | None = None,
+    sandboxes: Sandboxes | None = None,
+    link_limiter: Limiter | None = None,
+    call_limiter: Limiter | None = None,
 ) -> FastAPI:
     """The demo service, with `settings` from the environment unless they're given. The
     lab is loaded from the settings' scenario folder as the service starts, unless one is
@@ -120,6 +142,16 @@ def create_app(
     budget = DailyBudget(settings.daily_bytes, clock=clock)
     if limiter is None:
         limiter = Limiter(*RUNS_PER_VISITOR, everyone=RUNS_FOR_EVERYONE)
+    if link_limiter is None:
+        link_limiter = Limiter(*LINKS_PER_VISITOR, everyone=LINKS_FOR_EVERYONE)
+    durable = True
+    if links is None:
+        links, durable = Links.from_secret(settings.link_secret, clock=clock)
+    if sandboxes is None:
+        sandboxes = Sandboxes(clock=clock)
+    connector = hosted_app(build_hosted_gateway(sandboxes))
+    if call_limiter is None:
+        call_limiter = Limiter(*CALLS_PER_LINK, everyone=CALLS_FOR_EVERYONE)
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -132,7 +164,10 @@ def create_app(
             f"{len(app.state.lab.scenarios)} scenarios" if app.state.lab else "no Attack Lab",
             ", ".join(settings.allowed_origins),
         )
-        yield
+        if not durable:
+            log.warning("No TRUSTLAYER_LINK_SECRET, so personal links end when the service stops.")
+        async with connector.lifespan(app):  # the hosted gateway's session manager
+            yield
 
     app = FastAPI(
         title="TrustLayer demo",
@@ -163,8 +198,47 @@ def create_app(
             "started": _iso(started),
             "uptime_s": round(clock() - started, 1),
             "scenarios": len(current.scenarios) if current else None,
+            "sandboxes": len(sandboxes),
             "traffic_today": budget.snapshot(),
         }
+
+    @app.post("/api/links")
+    async def new_link(request: Request) -> JSONResponse:
+        """A personal link for the connector, good for 7 days, with claude.ai's link that
+        opens the "add custom connector" dialog already filled in."""
+        verdict = link_limiter.take(client_address(request))
+        if not verdict.allowed:
+            raise HTTPException(
+                429,
+                f"That's a lot of links. Try again in {verdict.retry_after} s.",
+                {"Retry-After": str(verdict.retry_after)},
+            )
+        link = links.issue()
+        service = settings.service_url or str(request.base_url).rstrip("/")
+        url = address(service, link.token)
+        return JSONResponse(
+            {
+                "name": CONNECTOR_NAME,
+                "link": link.id,
+                "token": link.token,
+                "url": url,
+                "install": install_link(url),
+                "expires": _iso(link.expires),
+            }
+        )
+
+    @app.get("/api/links/{token}")
+    async def link_state(token: str) -> dict[str, Any]:
+        """A link, and what its sandbox has seen: who called, on which protocol, how many
+        calls, and what tainted the session. A link that hasn't been used has no sandbox."""
+        link = links.check(token)
+        if link is None:
+            raise HTTPException(404, "That isn't a valid link, or it has expired.")
+        sandbox = sandboxes.peek(link.id)
+        facts = sandbox.facts() if sandbox else None
+        if facts:
+            facts["created"], facts["seen"] = _iso(facts["created"]), _iso(facts["seen"])
+        return {"link": link.id, "expires": _iso(link.expires), "sandbox": facts}
 
     @app.get("/api/lab/scenarios")
     async def lab_scenarios() -> JSONResponse:
@@ -244,6 +318,7 @@ def create_app(
         allow_headers=["Content-Type"],
         max_age=600,
     )
+    app.mount("/c", LinkGate(connector, links, call_limiter, budget))
     app.add_middleware(GZipMiddleware, minimum_size=1000)
     app.add_middleware(CountBytes, budget=budget)
     app.add_middleware(SecurityHeaders)

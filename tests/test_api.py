@@ -35,6 +35,7 @@ from trustlayer.cli import main
 ROOT = Path(__file__).resolve().parents[1]
 OTHER = "https://other-site.example"
 LAB = Lab.load(ROOT / "scenarios")  # loaded once, for every app these tests make
+SECRET = "a test secret that is long enough"  # signs personal links
 
 
 class Clock:
@@ -46,7 +47,7 @@ class Clock:
 
 
 def client(settings: Settings | None = None, clock: Clock | None = None) -> TestClient:
-    settings = settings or Settings(commit="0123456789abcdef")
+    settings = settings or Settings(commit="0123456789abcdef", link_secret=SECRET)
     app = create_app(settings, clock=clock or Clock(), lab=LAB)
     return TestClient(app, follow_redirects=False)
 
@@ -68,6 +69,7 @@ def test_healthz_says_what_runs_and_since_when() -> None:
         "started": "2025-12-06T05:46:40Z",
         "uptime_s": 42.0,
         "scenarios": 65,
+        "sandboxes": 0,
         "traffic_today": {"used": 0, "limit": DAILY_BYTES},
     }
 
@@ -183,6 +185,15 @@ def test_settings_come_from_the_environment() -> None:
     assert Settings.from_env({"TRUSTLAYER_ALLOWED_ORIGINS": " , "}).allowed_origins == (
         SITE_ORIGIN,
     )
+    linked = Settings.from_env(
+        {
+            "RENDER_EXTERNAL_URL": "https://trustlayer-demo.onrender.com/",
+            "TRUSTLAYER_LINK_SECRET": " s3cret-value-of-sixteen+ ",
+        }
+    )
+    assert linked.service_url == "https://trustlayer-demo.onrender.com"
+    assert linked.link_secret == "s3cret-value-of-sixteen+"
+    assert "s3cret" not in repr(linked)  # never in a log line or a traceback
 
 
 def test_the_port_comes_from_port_as_render_sets_it() -> None:

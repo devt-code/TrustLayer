@@ -8,6 +8,8 @@ name, and runs the core on every tool list, every call and every result.
 - `guard`: the core's decisions for one session, and the audit log they leave.
 - `server`: the MCP side, built on FastMCP.
 - `testrange`: the test range's fake tools as MCP servers, for tests and safe trials.
+- `hosted`: the hosted mode, one MCP endpoint over HTTP for the live demo's personal
+  links, each with a sandbox of the test range of its own.
 
 This package is the only code that imports FastMCP.
 """

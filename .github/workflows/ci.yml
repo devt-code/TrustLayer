@@ -95,6 +95,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "0.11.7"
+          enable-cache: true
+
+      # The smoke test talks MCP through FastMCP's client, a runtime dependency.
+      - name: Install what the smoke test needs
+        run: uv sync --locked --no-default-groups
+
       - name: Build the image
         run: docker build --tag trustlayer-demo .
 
@@ -105,7 +114,9 @@ jobs:
           --env PORT=10000 --env RENDER_GIT_COMMIT="$GITHUB_SHA" trustlayer-demo
 
       - name: Smoke-test it
-        run: python3 scripts/smoke_demo.py --url http://localhost:10000 --commit "$GITHUB_SHA" --wait 60
+        run: >-
+          uv run --no-sync python scripts/smoke_demo.py --url http://localhost:10000
+          --commit "$GITHUB_SHA" --wait 60
 
       - name: Show its log
         if: always()
@@ -126,6 +137,14 @@ jobs:
       RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
     steps:
       - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "0.11.7"
+          enable-cache: true
+
+      - name: Install what the smoke test needs
+        run: uv sync --locked --no-default-groups
 
       # Render deploys only what CI sends it: this commit, once its checks have passed.
       - name: Ask Render to deploy this commit
@@ -150,7 +169,7 @@ jobs:
         env:
           ASKED_AT: ${{ steps.deploy.outputs.asked_at }}
         run: >-
-          python3 scripts/smoke_demo.py --url "$DEMO_URL" --commit "$GITHUB_SHA"
+          uv run --no-sync python scripts/smoke_demo.py --url "$DEMO_URL" --commit "$GITHUB_SHA"
           --started-after "$ASKED_AT" --wait 1500
 
   deploy:

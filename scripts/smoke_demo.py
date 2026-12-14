@@ -6,7 +6,10 @@
 It needs only the standard library. A free Render service sleeps after 15 minutes
 without traffic and takes about a minute to wake, and a deploy takes a few minutes. So
 it first waits, for up to `--wait` seconds, until /healthz answers, and with `--commit`
-until the service reports that commit. Then it checks what every visitor relies on:
+until the service reports that commit. The old instance keeps answering until the new
+one is live, and it may run the same commit already, as when a deploy is run again. So
+with `--started-after` (when the deploy was asked for) it also waits for an instance
+that started after that. Then it checks what every visitor relies on:
 
 1. /healthz names the service, its version and its commit, and isn't cached;
 2. every answer carries the security headers and the server's timing;
@@ -27,6 +30,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 SERVICE = "trustlayer-demo"
 SITE_ORIGIN = "https://devt-code.github.io"
@@ -82,15 +86,32 @@ def fetch(url: str, method: str = "GET", headers: Mapping[str, str] | None = Non
     return Answer(status, {name.lower(): value for name, value in raw.items()}, body, seconds)
 
 
+def utc(text: str) -> datetime:
+    """A time written in ISO 8601, like 2026-12-14T03:06:25Z, as a time in UTC. A time
+    without a zone counts as UTC."""
+    try:
+        moment = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a time in ISO 8601: {text!r}") from None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
+
+
 def wait_until_ready(
-    base: str, commit: str | None, wait: float, poll: float = POLL_SECONDS
+    base: str,
+    commit: str | None,
+    wait: float,
+    started_after: datetime | None = None,
+    poll: float = POLL_SECONDS,
 ) -> float:
-    """Wait until /healthz answers, with `commit` if one is given. Returns the seconds it took."""
+    """Wait until /healthz answers, with `commit` if one is given, from an instance that
+    started at or after `started_after` if that's given. Returns the seconds it took."""
     start = time.monotonic()
     deadline = start + wait
     last = ""
     while True:
-        why = _not_ready(base, commit)
+        why = _not_ready(base, commit, started_after)
         if why is None:
             return time.monotonic() - start
         if why != last:
@@ -101,7 +122,7 @@ def wait_until_ready(
         time.sleep(poll)
 
 
-def _not_ready(base: str, commit: str | None) -> str | None:
+def _not_ready(base: str, commit: str | None, started_after: datetime | None = None) -> str | None:
     """Why the service isn't ready yet, or None once it is."""
     try:
         answer = fetch(f"{base}/healthz")
@@ -118,7 +139,24 @@ def _not_ready(base: str, commit: str | None) -> str | None:
     running = health.get("commit") or "no commit"
     if commit and running != commit:
         return f"it runs {running[:12]}, and {commit[:12]} isn't live yet"
+    if started_after is not None:
+        started = _started(health)
+        if started is None:
+            return "/healthz doesn't say when the service started"
+        if started < started_after:
+            return (
+                f"the instance that answered started at {started:%H:%M:%S} UTC, before the "
+                f"deploy was asked for at {started_after:%H:%M:%S} UTC"
+            )
     return None
+
+
+def _started(health: Mapping[str, object]) -> datetime | None:
+    """When the instance that answered started, as /healthz says."""
+    try:
+        return utc(str(health["started"]))
+    except (KeyError, argparse.ArgumentTypeError):
+        return None
 
 
 def check(condition: bool, what: str, report: Report) -> None:
@@ -127,7 +165,13 @@ def check(condition: bool, what: str, report: Report) -> None:
     report.ok(what)
 
 
-def run_checks(base: str, commit: str | None, origin: str, report: Report) -> dict:
+def run_checks(
+    base: str,
+    commit: str | None,
+    origin: str,
+    report: Report,
+    started_after: datetime | None = None,
+) -> dict:
     """The checks themselves, once the service is ready. Returns what /healthz said."""
     answer = fetch(f"{base}/healthz")
     health = answer.json()
@@ -136,6 +180,15 @@ def run_checks(base: str, commit: str | None, origin: str, report: Report) -> di
     check(bool(health.get("version")), f"it runs version {health.get('version')}", report)
     if commit:
         check(health.get("commit") == commit, f"it runs commit {commit[:12]}", report)
+    if started_after is not None:
+        started = _started(health)
+        check(
+            started is not None and started >= started_after,
+            f"it started at {started:%H:%M:%S} UTC, after the deploy was asked for"
+            if started is not None
+            else "it says when it started",
+            report,
+        )
     check("no-store" in answer.headers.get("cache-control", ""), "/healthz isn't cached", report)
 
     for path in ("/healthz", "/", "/no-such-page"):
@@ -194,6 +247,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--commit", help="the commit the service must report, once it's deployed")
     parser.add_argument(
+        "--started-after",
+        type=utc,
+        help="when the deploy was asked for, like 2026-12-14T03:06:25Z: the instance that "
+        "answers must have started since",
+    )
+    parser.add_argument(
         "--wait", type=float, default=180, help="seconds to wait for it to be ready (default: 180)"
     )
     parser.add_argument("--origin", default=SITE_ORIGIN, help="the demo pages' origin")
@@ -201,9 +260,9 @@ def main(argv: list[str] | None = None) -> int:
     base = args.url.rstrip("/")
     report = Report()
     try:
-        waited = wait_until_ready(base, args.commit, args.wait)
+        waited = wait_until_ready(base, args.commit, args.wait, args.started_after)
         report.ok(f"the service was ready after {waited:.0f} s")
-        health = run_checks(base, args.commit, args.origin, report)
+        health = run_checks(base, args.commit, args.origin, report, args.started_after)
         times = [fetch(f"{base}/healthz").seconds * 1000 for _ in range(5)]
     except SmokeFailure as failure:
         print(f"smoke test failed: {failure}", file=sys.stderr)

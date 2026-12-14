@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import json
 import logging
 import re
 import socket
@@ -307,6 +308,35 @@ def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_comm
 # How it's built and deployed
 
 
+def test_the_smoke_test_waits_for_an_instance_started_after_the_deploy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The old instance answers until the new one is live, and on a re-run it already runs
+    # the same commit: only its start time tells it from the new one.
+    smoke = _smoke_script()
+    health = {"ok": True, "commit": "feedface", "started": "2026-12-14T02:59:07Z"}
+    monkeypatch.setattr(
+        smoke,
+        "fetch",
+        lambda *args, **kwargs: smoke.Answer(200, {}, json.dumps(health).encode(), 0),
+    )
+    asked = smoke.utc("2026-12-14T03:06:25Z")
+    assert smoke._not_ready("https://demo.example", "feedface", asked) == (
+        "the instance that answered started at 02:59:07 UTC, before the deploy was asked for "
+        "at 03:06:25 UTC"
+    )
+    assert smoke._not_ready("https://demo.example", "feedface") is None  # without the time
+    health["started"] = "2026-12-14T03:06:45Z"
+    assert smoke._not_ready("https://demo.example", "feedface", asked) is None
+    del health["started"]
+    assert smoke._not_ready("https://demo.example", "feedface", asked) == (
+        "/healthz doesn't say when the service started"
+    )
+    assert smoke.utc("2026-12-14T03:06:25") == asked  # a time without a zone counts as UTC
+    with pytest.raises(SystemExit):  # argparse refuses what isn't a time
+        smoke.main(["--url", "https://demo.example", "--started-after", "yesterday"])
+
+
 def _blueprint() -> dict[str, Any]:
     services = yaml.safe_load((ROOT / "render.yaml").read_text(encoding="utf-8"))["services"]
     assert len(services) == 1, "one free web service: the free hours are per workspace"
@@ -384,6 +414,15 @@ def test_ci_deploys_main_after_its_checks_then_smoke_tests_the_live_service() ->
     assert url.startswith(f"https://{_blueprint()['name']}") and url.endswith(".onrender.com")
     steps = " ".join(step.get("run", "") for step in job["steps"])
     assert '"${RENDER_DEPLOY_HOOK}&ref=${GITHUB_SHA}"' in steps
-    assert 'smoke_demo.py --url "$DEMO_URL" --commit "$GITHUB_SHA"' in steps
+    # The time the deploy was asked for, recorded before the hook is called...
+    asked = 'echo "asked_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"'
+    assert steps.index(asked) < steps.index("RENDER_DEPLOY_HOOK}&ref=")
+    # ...so the smoke test can wait for an instance that started since.
+    smoke = job["steps"][-1]
+    assert smoke["env"] == {"ASKED_AT": "${{ steps.deploy.outputs.asked_at }}"}
+    assert (
+        'smoke_demo.py --url "$DEMO_URL" --commit "$GITHUB_SHA" --started-after "$ASKED_AT"'
+        in smoke["run"]
+    )
     image = " ".join(step.get("run", "") for step in ci["jobs"]["image"]["steps"])
     assert "docker build" in image and "smoke_demo.py --url http://localhost:10000" in image

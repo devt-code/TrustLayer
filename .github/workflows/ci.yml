@@ -136,14 +136,22 @@ jobs:
             echo "skipped=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # The new instance starts after this moment, which tells it from the old one.
+          echo "asked_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           curl --fail --silent --show-error --max-time 60 --request POST \
             --output /dev/null "${RENDER_DEPLOY_HOOK}&ref=${GITHUB_SHA}"
           echo "Render is deploying ${GITHUB_SHA}."
 
       # A build takes a few minutes, and a free service that slept takes about one more to wake.
+      # The old instance answers until the new one is live, and it may run this commit already
+      # (a re-run), so the smoke test waits for an instance that started after the deploy was asked for.
       - name: Wait for the live service to run it, then smoke-test it
         if: steps.deploy.outputs.skipped != 'true'
-        run: python3 scripts/smoke_demo.py --url "$DEMO_URL" --commit "$GITHUB_SHA" --wait 1500
+        env:
+          ASKED_AT: ${{ steps.deploy.outputs.asked_at }}
+        run: >-
+          python3 scripts/smoke_demo.py --url "$DEMO_URL" --commit "$GITHUB_SHA"
+          --started-after "$ASKED_AT" --wait 1500
 
   deploy:
     name: Deploy the results page

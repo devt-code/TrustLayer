@@ -160,7 +160,7 @@ def test_the_connector_shows_the_test_range_through_trustlayer(mode: str) -> Non
     assert env.is_error and text(env).startswith("TrustLayer blocked files.read_file")
 
 
-def test_a_client_that_can_ask_gets_trustlayer_s_prompt_and_others_are_declined() -> None:
+def test_a_client_that_can_ask_gets_trustlayer_s_prompt_and_others_are_held() -> None:
     async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
         token = (await new_link(http))["token"]
         outcomes = []
@@ -180,8 +180,9 @@ def test_a_client_that_can_ask_gets_trustlayer_s_prompt_and_others_are_declined(
 
     prompted, unasked, legacy = serve(work)
     assert prompted == (False, "Email sent to sam@acme.example")
-    for refused in (unasked, legacy):  # no prompt the client could show
-        assert refused[0] and "had no way to ask" in refused[1]
+    for held in (unasked, legacy):  # no prompt the client could show: held for the page
+        assert held[0] and held[1].startswith("TrustLayer is holding mail.send_email")
+        assert "on the TrustLayer demo page" in held[1]
 
 
 def test_each_link_has_a_sandbox_and_a_session_of_its_own() -> None:

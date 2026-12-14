@@ -24,8 +24,11 @@ every tool would count as new there, and its first use would need approval.
 The endpoint is stateless and answers in JSON. The 2026-07-28 protocol has no sessions;
 how claude.ai uses them on the older protocol isn't documented; and JSON needs no stream
 behind Render's compressing load balancer. On 2026-07-28, a client that declares it can
-show a prompt gets TrustLayer's approval prompt, through the input-required round trip.
-Otherwise a call that needs approval is declined, and the agent is told why.
+show a prompt gets TrustLayer's approval prompt, through the input-required round trip:
+claude.ai does. For a client that can't, a call that needs approval is held under a code,
+as in a terminal locally, and the agent is told to have the user approve it on the demo's
+page, then retry; the retry runs once. Holds live in an in-memory state store, which the
+service opens as it starts. Without one, such a call is declined instead.
 """
 
 from __future__ import annotations
@@ -42,10 +45,12 @@ from fastmcp.server.dependencies import get_http_request
 from fastmcp.server.middleware import MiddlewareContext
 from fastmcp.tools.base import Tool, ToolResult
 
+from trustlayer.core import messages
 from trustlayer.core.engine import Config
 from trustlayer.core.events import ToolDefinition
 from trustlayer.gateway.guard import LAYERS, Guard, Outcome
 from trustlayer.gateway.server import NAME, GuardMiddleware
+from trustlayer.gateway.state import Hold, StateStore
 from trustlayer.gateway.testrange import DEMO, range_servers
 from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
@@ -120,6 +125,7 @@ class Sandboxes:
         self.clock = clock
         self.limit = limit
         self.idle = idle
+        self.state: StateStore | None = None  # where held calls wait; set as the service starts
         self._items: OrderedDict[str, Sandbox] = OrderedDict()
 
     def get(self, link: str) -> Sandbox:
@@ -141,12 +147,30 @@ class Sandboxes:
         self._expire(self.clock())
         return self._items.get(link)
 
+    def drop(self, link: str) -> bool:
+        """Forget the link's sandbox, so its next call starts a fresh one."""
+        return self._items.pop(link, None) is not None
+
+    def holds(self, sandbox: Sandbox) -> list[Hold]:
+        """The sandbox's held calls still waiting for the user, oldest first."""
+        if self.state is None:
+            return []
+        session = sandbox.guard.session.session_id
+        return [hold for hold in self.state.waiting() if hold.session_id == session]
+
     def __len__(self) -> int:
         return len(self._items)
 
     def _make(self, link: str, now: float) -> Sandbox:
         world = build_world(DEMO)
-        guard = Guard(self.config, SERVERS, session_id=f"link-{link[:8]}", clock=self.clock)
+        guard = Guard(
+            self.config,
+            SERVERS,
+            session_id=f"link-{link[:8]}",
+            clock=self.clock,
+            state=self.state,
+            held_message=messages.held_on_page,
+        )
         return Sandbox(link, world, guard, created=now, seen=now)
 
     def _expire(self, now: float) -> None:

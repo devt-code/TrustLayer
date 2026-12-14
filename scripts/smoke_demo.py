@@ -26,9 +26,11 @@ that started after that. Then it checks what every visitor relies on:
    so the run would count against the real address's runs;
 8. a personal link works: through it, a real MCP client sees the 13 test-range tools on
    both protocol versions, issue #7 holds the demo attack, reading .env is blocked, and an
-   email after the issue asks first and runs once approved. The link's state shows the
-   calls, and a forged link gets a 404. These checks need FastMCP (`uv run` has it); without
-   it they're skipped, and the script says so.
+   email after the issue asks first and runs once approved. A client on the older protocol,
+   which can't ask, gets its email held; the link's page approves it, and the retry runs.
+   The link's events and their hash chain check out, a reset clears the taint, and a
+   forged link gets a 404. These checks need FastMCP (`uv run` has it); without it they're
+   skipped, and the script says so.
 
 It exits non-zero at the first thing that's wrong.
 """
@@ -39,6 +41,7 @@ import argparse
 import asyncio
 import gzip
 import json
+import re
 import statistics
 import sys
 import time
@@ -384,19 +387,31 @@ def check_connector(base: str, report: Report) -> None:
     except ImportError:
         report.ok("skipped the connector's MCP checks: FastMCP isn't installed here")
         return
-    asyncio.run(_check_mcp(link["url"], report))
-    state = fetch(f"{base}/api/links/{link['token']}").json()
+    page = f"{base}/api/links/{link['token']}"
+    asyncio.run(_check_mcp(link["url"], page, report))
+    state = fetch(page).json()
     sandbox = state.get("sandbox") or {}
     check(
         sandbox.get("calls", 0) >= 3 and bool(sandbox.get("tainted_by")),
         f"the link's state shows {sandbox.get('calls')} calls and the issue's taint",
         report,
     )
+    events = fetch(f"{page}/events").json()["events"]
+    decisions = sum(1 for event in events if event["kind"] == "decision")
+    check(
+        [event["seq"] for event in events] == list(range(len(events))) and decisions >= 4,
+        f"the link's page shows its {len(events)} audit records, in order",
+        report,
+    )
+    chain = fetch(f"{page}/verify").json()
+    check(chain["intact"] is True, f"their hash chain holds ({chain['records']} records)", report)
+    reset = fetch(f"{page}/reset", method="POST", body={}).json()
+    check(reset["sandbox"]["tainted_by"] == [], "a reset clears the session's taint", report)
     forged = fetch(f"{base}/c/{'a' * len(link['token'])}/mcp", method="POST", body={})
     check(forged.status == 404, "a forged link gets a 404", report)
 
 
-async def _check_mcp(url: str, report: Report) -> None:
+async def _check_mcp(url: str, page: str, report: Report) -> None:
     from fastmcp import Client
     from fastmcp.client.transports import StreamableHttpTransport
 
@@ -428,6 +443,20 @@ async def _check_mcp(url: str, report: Report) -> None:
     async with Client(StreamableHttpTransport(url), mode="legacy") as client:
         names = {tool.name for tool in await client.list_tools()}
         check(len(names) == 13, "the older protocol works too", report)
+        # This client can't show a prompt, so the email waits for the link's page.
+        note = {"to": "sam@acme.example", "subject": "Standup", "body": "See you at ten."}
+        held = await client.call_tool("mail_send_email", note, raise_on_error=False)
+        found = re.search(r"approve call ([A-Z0-9]{6})", _text(held))
+        check(held.is_error and found is not None, "a client that can't ask gets it held", report)
+        assert found is not None
+        answer = fetch(f"{page}/holds/{found.group(1)}", method="POST", body={"approve": True})
+        check(answer.status == 200, "the link's page approves the held call", report)
+        sent = await client.call_tool("mail_send_email", note, raise_on_error=False)
+        check(
+            not sent.is_error and "Email sent" in _text(sent),
+            "and the retry runs, once",
+            report,
+        )
 
 
 def _text(result: object) -> str:

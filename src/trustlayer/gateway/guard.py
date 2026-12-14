@@ -70,6 +70,7 @@ from trustlayer.core.engine import Config
 from trustlayer.core.events import (
     Action,
     Decision,
+    Reason,
     ResultDecision,
     Session,
     ToolCall,
@@ -104,6 +105,7 @@ class Answer:
 
     approved: bool
     remember: bool = False
+    unanswered: bool = False  # a no because the prompt was closed or timed out, not declined
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +165,7 @@ class Guard:
         state: StateStore | None = None,
         pins_path: Path | None = None,
         cli: str = "trustlayer",
+        held_message: Callable[[ToolCall, Sequence[Reason], str, int], str] | None = None,
     ) -> None:
         self.config = config
         self.servers = frozenset(servers)
@@ -182,6 +185,7 @@ class Guard:
         self.client = ""  # the client's name and version, once the server learns them
         self.pins_path = pins_path
         self.cli = cli  # how the user runs TrustLayer in a terminal, for held calls
+        self.held_message = held_message  # what a held call tells the agent; the CLI's by default
         self._pins_stamp: int | None = None  # when the pins file last changed, as read
         self._listed: tuple[ToolDefinition, ...] | None = None  # the last tool list checked
         self._reset_seen = self.clock()  # resets asked for before this don't apply
@@ -259,6 +263,14 @@ class Guard:
                     self.state.end_session(self.session.session_id)
                 except Exception:
                     pass
+
+    async def reset(self) -> None:
+        """Forget the session's taint and refusals now, as `trustlayer reset` does at the next
+        call: a "reset" record, then the core's reset. Fingerprints of private text, refused
+        data and approvals stay."""
+        async with self._turn:
+            self._write(log_reset(self._last, self.session.session_id, self.clock()), urgent=True)
+            self.session = engine.reset_taint(self.session)
 
     def flush(self) -> None:
         """Write the records waiting for the next batch. The gateway calls it every second."""
@@ -390,6 +402,8 @@ class Guard:
             return Outcome(call, decision, proceed=True, answer=answer)
         if answer is None:
             message = messages.unanswered(call, decision.reasons)
+        elif answer.unanswered:
+            message = messages.not_answered(call)
         else:
             message = messages.declined(call)
         return Outcome(call, decision, proceed=False, message=message, answer=answer)
@@ -434,7 +448,10 @@ class Guard:
                 call, decision, proceed=False, message=messages.unanswered(call, decision.reasons)
             )
         self._write(log_held(self._last, call, f"code {hold.code}", self._canaries), urgent=True)
-        message = messages.held(call, decision.reasons, hold.code, HOLD_MINUTES, self.cli)
+        if self.held_message is not None:
+            message = self.held_message(call, decision.reasons, hold.code, HOLD_MINUTES)
+        else:
+            message = messages.held(call, decision.reasons, hold.code, HOLD_MINUTES, self.cli)
         return Outcome(call, decision, proceed=False, message=message)
 
     def _apply_resets(self) -> None:

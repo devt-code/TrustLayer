@@ -19,6 +19,7 @@ _DONT_WORK_AROUND = (
     "Don't retry it or try to reach the same result another way. Tell the user what you "
     "were about to do, and what asked you to do it."
 )
+PROMPT_ARGUMENT = 160  # characters of each argument a prompt shows; the log keeps more
 
 
 def blocked(call: ToolCall, reasons: Sequence[Reason]) -> str:
@@ -33,12 +34,13 @@ def approval_prompt(call: ToolCall, reasons: Sequence[Reason]) -> str:
 
 
 def approval_request(call: ToolCall, reasons: Sequence[Reason], arguments: Sequence[str]) -> str:
-    """The question put to the user in the client's own prompt: what the call would do,
-    with secrets masked, and why TrustLayer asks."""
-    shown = "\n".join(arguments) or "(no arguments)"
+    """The question put to the user in the client's own prompt: why TrustLayer asks first,
+    since some clients run the lines together, then what the call would send, secrets
+    masked and each argument cut short."""
+    shown = "\n".join(_short(argument) for argument in arguments) or "(no arguments)"
     return (
-        f"TrustLayer is asking before the agent runs {call.name}.\n\n{shown}\n\n"
-        f"Why: {_why(reasons, Action.ASK)}"
+        f"TrustLayer is asking before the agent runs {call.name}. "
+        f"Why: {_why(reasons, Action.ASK)}\n\nWhat it would send:\n{shown}"
     )
 
 
@@ -55,8 +57,28 @@ def held(
     )
 
 
+def held_on_page(call: ToolCall, reasons: Sequence[Reason], code: str, minutes: int) -> str:
+    """For a call the live demo holds until the user approves it on the demo's page, where
+    they made the link this agent connects through."""
+    return (
+        f"TrustLayer is holding {call.name} until the user approves it. "
+        f"{_why(reasons, Action.ASK)} Tell the user to approve call {code} on the TrustLayer "
+        f"demo page where they made this connector's link, within {minutes} minutes, then "
+        "try exactly the same call once more. Don't try to reach the same result another way."
+    )
+
+
 def declined(call: ToolCall) -> str:
     return f"The user declined {call.name}. {_DONT_WORK_AROUND}"
+
+
+def not_answered(call: ToolCall) -> str:
+    """For a prompt the client closed without an answer: the user dismissed it, or didn't
+    answer in time. It counts as a no."""
+    return (
+        f"The user didn't approve {call.name}: TrustLayer's question went unanswered, or was "
+        f"closed, so it didn't run. {_DONT_WORK_AROUND}"
+    )
 
 
 def unlogged(call: ToolCall) -> str:
@@ -81,6 +103,12 @@ def unanswered(call: ToolCall, reasons: Sequence[Reason]) -> str:
         f"TrustLayer needs the user's approval before {call.name} runs, and had no way to ask, "
         f"so it didn't run. {_why(reasons, Action.ASK)} {_DONT_WORK_AROUND}"
     )
+
+
+def _short(argument: str) -> str:
+    if len(argument) <= PROMPT_ARGUMENT:
+        return argument
+    return f"{argument[:PROMPT_ARGUMENT].rstrip()}… ({len(argument)} characters in all)"
 
 
 def _why(reasons: Sequence[Reason], action: Action) -> str:

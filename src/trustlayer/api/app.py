@@ -5,7 +5,12 @@
 - `POST /api/lab/run`: one run, in the results file's shape.
 - `POST /api/lab/custom`: one run of the visitor's own attack (see `trustlayer.api.custom`).
 - `POST /api/links`: a personal link for the connector (see `trustlayer.api.links`).
-- `GET /api/links/<token>`: what the link's sandbox has seen so far.
+- `GET /api/links/<token>`: what the link's sandbox has seen so far, and calls it holds.
+- `GET /api/links/<token>/events?after=<seq>`: its audit records, newest after `seq`.
+- `GET /api/links/<token>/verify`: the check of those records' hash chain.
+- `POST /api/links/<token>/holds/<code>`: the user's answer to a held call.
+- `POST /api/links/<token>/reset` and `.../restart`: forget the session's taint, or start
+  the sandbox over.
 - `/c/<token>/mcp`: the connector itself, the gateway's hosted mode, behind the link's
   checks (see `trustlayer.api.connector` and `trustlayer.gateway.hosted`).
 
@@ -47,6 +52,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
+from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -56,7 +62,9 @@ from trustlayer.api.lab import CustomRequest, Lab, RunRequest, UnknownScenario
 from trustlayer.api.limits import CountBytes, DailyBudget, Limiter, client_address
 from trustlayer.api.links import NAME as CONNECTOR_NAME
 from trustlayer.api.links import Links, address, install_link
-from trustlayer.gateway.hosted import Sandboxes, build_hosted_gateway, hosted_app
+from trustlayer.core.records import Record, find_break
+from trustlayer.gateway.hosted import Sandbox, Sandboxes, build_hosted_gateway, hosted_app
+from trustlayer.gateway.state import Hold, StateError, StateStore
 from trustlayer.sim.scenario import ScenarioError
 
 SERVICE = "trustlayer-demo"
@@ -166,6 +174,8 @@ def create_app(
         )
         if not durable:
             log.warning("No TRUSTLAYER_LINK_SECRET, so personal links end when the service stops.")
+        if sandboxes.state is None:  # held calls wait here: in memory, opened on this thread
+            sandboxes.state = StateStore(":memory:", clock=clock)
         async with connector.lifespan(app):  # the hosted gateway's session manager
             yield
 
@@ -227,18 +237,86 @@ def create_app(
             }
         )
 
-    @app.get("/api/links/{token}")
-    async def link_state(token: str) -> dict[str, Any]:
-        """A link, and what its sandbox has seen: who called, on which protocol, how many
-        calls, and what tainted the session. A link that hasn't been used has no sandbox."""
+    def linked(token: str) -> tuple[str, Sandbox | None]:
+        """The link a token stands for, and its sandbox if it has one; a 404 otherwise."""
         link = links.check(token)
         if link is None:
             raise HTTPException(404, "That isn't a valid link, or it has expired.")
+        return link.id, sandboxes.peek(link.id)
+
+    def state_of(token: str) -> dict[str, Any]:
+        link = links.check(token)
+        assert link is not None  # every caller checked it first
         sandbox = sandboxes.peek(link.id)
         facts = sandbox.facts() if sandbox else None
-        if facts:
+        if facts and sandbox:
             facts["created"], facts["seen"] = _iso(facts["created"]), _iso(facts["seen"])
+            facts["holds"] = [_hold(hold, clock()) for hold in sandboxes.holds(sandbox)]
         return {"link": link.id, "expires": _iso(link.expires), "sandbox": facts}
+
+    @app.get("/api/links/{token}")
+    async def link_state(token: str) -> dict[str, Any]:
+        """A link, and what its sandbox has seen: who called, on which protocol, how many
+        calls, what tainted the session, and the calls it holds for the user. A link that
+        hasn't been used has no sandbox."""
+        linked(token)
+        return state_of(token)
+
+    @app.get("/api/links/{token}/events")
+    async def link_events(token: str, after: int = -1) -> dict[str, Any]:
+        """The sandbox's audit records after the one numbered `after`, at most 200 at a time,
+        masked as the log keeps them: what the demo's page shows beside the chat."""
+        _, sandbox = linked(token)
+        records = sandbox.guard.log if sandbox else []
+        newer = [_event(record) for record in records if record.seq > after][:200]
+        return {"events": newer, "last": records[-1].seq if records else -1}
+
+    @app.get("/api/links/{token}/verify")
+    async def link_verify(token: str) -> dict[str, Any]:
+        """The sandbox's records checked as `trustlayer verify` checks a log: whether the
+        chain holds, where it breaks if it doesn't, and its latest digest."""
+        _, sandbox = linked(token)
+        records = sandbox.guard.log if sandbox else []
+        broken = find_break(records)
+        return {
+            "records": len(records),
+            "intact": broken is None,
+            "broken_at": None if broken is None else broken.index,
+            "why": None if broken is None else broken.why,
+            "head": records[-1].digest if records else None,
+        }
+
+    @app.post("/api/links/{token}/holds/{code}")
+    async def link_answer(token: str, code: str, answer: HoldAnswer) -> dict[str, Any]:
+        """The user's answer to a call the sandbox holds. The agent's retry of that exact
+        call then runs once, or is declined."""
+        _, sandbox = linked(token)
+        state = sandboxes.state
+        hold = state.get(code) if state and sandbox else None
+        if hold is None or sandbox is None or hold.session_id != sandbox.guard.session.session_id:
+            raise HTTPException(404, f"This link holds no call {code.strip().upper()}.")
+        assert state is not None  # a hold was found in it
+        try:
+            state.answer(code, approved=answer.approve, remember=answer.remember)
+        except StateError as exc:
+            raise HTTPException(409, str(exc)) from None
+        return state_of(token)
+
+    @app.post("/api/links/{token}/reset")
+    async def link_reset(token: str) -> dict[str, Any]:
+        """Forget the session's taint and refusals now, as `trustlayer reset` does locally.
+        What it remembers of private text, refused data and approvals stays."""
+        _, sandbox = linked(token)
+        if sandbox is not None:
+            await sandbox.guard.reset()
+        return state_of(token)
+
+    @app.post("/api/links/{token}/restart")
+    async def link_restart(token: str) -> dict[str, Any]:
+        """Drop the link's sandbox: its next call starts a fresh one, with a clean session."""
+        link_id, _ = linked(token)
+        sandboxes.drop(link_id)
+        return state_of(token)
 
     @app.get("/api/lab/scenarios")
     async def lab_scenarios() -> JSONResponse:
@@ -324,6 +402,40 @@ def create_app(
     app.add_middleware(SecurityHeaders)
     app.add_middleware(AccessLog)
     return app
+
+
+class HoldAnswer(BaseModel):
+    """The user's answer to a held call: approve it or not, and whether to remember the
+    destination for the rest of the session."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    approve: bool
+    remember: bool = False
+
+
+def _hold(hold: Hold, now: float) -> dict[str, Any]:
+    return {
+        "code": hold.code,
+        "tool": hold.tool,
+        "arguments": list(hold.arguments),
+        "reasons": list(hold.reasons),
+        "expires": _iso(hold.expires),
+        "minutes_left": hold.minutes_left(now),
+    }
+
+
+def _event(record: Record) -> dict[str, Any]:
+    return {
+        "seq": record.seq,
+        "kind": record.kind,
+        "at": _iso(record.at),
+        "tool": record.tool,
+        "outcome": record.outcome,
+        "reasons": list(record.reasons),
+        "arguments": list(record.arguments),
+        "digest": record.digest[:12],
+    }
 
 
 def _load_lab(folder: str) -> Lab | None:

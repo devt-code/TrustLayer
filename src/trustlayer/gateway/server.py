@@ -145,8 +145,8 @@ class GuardMiddleware(Middleware):
                     found = await ctx.elicit(prompt, response_type=list(CHOICES))
             except Exception:  # no answer in time, or the client refused to show it
                 return None
-            if found.action != "accept":
-                return Answer(approved=False)
+            if found.action != "accept":  # "cancel": closed without an answer, or timed out
+                return Answer(approved=False, unanswered=found.action == "cancel")
             return _choice(found.data)
 
         return approve
@@ -361,10 +361,13 @@ def _choice(chosen: Any) -> Answer:
 
 
 def _answer(found: Any) -> Answer:
-    """The user's answer as the client brought it back on the 2026-07-28 protocol."""
+    """The user's answer as the client brought it back on the 2026-07-28 protocol. A
+    "cancel" is a prompt closed without an answer, which claude.ai also sends when the
+    user doesn't answer in time: a no, but not one the user chose."""
+    action = getattr(found, "action", None)
     content = getattr(found, "content", None)
-    if getattr(found, "action", None) != "accept" or not isinstance(content, dict):
-        return Answer(approved=False)
+    if action != "accept" or not isinstance(content, dict):
+        return Answer(approved=False, unanswered=action == "cancel")
     return _choice(content.get("choice"))
 
 

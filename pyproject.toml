@@ -1,6 +1,6 @@
 [project]
 name = "mcp-trustlayer"
-version = "0.1.0rc1"
+version = "0.1.0"
 description = "A security gateway for AI agents that use MCP tools: a tricked agent can't send your data out."
 readme = "README.md"
 license = "MIT"

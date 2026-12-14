@@ -1,6 +1,6 @@
 # TrustLayer: project plan
 
-*Status: stages 0, 1 and 2 are done, and stage 3 (the MCP gateway) is next. Last updated 2026-12-13.*
+*Status: stages 0 to 3 are done, and stage 4 (the interactive demo) is next. Last updated 2026-12-13.*
 
 ## 1. Summary
 

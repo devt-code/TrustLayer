@@ -125,7 +125,8 @@ jobs:
   demo:
     name: Deploy and smoke-test the demo service
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    needs: [check, image]
+    # After the results page, so the smoke test can compare live runs with its replays.
+    needs: [check, image, deploy]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # A newer push takes over: Render then deploys that commit, and this one's wait ends.
@@ -134,6 +135,7 @@ jobs:
       cancel-in-progress: true
     env:
       DEMO_URL: https://trustlayer-demo.onrender.com
+      PUBLISHED_RESULTS: https://devt-code.github.io/TrustLayer/results.json
       RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
     steps:
       - uses: actions/checkout@v7
@@ -170,7 +172,7 @@ jobs:
           ASKED_AT: ${{ steps.deploy.outputs.asked_at }}
         run: >-
           uv run --no-sync python scripts/smoke_demo.py --url "$DEMO_URL" --commit "$GITHUB_SHA"
-          --started-after "$ASKED_AT" --wait 1500
+          --started-after "$ASKED_AT" --wait 1500 --published "$PUBLISHED_RESULTS"
 
   deploy:
     name: Deploy the results page

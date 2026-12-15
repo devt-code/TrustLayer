@@ -84,12 +84,13 @@ package:  ## Build the package, install it into a clean environment and smoke-te
 	"$(CLEAN)/bin/python" scripts/smoke_installed.py
 
 DEMO_URL ?= https://trustlayer-demo.onrender.com
+PUBLISHED ?= https://devt-code.github.io/TrustLayer/results.json
 
 demo:  ## Run the demo service locally, on http://127.0.0.1:8000
 	uv run trustlayer demo
 
 smoke-demo:  ## Smoke-test a running demo service (DEMO_URL=... to pick one; the live one by default)
-	uv run python scripts/smoke_demo.py --url "$(DEMO_URL)"
+	uv run python scripts/smoke_demo.py --url "$(DEMO_URL)" --published "$(PUBLISHED)"
 
 check: lint test eval site web-test web  ## Everything CI runs, in the same order
 

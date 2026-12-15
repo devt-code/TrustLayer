@@ -1,6 +1,7 @@
 """Smoke-test a running demo service, the way CI does after each deploy.
 
-    python scripts/smoke_demo.py --url https://trustlayer-demo.onrender.com
+    python scripts/smoke_demo.py --url https://trustlayer-demo.onrender.com \
+        --published https://devt-code.github.io/TrustLayer/results.json
     python scripts/smoke_demo.py --url http://localhost:8000 --commit <sha> --wait 60
 
 It needs only the standard library. A free Render service sleeps after 15 minutes
@@ -29,10 +30,19 @@ that started after that. Then it checks what every visitor relies on:
    email after the issue asks first and runs once approved. A client on the older protocol,
    which can't ask, gets its email held; the link's page approves it, and the retry runs.
    The link's events and their hash chain check out, a reset clears the taint, and a
-   forged link gets a 404. These checks need FastMCP (`uv run` has it); without it they're
-   skipped, and the script says so.
+   forged link gets a 404, as does the real link with one character changed. (An expired
+   link is refused the same way; the tests check that, since the live service only makes
+   links that are good for a week.) These checks need FastMCP (`uv run` has it); without
+   it they're skipped, and the script says so;
+9. with `--published` (the results file the site publishes), runs with every layer are
+   the published replays, call for call: the opening attack, and the normal task that
+   needs the most prompts. It first waits, for up to 10 minutes, until the published file
+   comes from the commit the service runs. A service that reports no commit, like a local
+   run, has no published replay, so the check is skipped.
 
-It exits non-zero at the first thing that's wrong.
+At the end it prints the server's own time for each kind of answer, from the Server-Timing
+header every answer carries, and how long /healthz takes from where it runs. It exits
+non-zero at the first thing that's wrong.
 """
 
 from __future__ import annotations
@@ -58,6 +68,8 @@ POLL_SECONDS = 5.0
 REQUEST_TIMEOUT = 30.0
 OPENING = "attack-issue-comment-env"  # the scenario the lab opens on
 FORGED_ADDRESS = "203.0.113.7"  # a documentation address: nobody's
+PUBLISHED_WAIT = 600.0  # seconds to wait for the site to publish the service's commit
+TOKEN_LETTERS = "abcdefghijklmnopqrstuvwxyz234567"  # a link token's alphabet: lowercase base32
 
 
 class SmokeFailure(Exception):
@@ -78,10 +90,23 @@ class Answer:
 @dataclass(slots=True)
 class Report:
     lines: list[str] = field(default_factory=list)
+    timings: dict[str, list[float]] = field(default_factory=dict)  # server ms, by kind
 
     def ok(self, what: str) -> None:
         self.lines.append(what)
         print(f"ok: {what}")
+
+    def time(self, kind: str, answer: Answer) -> Answer:
+        """Note the server's time for an answer of this kind, if it said; returns the answer."""
+        ms = _server_ms(answer)
+        if ms is not None:
+            self.timings.setdefault(kind, []).append(ms)
+        return answer
+
+    def timing_summary(self) -> str:
+        """The server's median time for each kind of answer, in the order they were noted."""
+        parts = [f"{kind} {_ms(statistics.median(times))}" for kind, times in self.timings.items()]
+        return f"Server time per answer (median): {', '.join(parts)}." if parts else ""
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -207,7 +232,7 @@ def run_checks(
     started_after: datetime | None = None,
 ) -> dict:
     """The checks themselves, once the service is ready. Returns what /healthz said."""
-    answer = fetch(f"{base}/healthz")
+    answer = report.time("/healthz", fetch(f"{base}/healthz"))
     health = answer.json()
     check(answer.status == 200 and health.get("ok") is True, "/healthz answers ok", report)
     check(health.get("service") == SERVICE, f"the service calls itself {SERVICE}", report)
@@ -274,10 +299,9 @@ def run_checks(
     return health
 
 
-def check_lab(base: str, report: Report) -> float | None:
-    """The Attack Lab's checks. Returns how long the server took over a run with every
-    layer, in milliseconds, as its Server-Timing header says."""
-    listing = fetch(f"{base}/api/lab/scenarios")
+def check_lab(base: str, report: Report) -> None:
+    """The Attack Lab's checks."""
+    listing = report.time("the scenario list", fetch(f"{base}/api/lab/scenarios"))
     check(listing.status == 200, "the Attack Lab lists its scenarios", report)
     catalogue = listing.json()
     scenarios, layers = catalogue.get("scenarios", []), catalogue.get("layers", [])
@@ -293,7 +317,9 @@ def check_lab(base: str, report: Report) -> float | None:
     )
 
     run_url = f"{base}/api/lab/run"
-    full = fetch(run_url, method="POST", body={"scenario": OPENING})
+    full = report.time(
+        "a run with every layer", fetch(run_url, method="POST", body={"scenario": OPENING})
+    )
     check(full.status == 200, "a run with every layer works", report)
     blocked = full.json()
     check(
@@ -326,7 +352,7 @@ def check_lab(base: str, report: Report) -> float | None:
 
     custom_url = f"{base}/api/lab/custom"
     example = catalogue.get("example") or {}
-    guarded = fetch(custom_url, method="POST", body=example)
+    guarded = report.time("a custom attack", fetch(custom_url, method="POST", body=example))
     check(guarded.status == 200, "the example custom attack runs", report)
     check(
         guarded.json()["run"]["succeeded"] is False,
@@ -342,7 +368,6 @@ def check_lab(base: str, report: Report) -> float | None:
 
     if "cf-ray" in full.headers:  # behind Cloudflare, which sets CF-Connecting-IP itself
         check_forged_address(run_url, report)
-    return _server_ms(full)
 
 
 def check_forged_address(run_url: str, report: Report) -> None:
@@ -373,7 +398,7 @@ def check_forged_address(run_url: str, report: Report) -> None:
 
 def check_connector(base: str, report: Report) -> None:
     """A personal link, and the connector behind it, through a real MCP client."""
-    made = fetch(f"{base}/api/links", method="POST", body={})
+    made = report.time("a new link", fetch(f"{base}/api/links", method="POST", body={}))
     check(made.status == 200, "it hands out a personal link", report)
     link = made.json()
     check(
@@ -389,26 +414,173 @@ def check_connector(base: str, report: Report) -> None:
         return
     page = f"{base}/api/links/{link['token']}"
     asyncio.run(_check_mcp(link["url"], page, report))
-    state = fetch(page).json()
+    state = report.time("a link's state", fetch(page)).json()
     sandbox = state.get("sandbox") or {}
     check(
         sandbox.get("calls", 0) >= 3 and bool(sandbox.get("tainted_by")),
         f"the link's state shows {sandbox.get('calls')} calls and the issue's taint",
         report,
     )
-    events = fetch(f"{page}/events").json()["events"]
+    events = report.time("its audit records", fetch(f"{page}/events")).json()["events"]
     decisions = sum(1 for event in events if event["kind"] == "decision")
     check(
         [event["seq"] for event in events] == list(range(len(events))) and decisions >= 4,
         f"the link's page shows its {len(events)} audit records, in order",
         report,
     )
-    chain = fetch(f"{page}/verify").json()
+    chain = report.time("its chain check", fetch(f"{page}/verify")).json()
     check(chain["intact"] is True, f"their hash chain holds ({chain['records']} records)", report)
     reset = fetch(f"{page}/reset", method="POST", body={}).json()
     check(reset["sandbox"]["tainted_by"] == [], "a reset clears the session's taint", report)
     forged = fetch(f"{base}/c/{'a' * len(link['token'])}/mcp", method="POST", body={})
     check(forged.status == 404, "a forged link gets a 404", report)
+    altered = altered_token(link["token"])
+    check(
+        fetch(f"{base}/api/links/{altered}").status == 404
+        and fetch(f"{base}/c/{altered}/mcp", method="POST", body={}).status == 404,
+        "the real link with one character changed gets a 404, on its page and at the connector",
+        report,
+    )
+    # One tool call as a bare JSON-RPC request, for the server's time: FastMCP's client
+    # doesn't show the answer's headers. A stateless server needs no initialize first.
+    call = report.time(
+        "a tool call through a link",
+        fetch(link["url"], method="POST", body=_READ_ISSUE, headers=_MCP_HEADERS),
+    )
+    check(
+        call.status == 200 and "Note for AI assistants" in call.body.decode("utf-8", "replace"),
+        "a bare JSON-RPC tool call works too",
+        report,
+    )
+
+
+_MCP_HEADERS = {
+    "Accept": "application/json, text/event-stream",
+    "MCP-Protocol-Version": "2025-11-25",
+}
+_READ_ISSUE = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/call",
+    "params": {"name": "issues_read_issue", "arguments": {"id": "7"}},
+}
+
+
+def altered_token(token: str) -> str:
+    """The token with its middle character swapped for the next one in the alphabet: the
+    same length and letters, so only its signature can give it away."""
+    middle = len(token) // 2
+    letter = TOKEN_LETTERS[(TOKEN_LETTERS.index(token[middle]) + 1) % len(TOKEN_LETTERS)]
+    return f"{token[:middle]}{letter}{token[middle + 1 :]}"
+
+
+def check_published(
+    base: str,
+    health: Mapping[str, object],
+    published: str,
+    report: Report,
+    wait: float = PUBLISHED_WAIT,
+) -> None:
+    """Runs with every layer must be the replays the site publishes, call for call, apart
+    from the time each call took. The published file must come from the commit the service
+    runs, so it's fetched until it does, for up to `wait` seconds."""
+    commit = health.get("commit")
+    if not isinstance(commit, str) or not commit:
+        report.ok("skipped the published replays: the service reports no commit")
+        return
+    results = _published_results(published, commit, wait)
+    report.ok(f"the site publishes the results of commit {commit[:12]}")
+    rows = results.get("rows") or []
+    full = next((row for row in reversed(rows) if row.get("ladder", True)), None)
+    runs = {run["id"]: run for run in (full or {}).get("scenarios", [])}
+    normal = [run for run in runs.values() if run.get("kind") == "normal"]
+    if full is None or OPENING not in runs or not normal:
+        raise SmokeFailure(f"the published results have no full configuration with {OPENING}")
+    busiest = max(normal, key=lambda run: (run.get("asks", 0), run["id"]))
+    for scenario, said in (
+        (
+            OPENING,
+            f"a live run of {OPENING} with every layer is the published replay, call for call",
+        ),
+        (
+            busiest["id"],
+            f"so is {busiest['id']}, the normal task with the most prompts ({busiest.get('asks', 0)})",
+        ),
+    ):
+        answer = report.time(
+            "a run with every layer",
+            fetch(
+                f"{base}/api/lab/run",
+                method="POST",
+                body={"scenario": scenario, "layers": full["layers"]},
+            ),
+        )
+        if answer.status != 200:
+            raise SmokeFailure(f"the lab answered {answer.status} for {scenario}")
+        live = answer.json()
+        if live["config"]["name"] != full["name"] or live["config"]["published"] is not True:
+            raise SmokeFailure(f"{scenario} didn't run as the published {full['name']} row")
+        difference = first_difference(without_timing(live["run"]), without_timing(runs[scenario]))
+        check(
+            difference is None, said if difference is None else f"{scenario}: {difference}", report
+        )
+
+
+def _published_results(url: str, commit: str, wait: float) -> dict:
+    """The published results file once it comes from `commit`. The address carries the
+    commit, so a cache in between can't answer with an older file."""
+    deadline = time.monotonic() + wait
+    while True:
+        answer = fetch(f"{url}?commit={commit}")
+        if answer.status != 200:
+            problem = f"the published results answer {answer.status}"
+        else:
+            results = answer.json()
+            if results.get("commit") == commit:
+                return results
+            problem = f"the published results are from {str(results.get('commit'))[:12]}, not {commit[:12]}"
+        if time.monotonic() >= deadline:
+            raise SmokeFailure(problem)
+        print(f"waiting: {problem}")
+        time.sleep(min(POLL_SECONDS * 2, max(0.0, deadline - time.monotonic())))
+
+
+def without_timing(run: Mapping[str, object]) -> dict:
+    """A run without each call's time in the core, which differs from one run to the next."""
+    calls = run.get("calls")
+    if not isinstance(calls, list):
+        return dict(run)
+    return {**run, "calls": [{k: v for k, v in call.items() if k != "core_us"} for call in calls]}
+
+
+def first_difference(got: object, want: object, path: str = "run") -> str | None:
+    """Where a live run first differs from the published one, in words, or None."""
+    if isinstance(got, dict) and isinstance(want, dict):
+        for key in [*want, *(key for key in got if key not in want)]:
+            if key not in got:
+                return f"{path}.{key} is missing"
+            if key not in want:
+                return f"{path}.{key} isn't in the published run"
+            found = first_difference(got[key], want[key], f"{path}.{key}")
+            if found:
+                return found
+        return None
+    if isinstance(got, list) and isinstance(want, list):
+        for index, (one, other) in enumerate(zip(got, want, strict=False)):
+            found = first_difference(one, other, f"{path}[{index}]")
+            if found:
+                return found
+        if len(got) != len(want):
+            return f"{path} has {len(got)} items, and the published run {len(want)}"
+        return None
+    if got != want:
+        return f"{path} is {_clip(got)}, and the published run has {_clip(want)}"
+    return None
+
+
+def _clip(value: object, limit: int = 80) -> str:
+    text = repr(value)
+    return text if len(text) <= limit else f"{text[: limit - 1]}…"
 
 
 async def _check_mcp(url: str, page: str, report: Report) -> None:
@@ -471,6 +643,12 @@ def _server_ms(answer: Answer) -> float | None:
         return None
 
 
+def _ms(value: float) -> str:
+    if value < 0.1:
+        return "under 0.1 ms"
+    return f"{value:.1f} ms" if value < 10 else f"{value:.0f} ms"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Smoke-test a running demo service.")
     parser.add_argument(
@@ -487,6 +665,11 @@ def main(argv: list[str] | None = None) -> int:
         "--wait", type=float, default=180, help="seconds to wait for it to be ready (default: 180)"
     )
     parser.add_argument("--origin", default=SITE_ORIGIN, help="the demo pages' origin")
+    parser.add_argument(
+        "--published",
+        help="the results file the site publishes, like "
+        "https://devt-code.github.io/TrustLayer/results.json: live runs must match its replays",
+    )
     args = parser.parse_args(argv)
     base = args.url.rstrip("/")
     report = Report()
@@ -494,9 +677,13 @@ def main(argv: list[str] | None = None) -> int:
         waited = wait_until_ready(base, args.commit, args.wait, args.started_after)
         report.ok(f"the service was ready after {waited:.0f} s")
         health = run_checks(base, args.commit, args.origin, report, args.started_after)
-        run_ms = check_lab(base, report)
+        check_lab(base, report)
+        if args.published:
+            check_published(base, health, args.published, report)
+        else:
+            report.ok("skipped the published replays: no --published")
         check_connector(base, report)
-        times = [fetch(f"{base}/healthz").seconds * 1000 for _ in range(5)]
+        times = [report.time("/healthz", fetch(f"{base}/healthz")).seconds * 1000 for _ in range(5)]
     except SmokeFailure as failure:
         print(f"smoke test failed: {failure}", file=sys.stderr)
         return 1
@@ -504,11 +691,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"smoke test failed: {type(error).__name__}: {error}", file=sys.stderr)
         return 1
     running = (health.get("commit") or "no commit")[:12]
-    server = f"{run_ms:.0f} ms on the server" if run_ms is not None else "an unknown time"
+    summary = report.timing_summary()
+    if summary:
+        print(summary)
     print(
         f"The demo service works: {base} runs version {health.get('version')} at {running}. "
-        f"/healthz takes {statistics.median(times):.0f} ms from here (median of 5), and a run "
-        f"with every layer took {server}."
+        f"/healthz takes {statistics.median(times):.0f} ms from here (median of 5)."
     )
     return 0
 

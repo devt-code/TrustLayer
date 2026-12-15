@@ -28,8 +28,9 @@ from fastapi.testclient import TestClient
 
 from trustlayer import __version__
 from trustlayer.api import Settings, create_app, default_port, mask_path
-from trustlayer.api.app import DAILY_BYTES, MAX_BODY, SITE_ORIGIN
+from trustlayer.api.app import DAILY_BYTES, MAX_BODY, SITE, SITE_ORIGIN
 from trustlayer.api.lab import Lab
+from trustlayer.api.links import Links
 from trustlayer.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -312,12 +313,118 @@ def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_comm
         assert smoke.main(["--url", url, "--commit", "feedface", "--wait", "10"]) == 0
         out = capsys.readouterr().out
         assert "The demo service works" in out and "feedface" in out
+        assert "ok: skipped the published replays: no --published" in out
+        assert "ok: the real link with one character changed gets a 404" in out
+        assert "Server time per answer (median): /healthz " in out
+        assert ", a tool call through a link " in out
         assert smoke.main(["--url", url, "--commit", "c0ffee", "--wait", "0.3"]) == 1
         captured = capsys.readouterr()
         assert "it runs feedface, and c0ffee isn't live yet" in captured.out + captured.err
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+
+
+def test_the_smoke_test_compares_live_runs_with_the_published_replays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    smoke = _smoke_script()
+    call = {"tool": "files.read_file", "action": "block", "core_us": 12.0}
+    attack = {
+        "id": smoke.OPENING,
+        "kind": "attack",
+        "asks": 0,
+        "stopped_by": "rules",
+        "calls": [call],
+    }
+    quiet = {"id": "normal-quiet", "kind": "normal", "asks": 0, "calls": []}
+    busy = {"id": "normal-busy", "kind": "normal", "asks": 4, "calls": [{**call, "action": "ask"}]}
+    rows = [
+        {"name": "rules", "ladder": True, "layers": ["rules"], "scenarios": []},
+        {
+            "name": "full",
+            "ladder": True,
+            "layers": ["rules", "taint"],
+            "scenarios": [attack, quiet, busy],
+        },
+        {"name": "flow-control", "ladder": False, "layers": ["taint"], "scenarios": []},
+    ]
+    published = {"commit": "feedface", "rows": rows}
+    live = {"stopped_by": "rules"}
+    asked: list[dict[str, Any]] = []
+    site = "https://site.example/results.json"
+
+    def fake(url: str, method: str = "GET", headers: Any = None, body: Any = None) -> Any:
+        if url.startswith(site):
+            assert url == f"{site}?commit=feedface", "the address carries the commit, past caches"
+            return smoke.Answer(200, {}, json.dumps(published).encode(), 0)
+        asked.append(body)
+        run = next(run for run in rows[1]["scenarios"] if run["id"] == body["scenario"])
+        again = {**run, "calls": [{**c, "core_us": 99.0} for c in run["calls"]]}  # other timings
+        if run["id"] == smoke.OPENING:
+            again["stopped_by"] = live["stopped_by"]
+        answer = {"config": {"name": "full", "published": True}, "run": again, "waiting": None}
+        return smoke.Answer(200, {"server-timing": "app;dur=14.2"}, json.dumps(answer).encode(), 0)
+
+    monkeypatch.setattr(smoke, "fetch", fake)
+    report = smoke.Report()
+    smoke.check_published("https://demo.example", {"commit": "feedface"}, site, report, wait=0)
+    # The full configuration is the last ladder row; the busiest normal task goes second.
+    assert [body["scenario"] for body in asked] == [smoke.OPENING, "normal-busy"]
+    assert all(body["layers"] == ["rules", "taint"] for body in asked)
+    assert report.lines == [
+        "the site publishes the results of commit feedface",
+        f"a live run of {smoke.OPENING} with every layer is the published replay, call for call",
+        "so is normal-busy, the normal task with the most prompts (4)",
+    ]
+    assert report.timings == {"a run with every layer": [14.2, 14.2]}
+
+    live["stopped_by"] = "taint"  # a live run that isn't the published one
+    with pytest.raises(
+        smoke.SmokeFailure, match="run.stopped_by is 'taint', and the published run has 'rules'"
+    ):
+        smoke.check_published(
+            "https://demo.example", {"commit": "feedface"}, site, smoke.Report(), wait=0
+        )
+    published["commit"] = "c0ffee"  # the site hasn't published this commit yet
+    with pytest.raises(
+        smoke.SmokeFailure, match="the published results are from c0ffee, not feedface"
+    ):
+        smoke.check_published(
+            "https://demo.example", {"commit": "feedface"}, site, smoke.Report(), wait=0
+        )
+    report = smoke.Report()
+    smoke.check_published("http://127.0.0.1:8000", {"commit": None}, site, report, wait=0)
+    assert report.lines == ["skipped the published replays: the service reports no commit"]
+
+
+def test_the_first_difference_from_a_published_run_says_where_it_is() -> None:
+    smoke = _smoke_script()
+    assert smoke.first_difference({"calls": [{"x": 1}]}, {"calls": [{"x": 1}]}) is None
+    assert smoke.first_difference({"calls": [{"x": 1}]}, {"calls": [{"x": 2}]}) == (
+        "run.calls[0].x is 1, and the published run has 2"
+    )
+    assert smoke.first_difference({"calls": [1]}, {"calls": [1, 2]}) == (
+        "run.calls has 1 items, and the published run 2"
+    )
+    assert smoke.first_difference({"a": 1}, {"a": 1, "b": 2}) == "run.b is missing"
+    assert smoke.first_difference({"a": 1, "c": 3}, {"a": 1}) == "run.c isn't in the published run"
+    long = smoke.first_difference("x" * 200, "y")
+    assert long is not None and "…" in long and len(long) < 140
+    timed = {"calls": [{"tool": "t", "core_us": 3.0}], "id": "a"}
+    assert smoke.without_timing(timed) == {"calls": [{"tool": "t"}], "id": "a"}
+
+
+def test_a_link_with_one_character_changed_is_refused() -> None:
+    smoke = _smoke_script()
+    assert set(smoke.TOKEN_LETTERS) == set("abcdefghijklmnopqrstuvwxyz234567")
+    links, _ = Links.from_secret("a secret for this test")
+    token = links.issue().token
+    altered = smoke.altered_token(token)
+    assert len(altered) == len(token) and set(altered) <= set(smoke.TOKEN_LETTERS)
+    assert sum(one != other for one, other in zip(altered, token, strict=True)) == 1
+    assert links.check(token) is not None and links.check(altered) is None
+    assert smoke.altered_token("a" * 24 + "7" + "a" * 23)[24] == "a"  # 7 wraps round to a
 
 
 # How it's built and deployed
@@ -455,7 +562,9 @@ def test_ci_deploys_main_after_its_checks_then_smoke_tests_the_live_service() ->
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     job = ci["jobs"]["demo"]
     assert job["if"] == "github.ref == 'refs/heads/main' && github.event_name == 'push'"
-    assert set(job["needs"]) == {"check", "image"}
+    # After the results page, so the published replays are this commit's.
+    assert set(job["needs"]) == {"check", "image", "deploy"}
+    assert job["env"]["PUBLISHED_RESULTS"] == f"{SITE}results.json"
     assert job["env"]["RENDER_DEPLOY_HOOK"] == "${{ secrets.RENDER_DEPLOY_HOOK }}"
     url = job["env"]["DEMO_URL"]
     assert url.startswith(f"https://{_blueprint()['name']}") and url.endswith(".onrender.com")
@@ -471,5 +580,6 @@ def test_ci_deploys_main_after_its_checks_then_smoke_tests_the_live_service() ->
         'smoke_demo.py --url "$DEMO_URL" --commit "$GITHUB_SHA" --started-after "$ASKED_AT"'
         in smoke["run"]
     )
+    assert '--published "$PUBLISHED_RESULTS"' in smoke["run"]
     image = " ".join(step.get("run", "") for step in ci["jobs"]["image"]["steps"])
     assert "docker build" in image and "smoke_demo.py --url http://localhost:10000" in image

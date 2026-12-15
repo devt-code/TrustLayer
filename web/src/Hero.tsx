@@ -1,4 +1,4 @@
-import { percent, routeFor } from "./describe.ts";
+import { labRoute, percent, routeFor } from "./describe.ts";
 import { Icon } from "./icons.tsx";
 import type { Results, Row } from "./types.ts";
 
@@ -49,16 +49,18 @@ export function Hero({ results, full }: { results: Results; full: Row }) {
           Measured on {results.scenario_counts.attack} attacks and {results.scenario_counts.normal} normal
           tasks, with every layer on ({full.label}).
         </span>
-        {demos.length > 0 && (
-          <span className="demos">
-            {demos.map((demo) => (
-              <a key={demo.id} className="demo" href={routeFor(full.name, demo.id, true)}>
-                <Icon name="play" size={13} />
-                Try: {demo.label}
-              </a>
-            ))}
-          </span>
-        )}
+        <span className="demos">
+          {demos.map((demo) => (
+            <a key={demo.id} className="demo" href={routeFor(full.name, demo.id, true)}>
+              <Icon name="play" size={13} />
+              Try: {demo.label}
+            </a>
+          ))}
+          <a className="demo live" href={labRoute()}>
+            <Icon name="bolt" size={13} />
+            Run attacks live
+          </a>
+        </span>
       </div>
     </section>
   );

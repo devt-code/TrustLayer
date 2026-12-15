@@ -60,8 +60,14 @@ export function TraceRow(props: {
 /** Everything about one call's decision: what fired, what the user or agent was told, how
  * the risk scorecard weighed it, the signals in what came back and the injection
  * classifier's score, and the request and response themselves. */
-export function DecisionPanel(props: { index: number; call: Call; run: ScenarioRun; models?: Models }) {
-  const { index, call, run, models } = props;
+export function DecisionPanel(props: {
+  index: number;
+  call: Call;
+  run: ScenarioRun;
+  models?: Models | undefined;
+  scorecardNote?: string | undefined; // what the scorecard's weights were trained on, if not out of fold
+}) {
+  const { index, call, run, models, scorecardNote } = props;
   const [tab, setTab] = useState<"response" | "request">("response");
   const decision = decisionOf(call);
   const reasons = reasonsWorthShowing(call);
@@ -109,7 +115,11 @@ export function DecisionPanel(props: { index: number; call: Call; run: ScenarioR
 
       {call.action === "ask" && (
         <div className="panel-section">
-          <p className="panel-label">The user was asked · answered {call.approved ? "yes" : "no"}</p>
+          <p className="panel-label">
+            {call.approved === null
+              ? "TrustLayer is asking · no answer yet"
+              : `The user was asked · answered ${call.approved ? "yes" : "no"}`}
+          </p>
           <p className="quote">{call.message}</p>
         </div>
       )}
@@ -120,7 +130,7 @@ export function DecisionPanel(props: { index: number; call: Call; run: ScenarioR
         </div>
       )}
 
-      {call.scorecard && <ScorecardSection card={call.scorecard} run={run} />}
+      {call.scorecard && <ScorecardSection card={call.scorecard} note={scorecardNote ?? foldNote(run)} />}
 
       {(signals.labels.length > 0 || signals.notes.length > 0) && (
         <div className="panel-section">
@@ -170,7 +180,7 @@ export function DecisionPanel(props: { index: number; call: Call; run: ScenarioR
 
 /** How the risk scorecard weighed a data-sending call: its risk against the threshold, then
  * every term that added to the score, as weight × value. */
-function ScorecardSection({ card, run }: { card: Scorecard; run: ScenarioRun }) {
+function ScorecardSection({ card, note }: { card: Scorecard; note: string }) {
   const gauge = scorecardGauge(card);
   return (
     <div className="panel-section">
@@ -198,7 +208,7 @@ function ScorecardSection({ card, run }: { card: Scorecard; run: ScenarioRun }) 
           <span className="term-says">where every call starts</span>
         </li>
       </ul>
-      <p className="note">{foldNote(run)}</p>
+      <p className="note">{note}</p>
     </div>
   );
 }

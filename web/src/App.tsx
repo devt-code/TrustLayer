@@ -1,10 +1,27 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { fullConfiguration, parseRoute, problemWith, resolve, resultsRoute } from "./describe.ts";
+import { serviceHost } from "./api.ts";
+import { ConnectPage } from "./Connect.tsx";
+import { CustomPage } from "./Custom.tsx";
+import type { Service } from "./demo.ts";
+import {
+  CONNECT_ROUTE,
+  fullConfiguration,
+  isLive,
+  labRoute,
+  parseRoute,
+  problemWith,
+  resolve,
+  resultsRoute,
+  type Route,
+  type View,
+} from "./describe.ts";
 import { Hero } from "./Hero.tsx";
 import { Icon, Logo } from "./icons.tsx";
-import { Replay } from "./Replay.tsx";
+import { LabPage } from "./Lab.tsx";
+import { Configurations, Replay } from "./Replay.tsx";
 import { ResultsTable } from "./Results.tsx";
 import { ScenarioList } from "./ScenarioList.tsx";
+import { ServiceChip, useService } from "./service.tsx";
 import type { Results } from "./types.ts";
 
 // The site keeps this app in its replay/ folder, next to the results file.
@@ -17,35 +34,69 @@ type Load =
   | { state: "ready"; results: Results };
 
 export function App() {
-  const [load, setLoad] = useState<Load>({ state: "loading" });
   const hash = useHash();
+  const route = parseRoute(hash);
+  const { service, retry } = useService();
+  const ready = service.state === "live";
+  const shell = { view: route.view, service, retry };
+
+  if (isLive(route.view)) {
+    return (
+      <Shell {...shell}>
+        <main className="main live-main">
+          {route.view === "lab" && <LabPage key={hash} route={route} ready={ready} />}
+          {route.view === "custom" && <CustomPage ready={ready} />}
+          {route.view === "connect" && <ConnectPage ready={ready} />}
+          <LiveFooter />
+        </main>
+      </Shell>
+    );
+  }
+  return <Recorded route={route} shell={shell} />;
+}
+
+let loading: Promise<Load> | null = null;
+let loaded: Load | null = null; // once it's in, coming back to a recorded view shows it at once
+
+/** The results file, fetched once per page load: only the recorded views need it. */
+function loadResults(): Promise<Load> {
+  loading ??= fetch(RESULTS_URL)
+    .then(async (response) => {
+      if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+      return (await response.json()) as unknown;
+    })
+    .then((data): Load => {
+      const problem = problemWith(data);
+      loaded = problem ? { state: "failed", message: problem } : { state: "ready", results: data as Results };
+      return loaded;
+    })
+    .catch((error: unknown): Load => {
+      loading = null; // try again next time
+      const reason = error instanceof Error ? error.message : String(error);
+      return { state: "failed", message: `The results file couldn't be loaded (${reason}).` };
+    });
+  return loading;
+}
+
+type ShellProps = { view: View; service: Service; retry: () => void };
+
+/** The recorded replays and the results table, from the benchmark's results file. */
+function Recorded({ route, shell }: { route: Route; shell: ShellProps }) {
+  const [load, setLoad] = useState<Load>(() => loaded ?? { state: "loading" });
 
   useEffect(() => {
     let cancelled = false;
-    fetch(RESULTS_URL)
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
-        return (await response.json()) as unknown;
-      })
-      .then((data) => {
-        if (cancelled) return;
-        const problem = problemWith(data);
-        setLoad(problem ? { state: "failed", message: problem } : { state: "ready", results: data as Results });
-      })
-      .catch((error: unknown) => {
-        if (cancelled) return;
-        const reason = error instanceof Error ? error.message : String(error);
-        setLoad({ state: "failed", message: `The results file couldn't be loaded (${reason}).` });
-      });
+    void loadResults().then((loaded) => {
+      if (!cancelled) setLoad(loaded);
+    });
     return () => {
       cancelled = true;
     };
   }, []);
 
-  const route = parseRoute(hash);
   if (load.state !== "ready") {
     return (
-      <Shell view={route.view}>
+      <Shell {...shell}>
         <div className={load.state === "failed" ? "loading error" : "loading"}>
           {load.state === "failed" ? load.message : <span className="spinner" aria-label="Loading the results" />}
         </div>
@@ -56,7 +107,7 @@ export function App() {
   const { results } = load;
   const { row, run } = resolve(results, route);
   return (
-    <Shell view={route.view} rowName={row.name}>
+    <Shell {...shell} rowName={row.name}>
       <div className="layout">
         <ScenarioList row={row} selected={route.view === "replay" ? run?.id : undefined} />
         <main className="main">
@@ -66,10 +117,12 @@ export function App() {
           ) : run ? (
             <Replay
               key={`${row.name}/${run.id}/${route.play ? "play" : ""}`}
-              results={results}
-              row={row}
               run={run}
+              categories={results.categories}
+              models={results.models}
               autoplay={route.play === true}
+              config={<Configurations results={results} row={row} run={run} />}
+              live={labRoute(run.id, row.name)}
             />
           ) : (
             <p className="loading">This configuration has no scenarios.</p>
@@ -94,7 +147,8 @@ function useHash(): string {
   return hash;
 }
 
-function Shell({ view, rowName, children }: { view: "replay" | "results"; rowName?: string; children: ReactNode }) {
+function Shell({ view, rowName, service, retry, children }: ShellProps & { rowName?: string; children: ReactNode }) {
+  const live = isLive(view);
   return (
     <>
       <header className="nav">
@@ -109,12 +163,21 @@ function Shell({ view, rowName, children }: { view: "replay" | "results"; rowNam
           <a href={resultsRoute(rowName)} aria-current={view === "results" ? "page" : undefined}>
             Results
           </a>
+          <a href={labRoute()} aria-current={view === "lab" || view === "custom" ? "page" : undefined}>
+            Lab
+          </a>
+          <a href={CONNECT_ROUTE} aria-current={view === "connect" ? "page" : undefined}>
+            Connect
+          </a>
         </nav>
         <div className="nav-right">
-          <span className="recorded" title="Every run was recorded by the benchmark; nothing here calls a live model">
-            <Icon name="info" size={14} />
-            Recorded replay · scripted agent · simulated user
-          </span>
+          {!live && (
+            <span className="recorded" title="Every run here was recorded by the benchmark; nothing calls a live model">
+              <Icon name="info" size={14} />
+              Recorded replay · scripted agent · simulated user
+            </span>
+          )}
+          <ServiceChip service={service} retry={retry} />
           <a className="nav-link" href={REPO_URL}>
             <Icon name="code" size={15} />
             GitHub
@@ -135,6 +198,20 @@ function Footer({ results }: { results: Results }) {
         {results.commit ? ` from commit ${results.commit.slice(0, 7)}` : ""} with the{" "}
         <code>{results.policy.name}</code> policy. <a href="../">Static results page</a> ·{" "}
         <a href="../results.json">Raw results</a>
+      </p>
+    </footer>
+  );
+}
+
+function LiveFooter() {
+  return (
+    <footer className="footer">
+      <p>
+        Live runs come from TrustLayer's demo service at {serviceHost()}, on a free plan that sleeps after 15 minutes
+        without visitors. The lab runs the benchmark's scripted agent; a personal link puts your own Claude in its
+        place. Nothing is saved: a lab run is gone once it's answered, and a link's sandbox lives in memory until it's
+        idle for 2 hours or the service restarts. <a href="../">Static results page</a> ·{" "}
+        <a href={REPO_URL}>Source</a>
       </p>
     </footer>
   );

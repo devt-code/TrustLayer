@@ -3,7 +3,8 @@
 The page is plain HTML and CSS: no JavaScript, nothing loaded from anywhere else. Every
 piece of text taken from the results is escaped, so a scenario can never inject markup.
 Each scenario's result links to the replay viewer, a separate app built from `web/` into
-the site's `replay/` folder.
+the site's `replay/` folder. The same app holds the live demo's pages, which call the demo
+service; the page links to them and stays static itself.
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ from urllib.parse import quote
 
 REPO_URL = "https://github.com/devt-code/TrustLayer"
 REPLAY = "replay/"  # the replay viewer, built from web/ into this folder of the site
+LAB = f"{REPLAY}#/lab"  # the Attack Lab, which runs scenarios on the live demo service
+CONNECT = f"{REPLAY}#/connect"  # a personal link to connect claude.ai to a sandbox
 
 LEDE = (
     "TrustLayer is an open-source security gateway for AI agents. Every scenario below runs "
@@ -180,6 +183,7 @@ def render_page(results: dict[str, Any], reports: dict[str, Any] | None = None) 
             "<h1>TrustLayer results</h1>",
             f'<p class="lede">{_e(LEDE)}</p>',
             f'<p class="note">{_e(STATUS_NOTE)}</p>',
+            _live_note(),
             _tiles(_full_configuration(rows)),
             "<h2>By configuration</h2>",
             _rows_table(rows),
@@ -528,10 +532,21 @@ def _footer(results: dict[str, Any]) -> str:
         f"policy <code>{_e(policy)}</code>, in {_e(format(results['elapsed_seconds'], '.2f'))} s. "
         "Rerun it yourself with <code>make eval</code>.</p>"
         f'<p><a href="{_e(REPLAY)}">Replay viewer</a> · '
+        f'<a href="{_e(LAB)}">Attack Lab</a> · '
+        f'<a href="{_e(CONNECT)}">Connect Claude</a> · '
         '<a href="results.json">Raw results (JSON)</a> · '
         f'<a href="{_e(REPO_URL)}">Source</a> · '
         f'<a href="{_e(REPO_URL)}/blob/main/docs/PLAN.md">Plan</a></p>'
         "</footer>"
+    )
+
+
+def _live_note() -> str:
+    return (
+        f'<p class="note">Try it live: run any of these scenarios, or an attack you write, in '
+        f'the <a href="{_e(LAB)}">Attack Lab</a>, or <a href="{_e(CONNECT)}">connect Claude</a> '
+        "to a sandbox through a personal link. The demo service runs on a free plan, so its "
+        "first answer can take a minute while it wakes up.</p>"
     )
 
 

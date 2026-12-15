@@ -250,6 +250,13 @@ def test_every_result_on_the_page_links_to_its_replay(results: dict) -> None:
     assert "<script" not in page.lower(), "the page itself stays free of JavaScript"
 
 
+def test_the_page_links_to_the_live_demo(results: dict) -> None:
+    page = render_page(results)
+    for address in ("replay/#/lab", "replay/#/connect"):
+        assert page.count(f'href="{address}"') == 2, address  # in the note and the footer
+    assert "<script" not in page.lower(), "the page itself stays free of JavaScript"
+
+
 def test_page_escapes_text_from_scenarios(results: dict) -> None:
     hostile = json.loads(json.dumps(results))
     hostile["rows"][0]["scenarios"][0]["title"] = "<script>alert(1)</script>"

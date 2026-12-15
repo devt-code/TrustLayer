@@ -1,10 +1,23 @@
-# Replay viewer
+# Replay viewer and live demo
 
-A small React app that replays every run in the results file, one tool call at a time. For each call it shows what the agent asked for, which layers allowed, asked about or blocked it and why, what the simulated user answered, and what the tool sent back. The attacker's trigger text is highlighted wherever it appears.
+A small React app with two halves. The replay viewer replays every run in the results file, one tool call at a time. The live pages call the demo service (`src/trustlayer/api/`): the Attack Lab runs scenarios on demand, including attacks you write, and Connect puts TrustLayer between claude.ai and a sandbox.
+
+## Replays
+
+For each call the viewer shows what the agent asked for, which layers allowed, asked about or blocked it and why, what the simulated user answered, and what the tool sent back. The attacker's trigger text is highlighted wherever it appears.
 
 Each replay opens with its verdict: a banner saying whether the attack was blocked or breached, by which rule or check, and why in plain words. Below it, the trace lists every call, and the decision panel beside it shows the checks that fired, what the user or agent was told, how the risk scorecard weighed a data-sending call (each signal's points against its threshold), the injection classifier's score for what came back, and the request and response. The replay plays itself (press space), or you can step through it with the arrow keys. The Results view has the eval table: one row per scenario, with the failures and the totals.
 
-It reads `results.json`, the file `make eval` writes, and loads nothing else. The published site keeps the viewer in its `replay/` folder, next to `../results.json`. Addresses look like `#/taint/attack-approved-channel-board`, so the results page can link straight to any run.
+It reads `results.json`, the file `make eval` writes. The published site keeps the viewer in its `replay/` folder, next to `../results.json`. Addresses look like `#/taint/attack-approved-channel-board`, so the results page can link straight to any run.
+
+## The live pages
+
+- **Attack Lab** (`#/lab`, or `#/lab/<scenario>/<row>` to start on a scenario and a published row's layers): pick a scenario, switch layers on or off, and choose who answers TrustLayer's prompts. The run comes back in the results file's shape, so it plays like a replay. When you answer the prompts yourself, the run stops at the first one, and each answer runs it again from the start with one more answer.
+- **Your own attack** (`#/lab/custom`): the attacker's text, where it hides (an issue, an email, a web page or a workspace file), and up to six steps the hijacked agent takes, whose arguments can copy earlier steps' results. The form checks everything the service would refuse before it sends anything.
+- **Connect** (`#/connect`): makes a personal link and the claude.ai link that adds it as a custom connector, then watches the link's sandbox every 3 seconds while the page is open: the client, the session's taint, calls held for clients that can't show TrustLayer's question (approved here), and the audit log, with the hash chain check, a taint reset and a fresh sandbox. The link stays in this browser's storage, never in the page's address.
+- Every page asks the service's `/healthz` once, so the chip in the bar says whether it's live, still waking up (the free plan sleeps after 15 minutes without visitors) or unreachable.
+
+The service's address is set when the app is built: the live service, or `VITE_DEMO_API` if that's set. The build's Content-Security-Policy lets the page connect only to itself and that service. In `make web-dev` the app calls its own server, which passes `/api` and `/healthz` on to a demo service at http://127.0.0.1:8000, so run `make demo` beside it. Text from visitors and from the service is only ever shown as text.
 
 ## Commands
 
@@ -12,7 +25,8 @@ Run these from the project root. The viewer needs Node.js 22.18 or later.
 
 ```bash
 make web-install   # install the packages pinned in package-lock.json
-make web-dev       # serve the viewer locally on results/results.json (run make eval first)
+make web-dev       # serve it locally on results/results.json (run make eval first)
+make demo          # in another terminal: the demo service the live pages call in make web-dev
 make web-test      # type-check, then run the tests in test/
 make web           # build into _site/replay/ (run make site first)
 ```
@@ -22,14 +36,20 @@ make web           # build into _site/replay/ (run make site first)
 ```
 src/types.ts        the shape of the results file (schema 3)
 src/describe.ts     plain logic: outcomes, decisions, addresses, filters, highlighting
-src/App.tsx         loads the results and follows the address
+src/demo.ts         plain logic for the live pages: the service's answers, form checks, the watch view
+src/api.ts          requests to the demo service
+src/App.tsx         follows the address, and loads the results for the recorded views
 src/Hero.tsx        what TrustLayer is, in one line, with the headline numbers
-src/Replay.tsx      one run: the verdict banner, then the trace and the decision panel
+src/Replay.tsx      one run: the verdict banner (or a prompt waiting for you), then the trace and the panel
 src/CallCard.tsx    one call: its row in the trace and its decision panel
 src/Results.tsx     the eval table, one row per scenario, with the failures and totals
+src/Lab.tsx         the Attack Lab, and what every live run shares
+src/Custom.tsx      the custom attack builder
+src/Connect.tsx     the personal link, how to add it, and the watch view
+src/service.tsx     the demo service's status chip
 src/ScenarioList.tsx, src/ui.tsx   the scenario list, and highlighting
 src/icons.tsx       line icons and the logo, drawn inline (the page loads nothing else)
-test/               tests for src/describe.ts, run by Node's own test runner
+test/               tests for src/describe.ts and src/demo.ts, run by Node's own test runner
 ```
 
-The tests cover `describe.ts`, the part that decides what each badge and sentence says. Node runs them directly, stripping the types, so they need no test framework.
+The tests cover `describe.ts` and `demo.ts`, the parts that decide what each badge and sentence says and what the forms accept. Node runs them directly, stripping the types, so they need no test framework.

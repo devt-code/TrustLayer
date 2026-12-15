@@ -4,6 +4,8 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
+  CONNECT_ROUTE,
+  CUSTOM_ROUTE,
   acrossRows,
   argsSummary,
   bannerOf,
@@ -18,7 +20,9 @@ import {
   headlineOf,
   injectionVerdict,
   isFailure,
+  isLive,
   isNotable,
+  labRoute,
   openingRun,
   outcomeOf,
   pairOf,
@@ -194,6 +198,13 @@ describe("decisions", () => {
     assert.equal(declined.short, "Blocked by taint, user said no");
     assert.equal(declined.tone, "good");
     assert.equal(declined.long, "Flow control (taint) asked, and the user said no.");
+  });
+
+  test("a prompt a live run waits on says so, rather than that the user said no", () => {
+    const waiting = decisionOf(call({ action: "ask", approved: null, executed: false, reasons: [TAINT_ASK] }));
+    assert.equal(waiting.short, "Waiting for you");
+    assert.equal(waiting.tone, "warn");
+    assert.equal(waiting.long, "Flow control (taint) is asking. Answer it to go on.");
   });
 
   test("a block is good against the attacker and a cost to the user", () => {
@@ -425,6 +436,22 @@ describe("routes", () => {
     assert.equal(resultsRoute("rules"), "#/results/rules");
     assert.deepEqual(parseRoute("#/results/rules"), { view: "results", row: "rules" });
     assert.deepEqual(parseRoute("#/results"), { view: "results", row: undefined });
+  });
+
+  test("the live pages have their own addresses, and the lab can start on a scenario and a row", () => {
+    assert.equal(labRoute(), "#/lab");
+    assert.deepEqual(parseRoute(labRoute()), { view: "lab", scenario: undefined, row: undefined });
+    const hash = labRoute("attack a/b", "classic-ml");
+    assert.equal(hash, "#/lab/attack%20a%2Fb/classic-ml");
+    assert.deepEqual(parseRoute(hash), { view: "lab", scenario: "attack a/b", row: "classic-ml" });
+    assert.deepEqual(parseRoute(CUSTOM_ROUTE), { view: "custom" });
+    assert.deepEqual(parseRoute(CONNECT_ROUTE), { view: "connect" });
+    assert.deepEqual(
+      ["replay", "results", "lab", "custom", "connect"].map((view) => isLive(parseRoute(`#/${view}`).view)),
+      [false, false, true, false, true],
+      "#/custom is a row's name; the builder lives at #/lab/custom",
+    );
+    assert.equal(isLive("custom"), true);
   });
 
   test("a missing or partial address leaves the rest to the defaults", () => {

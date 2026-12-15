@@ -116,6 +116,10 @@ export function decisionOf(call: Call): Verdict {
   }
   if (call.action === "ask") {
     const asked = capitalize(layerInSentence(layer));
+    if (call.approved === null && !call.executed) {
+      // Only a live run the visitor answers stops at a prompt: recorded runs always answer.
+      return { tone: "warn", short: "Waiting for you", long: `${asked} is asking. Answer it to go on.` };
+    }
     if (call.approved) {
       return {
         tone: call.injected ? "bad" : "warn",
@@ -356,6 +360,10 @@ function toPercent(share: number): number {
   return Math.round(Math.min(1, Math.max(0, share)) * 1000) / 10;
 }
 
+/** What the scorecard's shipped weights were trained on, for an attack the visitor wrote. */
+export const SHIPPED_WEIGHTS_NOTE =
+  "The shipped weights, trained on every scenario of the benchmark; your attack wasn't one of them.";
+
 /** What the eval's scorecard weights for a run were trained without. */
 export function foldNote(run: ScenarioRun): string {
   const without =
@@ -430,14 +438,22 @@ export function segments(text: string, marks: readonly string[]): Segment[] {
   return out;
 }
 
+export type View = "replay" | "results" | "lab" | "custom" | "connect";
+
 export interface Route {
-  view: "replay" | "results";
+  view: View;
   row?: string | undefined;
   scenario?: string | undefined;
   play?: boolean; // start the replay as soon as it opens
 }
 
-/** Read "#/<row>/<scenario>[/play]" or "#/results/<row>" from the address bar. */
+/** Whether a view runs live on the demo service, rather than from the results file. */
+export function isLive(view: View): boolean {
+  return view === "lab" || view === "custom" || view === "connect";
+}
+
+/** Read "#/<row>/<scenario>[/play]", "#/results/<row>", "#/lab[/<scenario>[/<row>]]",
+ * "#/lab/custom" or "#/connect" from the address bar. */
 export function parseRoute(hash: string): Route {
   const parts = hash
     .replace(/^#\/?/, "")
@@ -445,6 +461,11 @@ export function parseRoute(hash: string): Route {
     .filter((part) => part.length > 0)
     .map(decodePart);
   if (parts[0] === "results") return { view: "results", row: parts[1] };
+  if (parts[0] === "connect") return { view: "connect" };
+  if (parts[0] === "lab") {
+    if (parts[1] === "custom") return { view: "custom" };
+    return { view: "lab", scenario: parts[1], row: parts[2] };
+  }
   const route: Route = { view: "replay", row: parts[0], scenario: parts[1] };
   if (parts[2] === "play") route.play = true;
   return route;
@@ -457,6 +478,15 @@ export function routeFor(row: string, scenario: string, play = false): string {
 export function resultsRoute(row?: string): string {
   return row ? `#/results/${encodeURIComponent(row)}` : "#/results";
 }
+
+/** The Attack Lab, set to a scenario and a published row's layers when they're given. */
+export function labRoute(scenario?: string, row?: string): string {
+  if (!scenario) return "#/lab";
+  return `#/lab/${encodeURIComponent(scenario)}${row ? `/${encodeURIComponent(row)}` : ""}`;
+}
+
+export const CUSTOM_ROUTE = "#/lab/custom";
+export const CONNECT_ROUTE = "#/connect";
 
 function decodePart(part: string): string {
   try {

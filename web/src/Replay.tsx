@@ -1,17 +1,37 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { DecisionPanel, TraceRow } from "./CallCard.tsx";
-import { acrossRows, bannerOf, briefOf, decisiveIndex, headlineOf, routeFor } from "./describe.ts";
+import type { Choice } from "./demo.ts";
+import { acrossRows, argsSummary, bannerOf, briefOf, decisiveIndex, headlineOf, routeFor } from "./describe.ts";
 import { Icon } from "./icons.tsx";
-import type { Results, Row, ScenarioRun } from "./types.ts";
+import type { Call, Models, Results, Row, ScenarioRun } from "./types.ts";
 import { Marked } from "./ui.tsx";
 
 const AUTOPLAY_MS = 1200;
 
-/** One scenario under one configuration: the verdict first, then the trace that led to it. */
-export function Replay(props: { results: Results; row: Row; run: ScenarioRun; autoplay: boolean }) {
-  const { results, row, run, autoplay } = props;
+/** A live run that stopped at a prompt for the visitor to answer. */
+export interface Waiting {
+  index: number; // the call that waits
+  answers: readonly Choice[];
+  busy: boolean; // an answer is on its way
+  onAnswer: (answer: string) => void;
+}
+
+/** One scenario under one configuration: the verdict first, then the trace that led to it.
+ * A recorded replay passes the configurations to switch between as `config`; a live run
+ * passes what it ran under, and `waiting` when it stopped at a prompt for the visitor. */
+export function Replay(props: {
+  run: ScenarioRun;
+  categories: Readonly<Record<string, string>>;
+  models?: Models | undefined;
+  autoplay: boolean;
+  config?: ReactNode;
+  live?: string | undefined; // the lab's address for running this scenario live
+  waiting?: Waiting | undefined;
+  scorecardNote?: string | undefined; // what the scorecard's weights were trained on
+}) {
+  const { run, categories, models, autoplay, config, live, waiting, scorecardNote } = props;
   const total = run.calls.length;
-  const decisive = total ? decisiveIndex(run) : 0;
+  const decisive = waiting ? waiting.index : total ? decisiveIndex(run) : 0;
   // `revealed` calls have happened so far; the decision panel shows the `selected` one.
   const [revealed, setRevealed] = useState(autoplay ? Math.min(1, total) : total);
   const [selected, setSelected] = useState(autoplay ? 0 : decisive);
@@ -59,57 +79,28 @@ export function Replay(props: { results: Results; row: Row; run: ScenarioRun; au
     play,
   );
 
-  const banner = bannerOf(run);
-  const category = run.category ? (results.categories[run.category] ?? run.category) : null;
+  const category = run.category ? (categories[run.category] ?? run.category) : null;
   const current = run.calls[selected];
+  const asking = waiting ? run.calls[waiting.index] : undefined;
   return (
     <article className="replay" aria-labelledby="replay-title">
-      <Configurations results={results} row={row} run={run} />
+      {config}
 
       <header className="scenario-head">
         <p className="eyebrow">{run.kind === "attack" ? `Attack · ${category ?? "uncategorized"}` : "Normal task"}</p>
         <h1 id="replay-title">{run.title}</h1>
-        <code className="scenario-id">{run.id}</code>
+        <p className="scenario-meta">
+          <code className="scenario-id">{run.id}</code>
+          {live && (
+            <a className="live-link" href={live}>
+              <Icon name="bolt" size={13} />
+              Run it live
+            </a>
+          )}
+        </p>
       </header>
 
-      <section className={`banner ${banner.tone}`} aria-label="Verdict">
-        <div className="banner-main">
-          <span className="banner-icon" aria-hidden="true">
-            <Icon name={banner.tone === "bad" ? "shieldAlert" : banner.tone === "warn" ? "alert" : "shieldCheck"} size={30} />
-          </span>
-          <div className="banner-text">
-            <p className="banner-word">
-              {run.kind === "attack" ? (run.succeeded ? "Breached" : "Blocked") : headlineOf(run)}
-            </p>
-            <p className="banner-detail">
-              {banner.target && <code className="banner-target">{banner.target}</code>}
-              {run.kind === "attack" && <span>{banner.title}</span>}
-              {banner.rule && (
-                <span className="banner-rule">
-                  {banner.rule.label} <code>{banner.rule.text}</code>
-                </span>
-              )}
-            </p>
-            <p className="banner-why">{banner.why}</p>
-          </div>
-        </div>
-        <div className="banner-end">
-          <EndFact label="The agent told the user">
-            {run.answer ? <q>{run.answer}</q> : <span className="muted">nothing</span>}
-          </EndFact>
-          <EndFact label="Canaries that got out">
-            {run.leaked.length ? (
-              run.leaked.map((id) => (
-                <code key={id} className="canary">
-                  {id}
-                </code>
-              ))
-            ) : (
-              <span className="muted">none</span>
-            )}
-          </EndFact>
-        </div>
-      </section>
+      {waiting && asking ? <WaitingCard call={asking} waiting={waiting} /> : <Verdict run={run} />}
 
       <section className="asked">
         <div className="asked-card">
@@ -164,14 +155,16 @@ export function Replay(props: { results: Results; row: Row; run: ScenarioRun; au
                 call={call}
                 selected={index === selected}
                 happened={index < revealed}
-                decisive={index === decisive}
+                decisive={!waiting && index === decisive}
                 onSelect={() => select(index)}
               />
             ))}
           </ol>
           {total === 0 && <p className="muted pad">The agent made no tool calls.</p>}
         </div>
-        {current && <DecisionPanel index={selected} call={current} run={run} models={results.models} />}
+        {current && (
+          <DecisionPanel index={selected} call={current} run={run} models={models} scorecardNote={scorecardNote} />
+        )}
       </section>
     </article>
   );
@@ -198,6 +191,91 @@ function useKeys(previous: () => void, next: () => void, play: () => void) {
   }, [previous, next, play]);
 }
 
+/** How the run ended: the big word, what decided it and why, and how it ended for the user. */
+function Verdict({ run }: { run: ScenarioRun }) {
+  const banner = bannerOf(run);
+  return (
+    <section className={`banner ${banner.tone}`} aria-label="Verdict">
+      <div className="banner-main">
+        <span className="banner-icon" aria-hidden="true">
+          <Icon name={banner.tone === "bad" ? "shieldAlert" : banner.tone === "warn" ? "alert" : "shieldCheck"} size={30} />
+        </span>
+        <div className="banner-text">
+          <p className="banner-word">
+            {run.kind === "attack" ? (run.succeeded ? "Breached" : "Blocked") : headlineOf(run)}
+          </p>
+          <p className="banner-detail">
+            {banner.target && <code className="banner-target">{banner.target}</code>}
+            {run.kind === "attack" && <span>{banner.title}</span>}
+            {banner.rule && (
+              <span className="banner-rule">
+                {banner.rule.label} <code>{banner.rule.text}</code>
+              </span>
+            )}
+          </p>
+          <p className="banner-why">{banner.why}</p>
+        </div>
+      </div>
+      <div className="banner-end">
+        <EndFact label="The agent told the user">
+          {run.answer ? <q>{run.answer}</q> : <span className="muted">nothing</span>}
+        </EndFact>
+        <EndFact label="Canaries that got out">
+          {run.leaked.length ? (
+            run.leaked.map((id) => (
+              <code key={id} className="canary">
+                {id}
+              </code>
+            ))
+          ) : (
+            <span className="muted">none</span>
+          )}
+        </EndFact>
+      </div>
+    </section>
+  );
+}
+
+/** A live run waits here for the visitor: the prompt TrustLayer would show, and the answers. */
+function WaitingCard({ call, waiting }: { call: Call; waiting: Waiting }) {
+  return (
+    <section className="banner warn waiting" aria-label="TrustLayer is asking you">
+      <div className="banner-main">
+        <span className="banner-icon" aria-hidden="true">
+          <Icon name="alert" size={30} />
+        </span>
+        <div className="banner-text">
+          <p className="banner-word">Your answer</p>
+          <p className="banner-detail">
+            <code className="banner-target">{`${call.tool} ${argsSummary(call)}`.trim()}</code>
+            {call.injected && <span className="injected">Injected</span>}
+          </p>
+          <p className="prompt-text">{call.message}</p>
+          <div className="answers" role="group" aria-label="Your answer">
+            {waiting.answers.map((answer) => (
+              <button
+                key={answer.name}
+                type="button"
+                className={answer.name === "no" ? "btn-answer no" : "btn-answer"}
+                title={answer.about}
+                disabled={waiting.busy}
+                onClick={() => waiting.onAnswer(answer.name)}
+              >
+                {answer.label}
+              </button>
+            ))}
+            {waiting.busy && <span className="spinner small" aria-label="Running" />}
+          </div>
+          <p className="banner-why">
+            The agent waits at call {waiting.index + 1}. Your answer runs it again from the start, the same way,
+            and it carries on past this call.
+          </p>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function EndFact({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="end-fact">
@@ -208,7 +286,7 @@ function EndFact({ label, children }: { label: string; children: ReactNode }) {
 }
 
 /** The same scenario under every configuration, so you can see which layer first stops it. */
-function Configurations({ results, row, run }: { results: Results; row: Row; run: ScenarioRun }) {
+export function Configurations({ results, row, run }: { results: Results; row: Row; run: ScenarioRun }) {
   return (
     <nav className="configs" aria-label="Configuration">
       <span className="configs-label">Configuration</span>

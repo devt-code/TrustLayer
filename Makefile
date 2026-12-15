@@ -39,7 +39,7 @@ web-install:  ## Install the replay viewer's packages (exactly as web/package-lo
 web-test:  ## Type-check and test the replay viewer
 	cd web && npm run typecheck && npm test
 
-web-dev:  ## Run the replay viewer locally on results/results.json (run make eval first)
+web-dev:  ## Run the viewer locally on results/results.json (run make eval first; make demo beside it for the live pages)
 	cd web && npm run dev
 
 web:  ## Build the replay viewer into _site/replay/ (run make site first)

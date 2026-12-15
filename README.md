@@ -19,6 +19,8 @@ The benchmark has 33 attacks across 8 categories, many of them aimed at slipping
 
 **Replays:** https://devt-code.github.io/TrustLayer/replay/ shows every run one tool call at a time: what the agent read, where the injection was, what it tried next, which layer allowed, asked about or blocked each call, and what the two models made of it: the classifier's score for every result, and the scorecard's for every data-sending call, term by term.
 
+**Live demo:** the [Attack Lab](https://devt-code.github.io/TrustLayer/replay/#/lab) runs any scenario, or an attack you write, on the demo service under any mix of layers, and lets you answer TrustLayer's prompts yourself. [Connect](https://devt-code.github.io/TrustLayer/replay/#/connect) makes a personal link that puts TrustLayer between claude.ai and a sandbox of fake tools, and shows each decision as it happens. The service runs on a free plan, so its first answer can take a minute while it wakes up.
+
 ## Use it with Claude
 
 TrustLayer becomes the one MCP server your client starts. It starts your real servers itself and checks everything that passes between them and the agent. You need [uv](https://docs.astral.sh/uv/). Install TrustLayer as a tool, so the `trustlayer` command stays on your PATH:
@@ -74,7 +76,7 @@ The replay viewer (`web/`) needs [Node.js](https://nodejs.org/) 22.18 or later. 
 
 ```bash
 make web-install   # install its packages
-make web-dev       # run it locally on results/results.json
+make web-dev       # run it locally on results/results.json, and the live pages with make demo beside it
 make web           # build it into _site/replay/, after make site
 ```
 
@@ -100,7 +102,7 @@ src/trustlayer/models/     the trained models: the injection classifier and the 
 src/trustlayer/gateway/    the MCP gateway, built on FastMCP: one server in front of all the others
 src/trustlayer/api/        the demo service, built on FastAPI: the API behind the live demo
 ml/                        data audit, dataset builder, training, held-out tests, model cards
-web/                       the replay viewer (React, Vite and TypeScript)
+web/                       the replay viewer and the live demo's pages (React, Vite and TypeScript)
 scripts/                   smoke tests: an installed package, and a running demo service
 Dockerfile, render.yaml    the demo service's image, and its Render Blueprint (free plan)
 scenarios/                 attack and normal scenarios

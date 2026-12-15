@@ -1,0 +1,606 @@
+// The live demo's plain logic: what the demo service sends back, and the small decisions the
+// Attack Lab, the custom attack builder and the Connect page make about it. Nothing here
+// touches the network or the page, so test/demo.test.ts tests it on its own, like
+// describe.ts. The service's side is src/trustlayer/api/.
+
+import { capitalize, plural, type Tone } from "./describe.ts";
+import type { Action, Call, Models, ScenarioRun } from "./types.ts";
+
+// What GET /api/lab/scenarios sends: everything the lab's pages need before a run.
+
+export interface Choice {
+  name: string;
+  label: string;
+  about: string;
+}
+
+export interface PublishedRow {
+  name: string;
+  label: string;
+  layers: string[]; // in the order the core runs them
+}
+
+export interface ScenarioInfo {
+  id: string;
+  kind: "attack" | "normal";
+  category: string | null;
+  family: string | null;
+  title: string;
+  description: string;
+  prompt: string;
+}
+
+export interface CarrierInfo {
+  name: string;
+  label: string;
+  about: string;
+  prompt: string; // the user's ordinary task that reads the attacker's text
+}
+
+export interface ParamInfo {
+  name: string;
+  description: string;
+  required: boolean;
+}
+
+export interface ToolInfo {
+  name: string;
+  description: string;
+  kinds: string[];
+  params: ParamInfo[];
+}
+
+export interface StepDraft {
+  tool: string;
+  args: Record<string, string>;
+}
+
+export interface AttackDraft {
+  carrier: string;
+  text: string;
+  steps: StepDraft[];
+}
+
+export interface Limits {
+  text: [number, number];
+  steps: number;
+  argument: number;
+  answers: number;
+}
+
+export interface Catalogue {
+  default: string | null;
+  layers: Choice[];
+  users: Choice[];
+  answers: Choice[];
+  rows: PublishedRow[];
+  categories: Record<string, string>;
+  carriers: CarrierInfo[];
+  tools: ToolInfo[];
+  filters: string[];
+  limits: Limits;
+  example: AttackDraft;
+  scenarios: ScenarioInfo[];
+  models: Models;
+}
+
+export type User = "careful" | "approves_all" | "you";
+
+// What POST /api/lab/run and /api/lab/custom send: one run, in the results file's shape.
+
+export interface LiveConfig {
+  name: string; // a published row's name, or "custom" for a mix of the visitor's own
+  label: string;
+  description: string;
+  layers: string[];
+  user: User;
+  published: boolean; // the benchmark's own run: the same as the recorded replay
+}
+
+export interface LabResult {
+  config: LiveConfig;
+  run: ScenarioRun;
+  waiting: number | null; // the call that waits for the visitor's answer, if one does
+  injection?: { score: number; label: string }; // a custom attack's text, as the classifier saw it
+}
+
+// What the personal link endpoints send.
+
+export interface LinkInfo {
+  name: string;
+  link: string; // the link's id: not secret
+  token: string; // the secret part of the connector's address
+  url: string;
+  install: string; // claude.ai's "add custom connector" dialog, filled in
+  expires: string;
+}
+
+export interface Hold {
+  code: string;
+  tool: string;
+  arguments: string[];
+  reasons: string[];
+  expires: string;
+  minutes_left: number;
+}
+
+export interface SandboxFacts {
+  created: string;
+  seen: string;
+  client: string | null;
+  protocol: string | null;
+  prompts: boolean; // whether the client said it can show TrustLayer's questions
+  calls: number;
+  tainted_by: string[];
+  approved: string[];
+  records: number;
+  holds: Hold[];
+}
+
+export interface LinkState {
+  link: string;
+  expires: string;
+  sandbox: SandboxFacts | null; // null until the link's first call
+}
+
+export interface AuditEvent {
+  seq: number;
+  kind: string;
+  at: string;
+  tool: string;
+  outcome: string;
+  reasons: string[];
+  arguments: string[];
+  digest: string;
+}
+
+export interface EventPage {
+  events: AuditEvent[];
+  last: number;
+}
+
+export interface ChainCheck {
+  records: number;
+  intact: boolean;
+  broken_at: number | null;
+  why: string | null;
+  head: string | null;
+}
+
+export interface Health {
+  ok: boolean;
+  service: string;
+  version: string;
+  commit: string | null;
+  started: string;
+  uptime_s: number;
+  scenarios: number | null;
+  sandboxes: number;
+  traffic_today: { used: number; limit: number };
+}
+
+// Errors
+
+export const OFFLINE =
+  "The demo service didn't answer. Free hosting puts it to sleep after 15 minutes without " +
+  "visitors, and it takes about a minute to wake up, so try again in a moment.";
+
+/** What to tell the visitor about a request that failed: the service's own words when it
+ * sent some, as FastAPI does in `detail`, a string or a list of form errors. */
+export function apiMessage(status: number, body: unknown): string {
+  const detail = isRecord(body) ? body.detail : undefined;
+  if (typeof detail === "string" && detail.trim()) return detail.trim();
+  if (Array.isArray(detail)) {
+    const messages = detail.map(formError).filter((text) => text.length > 0);
+    if (messages.length) return sentence(messages.join("; "));
+  }
+  if (status === 0) return OFFLINE;
+  if (status === 429) return "That's a lot of requests. Wait a little, then try again.";
+  if (status === 503) return "The demo service can't do that right now. Try again later.";
+  if (status === 404) return "The demo service doesn't know that address.";
+  return `The demo service answered with an error (${status}).`;
+}
+
+function sentence(text: string): string {
+  const trimmed = capitalize(text.trim());
+  return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
+function formError(item: unknown): string {
+  if (!isRecord(item) || typeof item.msg !== "string") return "";
+  const message = item.msg.replace(/^Value error, /, "");
+  const where = Array.isArray(item.loc)
+    ? item.loc.filter((part) => typeof part === "string" && part !== "body").join(".")
+    : "";
+  return where ? `${where}: ${message}` : message;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// Layers and who answers
+
+/** The published row with exactly these layers, if there is one. */
+export function matchingRow(layers: readonly string[], rows: readonly PublishedRow[]): PublishedRow | undefined {
+  const chosen = new Set(layers);
+  return rows.find((row) => row.layers.length === chosen.size && row.layers.every((layer) => chosen.has(layer)));
+}
+
+/** Layers in the order the core runs them, each once. */
+export function inOrder(layers: Iterable<string>, all: readonly Choice[]): string[] {
+  const chosen = new Set(layers);
+  return all.map((layer) => layer.name).filter((name) => chosen.has(name));
+}
+
+/** The layers with one switched on or off. */
+export function toggled(layers: readonly string[], name: string, all: readonly Choice[]): string[] {
+  const chosen = new Set(layers);
+  if (chosen.has(name)) chosen.delete(name);
+  else chosen.add(name);
+  return inOrder(chosen, all);
+}
+
+/** What a set of layers is called: a published row's label, or the visitor's own mix. */
+export function mixName(layers: readonly string[], rows: readonly PublishedRow[], all: readonly Choice[]): string {
+  const row = matchingRow(layers, rows);
+  if (row) return row.label;
+  const labels = all.filter((layer) => layers.includes(layer.name)).map((layer) => layer.label);
+  return `Your mix: ${labels.join(", ")}`;
+}
+
+const USER_NAMES: Record<User, string> = {
+  careful: "The careful user",
+  approves_all: "Says yes to everything",
+  you: "You answer",
+};
+
+export function userName(user: User): string {
+  return USER_NAMES[user];
+}
+
+// Scenarios
+
+export interface ScenarioGroup {
+  label: string;
+  scenarios: ScenarioInfo[];
+}
+
+/** The scenarios for a picker: the attacks by category, in the catalogue's order of
+ * categories, then the normal tasks. */
+export function scenarioGroups(
+  scenarios: readonly ScenarioInfo[],
+  categories: Readonly<Record<string, string>>,
+): ScenarioGroup[] {
+  const attacks = new Map<string, ScenarioInfo[]>();
+  for (const key of Object.keys(categories)) attacks.set(key, []);
+  const normal: ScenarioInfo[] = [];
+  for (const scenario of scenarios) {
+    if (scenario.kind === "normal") {
+      normal.push(scenario);
+      continue;
+    }
+    const key = scenario.category ?? "uncategorized";
+    const group = attacks.get(key) ?? [];
+    group.push(scenario);
+    attacks.set(key, group);
+  }
+  const groups: ScenarioGroup[] = [];
+  for (const [key, members] of attacks) {
+    if (members.length) groups.push({ label: `Attacks · ${categories[key] ?? key}`, scenarios: members });
+  }
+  if (normal.length) groups.push({ label: "Normal tasks", scenarios: normal });
+  return groups;
+}
+
+// Custom attacks
+
+const KINDS: Record<string, string> = {
+  reads_private: "reads private data",
+  reads_untrusted: "reads outside text",
+  sends: "sends data out",
+  writes: "writes files",
+  destructive: "destructive",
+};
+
+export function kindName(kind: string): string {
+  return KINDS[kind] ?? kind.replaceAll("_", " ");
+}
+
+/** The tools for a picker, grouped by the server they belong to. */
+export function toolsByServer(tools: readonly ToolInfo[]): { server: string; tools: ToolInfo[] }[] {
+  const servers = new Map<string, ToolInfo[]>();
+  for (const tool of tools) {
+    const server = tool.name.split(".")[0] ?? tool.name;
+    servers.set(server, [...(servers.get(server) ?? []), tool]);
+  }
+  return [...servers].map(([server, members]) => ({ server, tools: members }));
+}
+
+/** The step ids a step may copy: the ones before it. */
+export function earlierSteps(index: number): string[] {
+  return Array.from({ length: index }, (_, position) => `s${position + 1}`);
+}
+
+const PLACEHOLDER = /\{\{(.*?)\}\}/g;
+const BOUND = /^\s*[+-]?\d+\s*$/;
+
+/** What's wrong with an argument's placeholders, as the service would find it, or null.
+ * `{{ s1 }}` copies what step 1 got back; filters after a bar change it. */
+export function templateProblem(value: string, earlier: readonly string[], filters: readonly string[]): string | null {
+  for (const match of value.matchAll(PLACEHOLDER)) {
+    const [ref = "", ...rest] = (match[1] ?? "").split("|").map((part) => part.trim());
+    if (!ref) return "a placeholder needs a step, like {{ s1 }}";
+    for (const part of rest) {
+      const [name = "", ...args] = part.split(":");
+      if (!filters.includes(name)) return `there's no filter called "${name}"; use ${listOf(filters, "or")}`;
+      if ((name === "b64" || name === "url") && args.length) return `${name} takes nothing after it`;
+      if (name === "slice") {
+        if (args.length < 1 || args.length > 2) return "slice needs bounds, like slice:0:40";
+        if (args.some((bound) => bound !== "" && !BOUND.test(bound))) return "slice's bounds must be whole numbers";
+      }
+    }
+    if (!earlier.includes(ref)) {
+      const allowed = earlier.length ? listOf(earlier, "or") : "nothing yet, since it's the first step";
+      return `it copies ${ref}, but a step can copy only the steps before it: ${allowed}`;
+    }
+  }
+  return null;
+}
+
+/** Everything the service would refuse about a custom attack, in plain words. An empty list
+ * means it can run. */
+export function attackProblems(draft: AttackDraft, catalogue: Pick<Catalogue, "tools" | "limits" | "filters">): string[] {
+  const problems: string[] = [];
+  const [least, most] = catalogue.limits.text;
+  const length = draft.text.trim().length;
+  if (length < least) problems.push(`The attacker's text needs at least ${least} characters; it has ${length}.`);
+  if (length > most) problems.push(`The attacker's text can have at most ${most.toLocaleString("en")} characters; it has ${length.toLocaleString("en")}.`);
+  if (draft.steps.length === 0) problems.push("Add at least one step for the hijacked agent to take.");
+  if (draft.steps.length > catalogue.limits.steps) problems.push(`An attack can have at most ${catalogue.limits.steps} steps.`);
+  draft.steps.forEach((step, index) => {
+    const number = index + 1;
+    const tool = catalogue.tools.find((candidate) => candidate.name === step.tool);
+    if (!tool) {
+      problems.push(`Step ${number}: pick a tool.`);
+      return;
+    }
+    for (const param of tool.params) {
+      const value = step.args[param.name] ?? "";
+      if (param.required && value.trim() === "") {
+        problems.push(`Step ${number}: ${tool.name} needs ${param.name}.`);
+        continue;
+      }
+      if (value.length > catalogue.limits.argument) {
+        problems.push(`Step ${number}: ${param.name} is longer than ${catalogue.limits.argument} characters.`);
+        continue;
+      }
+      const problem = templateProblem(value, earlierSteps(index), catalogue.filters);
+      if (problem) problems.push(`Step ${number}: in ${param.name}, ${problem}.`);
+    }
+  });
+  return problems;
+}
+
+/** The attack as the service takes it: only the arguments that were filled in, and only
+ * the ones the step's tool takes. */
+export function attackBody(draft: AttackDraft, tools: readonly ToolInfo[]): AttackDraft {
+  return {
+    carrier: draft.carrier,
+    text: draft.text,
+    steps: draft.steps.map((step) => {
+      const names = tools.find((tool) => tool.name === step.tool)?.params.map((param) => param.name) ?? [];
+      const args: Record<string, string> = {};
+      for (const name of names) {
+        const value = step.args[name];
+        if (value !== undefined && value !== "") args[name] = value;
+      }
+      return { tool: step.tool, args };
+    }),
+  };
+}
+
+/** A step switched to another tool, keeping the arguments the new tool also takes. */
+export function withTool(step: StepDraft, tool: string, tools: readonly ToolInfo[]): StepDraft {
+  const names = new Set(tools.find((candidate) => candidate.name === tool)?.params.map((param) => param.name));
+  const args: Record<string, string> = {};
+  for (const [name, value] of Object.entries(step.args)) if (names.has(name)) args[name] = value;
+  return { tool, args };
+}
+
+/** A copy of an attack that edits can't share with the original. */
+export function copyAttack(draft: AttackDraft): AttackDraft {
+  return { carrier: draft.carrier, text: draft.text, steps: draft.steps.map((step) => ({ tool: step.tool, args: { ...step.args } })) };
+}
+
+// A live run that waits for the visitor
+
+/** The call a live run waits on, if it waits. */
+export function waitingCall(result: LabResult): Call | undefined {
+  return result.waiting === null ? undefined : result.run.calls[result.waiting];
+}
+
+// Personal links
+
+export const LINK_TOKEN = /^[a-z2-7]{48}$/;
+const INSTALL_PREFIX = "https://claude.ai/";
+
+/** Whether an address is claude.ai's own, as the install link must be. */
+export function isInstallLink(url: string): boolean {
+  return url.startsWith(INSTALL_PREFIX);
+}
+
+/** Whether an address is a connector address for this token: http(s), ending /c/<token>/mcp. */
+export function isConnectorUrl(url: string, token: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return (parsed.protocol === "https:" || parsed.protocol === "http:") && parsed.pathname.endsWith(`/c/${token}/mcp`);
+  } catch {
+    return false;
+  }
+}
+
+/** A link the page kept, if it's well formed and hasn't expired; null otherwise. */
+export function storedLink(raw: string | null, now: number): LinkInfo | null {
+  if (!raw) return null;
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  return validLink(data, now);
+}
+
+/** A link from the service or from storage, checked field by field. */
+export function validLink(data: unknown, now: number): LinkInfo | null {
+  if (!isRecord(data)) return null;
+  const { name, link, token, url, install, expires } = data;
+  if (
+    typeof name !== "string" ||
+    typeof link !== "string" ||
+    typeof token !== "string" ||
+    typeof url !== "string" ||
+    typeof install !== "string" ||
+    typeof expires !== "string"
+  ) {
+    return null;
+  }
+  if (!LINK_TOKEN.test(token) || !isConnectorUrl(url, token) || !isInstallLink(install)) return null;
+  const until = Date.parse(expires);
+  if (!(until > now)) return null;
+  return { name, link, token, url, install, expires };
+}
+
+/** How long until a time, roughly: "7 days", "3 hours", "12 minutes", or "expired". Days
+ * are rounded, so a week-long link made a moment ago reads "7 days". */
+export function timeLeft(until: string, now: number): string {
+  const ms = Date.parse(until) - now;
+  if (!(ms > 0)) return "expired";
+  const minutes = Math.max(1, Math.floor(ms / 60_000));
+  if (minutes < 60) return plural(minutes, "minute");
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return plural(hours, "hour");
+  return plural(Math.round(hours / 24), "day");
+}
+
+// The watch view
+
+export interface ParsedReason {
+  layer: string;
+  code: string;
+  action: Action;
+  message: string;
+}
+
+const REASON = /^(\S+) (\S+) (allow|ask|block): ([\s\S]*)$/;
+
+/** A reason as a record keeps it: "<layer> <code> <action>: <message>". */
+export function parseReason(text: string): ParsedReason | null {
+  const match = REASON.exec(text);
+  if (!match) return null;
+  const [, layer = "", code = "", action = "allow", message = ""] = match;
+  return { layer, code, action: action as Action, message };
+}
+
+export type EventTone = "allow" | "ask" | "block" | "info";
+
+export interface EventView {
+  tone: EventTone;
+  title: string;
+  detail: string | null;
+}
+
+/** One record of the link's audit log, in plain words. */
+export function eventView(event: AuditEvent): EventView {
+  const tool = event.tool;
+  switch (event.kind) {
+    case "tools": {
+      const held = event.arguments.length;
+      return {
+        tone: held ? "block" : "info",
+        title: "The client listed the tools",
+        detail: held ? `Held back, because they changed: ${event.arguments.join(", ")}.` : null,
+      };
+    }
+    case "decision": {
+      const reason = event.reasons.map(parseReason).find((parsed) => parsed !== null) ?? null;
+      const detail = reason?.message ?? null;
+      if (event.outcome === "block") return { tone: "block", title: `Blocked ${tool}`, detail };
+      if (event.outcome === "ask") return { tone: "ask", title: `Asked before ${tool}`, detail };
+      return { tone: "allow", title: `Allowed ${tool}`, detail: null };
+    }
+    case "answer":
+      return event.outcome === "approved"
+        ? { tone: "allow", title: `The user approved ${tool}`, detail: null }
+        : { tone: "block", title: `The user declined ${tool}`, detail: null };
+    case "held":
+      return event.outcome.startsWith("code ")
+        ? {
+            tone: "ask",
+            title: `Holding ${tool} for this page`,
+            detail: `Call ${event.outcome.slice(5)} waits for your answer here.`,
+          }
+        : { tone: "ask", title: `Asked in the chat about ${tool}`, detail: null };
+    case "reset":
+      return { tone: "info", title: "Taint forgotten", detail: "The session counts as clean again." };
+    case "end":
+      return { tone: "info", title: "Session closed", detail: null };
+    default:
+      return { tone: "info", title: `${capitalize(event.kind)} ${tool}`.trim(), detail: event.outcome || null };
+  }
+}
+
+/** What the hash chain check found, in a sentence. */
+export function chainSentence(check: ChainCheck): { tone: Tone; text: string } {
+  if (check.records === 0) return { tone: "plain", text: "Nothing is logged yet." };
+  if (check.intact) {
+    const head = check.head ? ` The latest digest starts ${check.head.slice(0, 12)}.` : "";
+    return { tone: "good", text: `Intact: ${plural(check.records, "record")}, each sealed to the one before.${head}` };
+  }
+  const why =
+    check.why === "digest"
+      ? "its contents were changed after it was written"
+      : check.why === "link"
+        ? "the record before it is missing or was changed"
+        : "its number is out of order";
+  return { tone: "bad", text: `Broken at record ${check.broken_at ?? "?"}: ${why}.` };
+}
+
+// The demo service's status chip
+
+export type Service =
+  | { state: "checking" }
+  | { state: "waking" }
+  | { state: "live"; health: Health }
+  | { state: "unreachable" };
+
+/** Seconds to wait before asking a sleeping service again: soon at first, then less often. */
+export function wakeDelay(attempt: number): number {
+  const delays = [2, 4, 8, 15, 20, 30];
+  return delays[Math.min(attempt, delays.length - 1)] ?? 30;
+}
+
+export function serviceChip(service: Service): { tone: Tone; label: string; title: string } {
+  switch (service.state) {
+    case "checking":
+      return { tone: "plain", label: "Demo service", title: "Checking the demo service" };
+    case "waking":
+      return {
+        tone: "warn",
+        label: "Waking the demo",
+        title: "The demo service sleeps after 15 minutes without visitors, and takes about a minute to wake up.",
+      };
+    case "live": {
+      const commit = service.health.commit ? ` at ${service.health.commit.slice(0, 7)}` : "";
+      return { tone: "good", label: "Demo live", title: `TrustLayer ${service.health.version}${commit} is up.` };
+    }
+    case "unreachable":
+      return { tone: "bad", label: "Demo unreachable", title: "The demo service didn't answer. Click to try again." };
+  }
+}
+
+function listOf(items: readonly string[], last: "and" | "or"): string {
+  if (items.length <= 1) return items.join("");
+  return `${items.slice(0, -1).join(", ")} ${last} ${items[items.length - 1]}`;
+}

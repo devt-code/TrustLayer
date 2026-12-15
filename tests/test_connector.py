@@ -271,6 +271,33 @@ def test_a_bad_link_gets_a_404_and_never_reaches_the_gateway() -> None:
     assert sandboxes == 0
 
 
+def test_a_link_opened_in_a_browser_gets_a_note_that_it_is_for_claude() -> None:
+    limiter = Limiter(1, 0.001, everyone=(100, 100.0))
+
+    async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
+        token = (await new_link(http))["token"]
+        browser = {"accept": "text/html,application/xhtml+xml"}
+        opened = [await http.get(f"/c/{token}/mcp", headers=browser) for _ in range(3)]
+        head = await http.head(f"/c/{token}/mcp")
+        forged = await http.get(f"/c/{'a' * TOKEN_LENGTH}/mcp", headers=browser)
+        sandboxes = (await http.get("/healthz")).json()["sandboxes"]
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        call = await http.post(f"/c/{token}/mcp", json=body)
+        return opened, head, forged, sandboxes, call
+
+    opened, head, forged, sandboxes, call = serve(work, call_limiter=limiter)
+    assert [a.status_code for a in opened] == [405, 405, 405]
+    first = opened[0]
+    assert first.headers["allow"] == "POST"
+    assert first.headers["content-type"] == "text/plain; charset=utf-8"
+    assert "for Claude, not for a browser" in first.text
+    assert "Add custom connector" in first.text and first.text.rstrip().endswith("#/connect")
+    assert head.status_code == 405 and head.content == b""
+    assert forged.status_code == 404  # a bad link says so before anything else
+    assert sandboxes == 0  # nothing was made for the page views
+    assert call.status_code != 429, "the page views used up the link's one call"
+
+
 def test_each_link_has_a_limit_of_its_own() -> None:
     limiter = Limiter(1, 0.001, everyone=(100, 100.0))
 

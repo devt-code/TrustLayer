@@ -2802,6 +2802,13 @@ fieldset.field > .field-label {
   overflow-wrap: anywhere;
 }
 
+.event-args .link-button {
+  margin-left: 8px;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 0.76rem;
+  white-space: nowrap;
+}
+
 .event-time {
   color: var(--text-3);
   font-size: 0.74rem;

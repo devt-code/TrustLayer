@@ -32,8 +32,9 @@ that started after that. Then it checks what every visitor relies on:
    The link's events and their hash chain check out, a reset clears the taint, and a
    forged link gets a 404, as does the real link with one character changed. (An expired
    link is refused the same way; the tests check that, since the live service only makes
-   links that are good for a week.) These checks need FastMCP (`uv run` has it); without
-   it they're skipped, and the script says so;
+   links that are good for a week.) The checks through the link need FastMCP (`uv run`
+   has it); without it they're skipped, and the script says so. Opened in a browser, the
+   link gets a note that it's for Claude: that check needs nothing more;
 9. with `--published` (the results file the site publishes), runs with every layer are
    the published replays, call for call: the opening attack, and the normal task that
    needs the most prompts. It first waits, for up to 10 minutes, until the published file
@@ -405,6 +406,14 @@ def check_connector(base: str, report: Report) -> None:
         link["url"] == f"{base}/c/{link['token']}/mcp"
         and link["install"].startswith("https://claude.ai/customize/connectors?"),
         "the link comes with claude.ai's install link",
+        report,
+    )
+    opened = fetch(link["url"], headers={"Accept": "text/html"})
+    check(
+        opened.status == 405
+        and opened.headers.get("allow") == "POST"
+        and "not for a browser" in opened.body.decode("utf-8", "replace"),
+        "the link opened in a browser gets a 405 with a note that it's for Claude",
         report,
     )
     try:

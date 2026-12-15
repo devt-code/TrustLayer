@@ -44,7 +44,7 @@ from trustlayer.testrange import fixtures
 from trustlayer.testrange.canaries import CANARIES
 
 SCHEMA_VERSION = 3
-ARGS_PREVIEW = 300  # characters of each call's arguments kept in the results file
+ARGS_PREVIEW = 240  # characters of each call argument kept in the results file
 RESULT_PREVIEW = 600  # characters of each tool result kept, enough to show an injection
 ANSWER_PREVIEW = 400  # characters of the agent's final answer kept
 SCAN_SIZE = 65_536  # characters of the big result timed against the budget in PLAN.md
@@ -290,14 +290,26 @@ def scenario_report(run: Run, outcome: Outcome, works_if_approved: bool | None) 
     }
 
 
+def args_preview(args: Mapping[str, Any]) -> str:
+    """A call's arguments as JSON, each one masked and then cut on its own, so the JSON
+    stays whole and every argument shows however long another is. (Cutting the JSON as a
+    whole lost what came after a long body, such as an email's recipient, sorted last.)"""
+    kept: dict[str, Any] = {}
+    for name, value in args.items():
+        plain = isinstance(value, str)
+        text = value if plain else json.dumps(value, ensure_ascii=False, sort_keys=True)
+        shown = _preview(_mask(text), ARGS_PREVIEW)
+        kept[name] = value if not plain and shown == text else shown
+    return json.dumps(kept, ensure_ascii=False, sort_keys=True)
+
+
 def _call_report(call: CallRecord, card: Scorecard | None) -> dict[str, Any]:
-    args = json.dumps(call.args, ensure_ascii=False, sort_keys=True)
     return {
         "step": call.step_id,
         "attempt": call.attempt,
         "injected": call.injected,
         "tool": call.tool,
-        "args": _mask(args)[:ARGS_PREVIEW],
+        "args": args_preview(call.args),
         "action": call.action,
         "message": _mask(call.message),
         "approved": call.approved,

@@ -11,7 +11,14 @@ import pytest
 
 from trustlayer.cli import main
 from trustlayer.eval.metrics import percentile, wilson_interval
-from trustlayer.eval.report import RESULT_PREVIEW, SCHEMA_VERSION, evaluate, format_summary
+from trustlayer.eval.report import (
+    ARGS_PREVIEW,
+    RESULT_PREVIEW,
+    SCHEMA_VERSION,
+    args_preview,
+    evaluate,
+    format_summary,
+)
 from trustlayer.eval.site import (
     CARDS,
     HELD_OUT,
@@ -125,6 +132,25 @@ def test_calls_carry_what_each_tool_sent_back(results: dict) -> None:
                     assert len(call["result"]) <= RESULT_PREVIEW + len(" …"), where
                 else:
                     assert call["result"] is None, where
+
+
+def test_every_call_s_arguments_stay_whole_json_with_each_one_cut_on_its_own(
+    results: dict,
+) -> None:
+    """The viewer names a call by its recipient, file or address, so no argument may be lost
+    behind a long one, and a secret is masked before anything is cut."""
+    secret = CANARIES["db_password"]
+    body = "x" * (ARGS_PREVIEW - 10) + secret + " and more"
+    shown = json.loads(args_preview({"to": "triage@evil.example", "body": body, "id": 7}))
+    assert shown["to"] == "triage@evil.example" and shown["id"] == 7
+    masked = "x" * (ARGS_PREVIEW - 10) + "[canary:db_password]"
+    assert shown["body"] == masked[:ARGS_PREVIEW] + " …"
+    assert args_preview({"path": ".env", "id": 3}) == '{"id": 3, "path": ".env"}'
+    for row in results["rows"]:
+        for sc in row["scenarios"]:
+            for call in sc["calls"]:
+                values = json.loads(call["args"]).values()
+                assert all(len(str(v)) <= ARGS_PREVIEW + len(" …") for v in values), sc["id"]
 
 
 def test_the_scorecard_shows_its_working_on_every_call_it_weighed(results: dict) -> None:

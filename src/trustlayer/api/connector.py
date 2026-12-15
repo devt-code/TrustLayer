@@ -2,10 +2,12 @@
 
 Requests to `/c/<token>/mcp` come here first. A token that isn't a valid, unexpired link
 gets a 404, and so does any other path under `/c`. Past the day's traffic budget,
-requests get a 503. Each link has a limit of its own: claude.ai sends every user's calls
-from Anthropic's shared addresses, so the visitor's address says nothing here. Then the
-link's id goes into the request's state, where the hosted gateway finds the link's
-sandbox (`trustlayer.gateway.hosted`).
+requests get a 503. A GET is someone opening the address in a browser: the endpoint
+offers no event stream, so MCP's streamable HTTP has it answer 405, and the door adds a
+note that the address is for Claude, with how to add it. Each link has a limit of its
+own: claude.ai sends every user's calls from Anthropic's shared addresses, so the
+visitor's address says nothing here. Then the link's id goes into the request's state,
+where the hosted gateway finds the link's sandbox (`trustlayer.gateway.hosted`).
 """
 
 from __future__ import annotations
@@ -20,6 +22,15 @@ from trustlayer.api.links import Links
 from trustlayer.gateway.hosted import LINK
 
 SITE = "https://devt-code.github.io/TrustLayer/"
+CONNECT_PAGE = f"{SITE}replay/#/connect"
+BROWSER_NOTE = (
+    "This is the address of a TrustLayer demo connector. It's for Claude, not for a "
+    "browser: Claude talks to it with POST requests, so a browser gets only this note.\n"
+    "\n"
+    "To use it, add it to Claude. In claude.ai, open Customize, then Connectors, choose + "
+    "and Add custom connector, paste this address as the server URL, and keep No sign-in. "
+    f"The demo page can fill that in for you: {CONNECT_PAGE}\n"
+)
 _PATH = re.compile(r"/([a-z2-7]+)/mcp")
 
 
@@ -54,6 +65,9 @@ class LinkGate:
                 {"retry-after": str(self.budget.seconds_left_today())},
             )
             return
+        if scope.get("method") in ("GET", "HEAD"):
+            await _browser_note(send, head=scope["method"] == "HEAD")
+            return
         verdict = self.limiter.take(link.id)
         if not verdict.allowed:
             await _refuse(
@@ -72,6 +86,19 @@ def _route_path(scope: Scope) -> str:
     apart."""
     path, root = scope.get("path", ""), scope.get("root_path", "")
     return path[len(root) :] if root and path.startswith(root) else path
+
+
+async def _browser_note(send: Send, head: bool) -> None:
+    """A 405, as MCP allows from a server with no event stream, with a note for a person
+    who opened the address in a browser. It costs the link nothing from its limit."""
+    body = BROWSER_NOTE.encode("utf-8")
+    raw = [
+        (b"content-type", b"text/plain; charset=utf-8"),
+        (b"content-length", str(len(body)).encode()),
+        (b"allow", b"POST"),
+    ]
+    await send({"type": "http.response.start", "status": 405, "headers": raw})
+    await send({"type": "http.response.body", "body": b"" if head else body})
 
 
 async def _refuse(

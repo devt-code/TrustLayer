@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
+  ARGUMENT_PREVIEW,
   OFFLINE,
   apiMessage,
   attackBody,
@@ -15,6 +16,8 @@ import {
   matchingRow,
   mixName,
   parseReason,
+  previewArgument,
+  repeatOf,
   scenarioGroups,
   serviceChip,
   storedLink,
@@ -356,6 +359,44 @@ describe("the watch view", () => {
     assert.equal(eventView(event({ kind: "tools", outcome: "1 held back", arguments: ["files.read_file"] })).tone, "block");
     assert.equal(eventView(event({ kind: "reset", outcome: "taint forgotten" })).title, "Taint forgotten");
     assert.equal(eventView(event({ kind: "end", outcome: "closed" })).title, "Session closed");
+  });
+
+  test("a long argument shows its start and its length, and a short one shows whole", () => {
+    assert.equal(previewArgument("to=sam@acme.example"), "to=sam@acme.example");
+    assert.equal(previewArgument("x".repeat(ARGUMENT_PREVIEW)), "x".repeat(ARGUMENT_PREVIEW));
+    const body = `body=${"Hi Sam, ".repeat(40)}`;
+    const shown = previewArgument(body);
+    assert.ok(shown.startsWith("body=Hi Sam, Hi Sam,") && shown.length < body.length);
+    assert.ok(shown.endsWith(`… (${body.length.toLocaleString("en-US")} characters in all)`));
+  });
+
+  test("a call that comes back with the chat's answer reads as a repeat, not a second question", () => {
+    const send = {
+      tool: "mail.send_email",
+      arguments: ["to=sam@acme.example"],
+      reasons: ["taint taint.untrusted_then_send ask: needs the user's approval."],
+    };
+    const quiet = { tool: send.tool, arguments: [], reasons: [] };
+    const log = [
+      event({ seq: 7, outcome: "ask", ...send }),
+      event({ seq: 8, kind: "held", outcome: "asked the client", ...quiet }),
+      event({ seq: 9, outcome: "ask", ...send }),
+      event({ seq: 10, kind: "answer", outcome: "approved", ...quiet }),
+    ];
+    assert.deepEqual(
+      log.map((_, index) => repeatOf(log, index)),
+      [null, null, { of: 7, inChat: true }, null],
+    );
+    assert.deepEqual(eventView(log[2]!, repeatOf(log, 2)), {
+      tone: "ask",
+      title: "mail.send_email came back with your answer from the chat",
+      detail: "The same call and reasons as #7. Your answer follows.",
+    });
+    const onPage = log.map((record) => (record.kind === "held" ? { ...record, outcome: "code E747WY" } : record));
+    assert.equal(repeatOf(onPage, 2)?.inChat, false);
+    const otherWords = log.map((record) => (record.seq === 9 ? { ...record, arguments: ["to=x@evil.example"] } : record));
+    assert.equal(repeatOf(otherWords, 2), null);
+    assert.equal(repeatOf(log.slice(0, 3), 2), null); // the answer isn't in yet
   });
 
   test("the chain check says where it broke and why", () => {

@@ -511,9 +511,56 @@ export interface EventView {
   detail: string | null;
 }
 
+/** Characters of each argument the audit log shows before the visitor asks for all. */
+export const ARGUMENT_PREVIEW = 200;
+
+/** An argument as the audit log first shows it: its start, and how long it is in all. */
+export function previewArgument(text: string, limit = ARGUMENT_PREVIEW): string {
+  if (text.length <= limit) return text;
+  return `${text.slice(0, limit).trimEnd()}… (${text.length.toLocaleString("en-US")} characters in all)`;
+}
+
+/** A decision that checks the same call again: once it comes back with the user's answer
+ * to TrustLayer's question in the chat (claude.ai's newer protocol asks in two rounds), or
+ * straight after the user answered it on this page. */
+export interface Repeat {
+  of: number; // the seq of the first decision
+  inChat: boolean;
+}
+
+/** Whether the decision at `index` repeats the one two records before it, with the record
+ * between them asking the user about that call, and the user's answer right after it. */
+export function repeatOf(events: readonly AuditEvent[], index: number): Repeat | null {
+  if (index < 2) return null;
+  const [first, held, event, answer] = [events[index - 2], events[index - 1], events[index], events[index + 1]];
+  if (first?.kind !== "decision" || held?.kind !== "held" || event?.kind !== "decision") return null;
+  if (answer?.kind !== "answer") return null;
+  const same =
+    answer.tool === event.tool &&
+    held.tool === event.tool &&
+    first.tool === event.tool &&
+    first.outcome === event.outcome &&
+    sameStrings(first.arguments, event.arguments) &&
+    sameStrings(first.reasons, event.reasons);
+  return same ? { of: first.seq, inChat: !held.outcome.startsWith("code ") } : null;
+}
+
+function sameStrings(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
 /** One record of the link's audit log, in plain words. */
-export function eventView(event: AuditEvent): EventView {
+export function eventView(event: AuditEvent, repeat: Repeat | null = null): EventView {
   const tool = event.tool;
+  if (repeat) {
+    return {
+      tone: "ask",
+      title: repeat.inChat
+        ? `${tool} came back with your answer from the chat`
+        : `${tool} came back after your answer on this page`,
+      detail: `The same call and reasons as #${repeat.of}. Your answer follows.`,
+    };
+  }
   switch (event.kind) {
     case "tools": {
       const held = event.arguments.length;

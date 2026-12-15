@@ -15,9 +15,12 @@ import {
   verifyLink,
 } from "./api.ts";
 import {
+  ARGUMENT_PREVIEW,
   chainSentence,
   eventView,
   parseReason,
+  previewArgument,
+  repeatOf,
   storedLink,
   timeLeft,
   type AuditEvent,
@@ -107,8 +110,12 @@ export function ConnectPage({ ready }: { ready: boolean }) {
                 {making ? <span className="spinner small light" aria-hidden="true" /> : <Icon name="link" size={14} />}
                 {making ? "Making it…" : "Make my link"}
               </button>
-              {!ready && !making && (
-                <p className="run-hint">The demo service may be asleep: this can take about a minute.</p>
+              {!ready && (
+                <p className="run-hint">
+                  {making
+                    ? "Waking the demo service: this can take about a minute."
+                    : "The demo service may be asleep: this can take about a minute."}
+                </p>
               )}
             </>
           )}
@@ -191,7 +198,8 @@ function LinkBox({ link, onForget }: { link: LinkInfo; onForget: () => void }) {
     <>
       <CopyLine text={link.url} label="Copy the link" secret />
       <p className="field-note">
-        Good for {left} more, and kept in this browser only.{" "}
+        It's an address for Claude: opened in a browser, it shows only a note. Good for {left} more, and kept in
+        this browser only.{" "}
         <button type="button" className="link-button" onClick={onForget}>
           Forget it
         </button>{" "}
@@ -531,22 +539,40 @@ function ChainLine({ check }: { check: ChainCheck }) {
   );
 }
 
+/** A call's arguments as its record keeps them, masked. A long one, like an email's body,
+ * shows its start until the visitor asks for all of it. */
+function EventArguments({ values }: { values: readonly string[] }) {
+  const [open, setOpen] = useState(false);
+  const long = values.some((value) => value.length > ARGUMENT_PREVIEW);
+  return (
+    <span className="event-args">
+      {(open ? values : values.map((value) => previewArgument(value))).join(" · ")}
+      {long && (
+        <button type="button" className="link-button" onClick={() => setOpen(!open)}>
+          {open ? "Show less" : "Show all"}
+        </button>
+      )}
+    </span>
+  );
+}
+
 function Events({ events }: { events: AuditEvent[] }) {
   if (events.length === 0) return null;
+  const rows = events.map((event, index) => ({ event, repeat: repeatOf(events, index) })).reverse();
   return (
     <div className="events-wrap">
       <p className="panel-label">The audit log, newest first</p>
       <ol className="events">
-        {[...events].reverse().map((event) => {
-          const view = eventView(event);
+        {rows.map(({ event, repeat }) => {
+          const view = eventView(event, repeat);
           return (
             <li key={event.seq} className={`event ${view.tone}`}>
               <span className="event-seq">{event.seq}</span>
               <span className="event-body">
                 <span className="event-title">{view.title}</span>
                 {view.detail && <span className="event-detail">{view.detail}</span>}
-                {event.kind === "decision" && event.arguments.length > 0 && (
-                  <span className="event-args">{event.arguments.join(" · ")}</span>
+                {event.kind === "decision" && !repeat && event.arguments.length > 0 && (
+                  <EventArguments values={event.arguments} />
                 )}
               </span>
               <time className="event-time" dateTime={event.at}>

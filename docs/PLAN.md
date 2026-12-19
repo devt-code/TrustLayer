@@ -1,6 +1,6 @@
 # TrustLayer: project plan
 
-*Status: stages 0 to 3 are done, and stage 4 (the interactive demo) is next. Last updated 2026-12-13.*
+*Status: stages 0 to 4 are done, and stage 5 (Gemma) is next. Last updated 2026-12-15.*
 
 ## 1. Summary
 

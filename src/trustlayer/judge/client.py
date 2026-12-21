@@ -1,0 +1,489 @@
+"""A small client for the models the judge asks: Gemma through Google's Gemini API, or a
+local model through Ollama.
+
+The judge asks short questions and reads short answers, so this is a thin layer over two
+JSON APIs rather than an SDK: what goes out, how long to wait and when to try again are all
+decided here, and the tests swap the network for a fake.
+
+The Gemini API key comes from the GEMINI_API_KEY environment variable (`make probe-gemma`
+reads it from `.env`, which git ignores). It travels in the `x-goog-api-key` header, never
+in a URL, so it can't end up in a log line. Error messages are scrubbed of it, and `repr`
+only says whether it's set.
+
+Retries follow Google's guidance. A 408, a 429, a 5xx, a timeout or a network failure is
+tried again after a wait that doubles each time, with jitter, or after the wait the API
+asks for. A 400, 401, 402, 403 or 404 isn't, since trying again can't fix it, and neither
+is a 429 for a daily quota, which only clears at midnight Pacific time. A deadline caps the
+whole call, retries included, so a caller that can only wait so long hears back in time.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import random
+import re
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, Protocol, Self
+
+import httpx2
+
+from trustlayer import __version__
+
+GEMINI_API = "https://generativelanguage.googleapis.com"
+OLLAMA_API = "http://127.0.0.1:11434"
+KEY_VARIABLE = "GEMINI_API_KEY"
+# The Gemma models the Gemini API hosts (2026-12). Smaller sizes run only locally, in Ollama.
+GEMMA_MODELS = ("gemma-4-26b-a4b-it", "gemma-4-31b-it")
+DEFAULT_MODEL = GEMMA_MODELS[0]  # a mixture of experts with 4B parameters active
+
+TIMEOUT = 30.0  # seconds one attempt may take
+RETRIES = 3  # attempts after the first
+BACKOFF = 1.0  # seconds before the first retry; the wait doubles each time
+MAX_BACKOFF = 30.0
+RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+THINKING = {"minimal": "MINIMAL", "low": "LOW", "medium": "MEDIUM", "high": "HIGH"}
+
+Sleep = Callable[[float], Awaitable[None]]
+Clock = Callable[[], float]
+Random = Callable[[], float]
+
+
+class ModelError(Exception):
+    """A model couldn't answer. The message never holds the API key."""
+
+
+class NoKey(ModelError):
+    """The Gemini API key isn't set."""
+
+
+class Refused(ModelError):
+    """The API refused the request, and asking again won't help: a 400, 401, 402, 403
+    or 404, such as a bad key, a project that isn't eligible, or an unknown model."""
+
+    def __init__(self, message: str, status: int, reason: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.reason = reason
+
+
+class RateLimited(ModelError):
+    """A rate limit was hit and didn't clear in time. `daily` means a quota per day, which
+    clears only at midnight Pacific time; `retry_after` is the wait the API asked for."""
+
+    def __init__(self, message: str, retry_after: float | None, daily: bool) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.daily = daily
+
+
+class Unavailable(ModelError):
+    """No answer through every retry: timeouts, network failures or server errors."""
+
+
+@dataclass(frozen=True, slots=True)
+class Prompt:
+    system: str
+    user: str
+    max_tokens: int = 64
+    temperature: float = 0.0
+    # "minimal", "low", "medium" or "high"; None leaves it to the model.
+    thinking: str | None = "minimal"
+    json: bool = False  # ask for a JSON answer
+
+    def __post_init__(self) -> None:
+        if self.thinking is not None and self.thinking not in THINKING:
+            raise ValueError(f"thinking must be one of {', '.join(THINKING)}, or None")
+
+
+@dataclass(frozen=True, slots=True)
+class Reply:
+    text: str  # the answer, without the model's thoughts
+    model: str  # the model version that answered, when the API says
+    finish: str  # why it stopped, such as STOP or MAX_TOKENS; "blocked: ..." when refused
+    input_tokens: int
+    output_tokens: int
+    thought_tokens: int
+    seconds: float  # how long the answering attempt took
+    attempts: int  # 1, plus any retries
+
+
+@dataclass(frozen=True, slots=True)
+class ModelInfo:
+    name: str  # the id to call, such as gemma-4-26b-a4b-it
+    display: str
+    input_limit: int
+    output_limit: int
+    methods: tuple[str, ...]
+
+
+class Backend(Protocol):
+    name: str
+    model: str
+
+    async def generate(self, prompt: Prompt, deadline: float | None = None) -> Reply: ...
+
+    async def aclose(self) -> None: ...
+
+
+class _Http:
+    """What both backends share: the HTTP client, the clock, the waits, and the retries."""
+
+    def __init__(
+        self,
+        base: str,
+        http: httpx2.AsyncClient | None,
+        timeout: float,
+        retries: int,
+        sleep: Sleep,
+        clock: Clock,
+        rng: Random,
+    ) -> None:
+        self.base = base.rstrip("/")
+        self._http = http
+        self._owned = http is None
+        self.timeout = timeout
+        self.retries = retries
+        self.sleep = sleep
+        self.clock = clock
+        self.rng = rng
+
+    def client(self) -> httpx2.AsyncClient:
+        if self._http is None:
+            self._http = httpx2.AsyncClient(headers={"user-agent": f"trustlayer/{__version__}"})
+        return self._http
+
+    async def aclose(self) -> None:
+        if self._owned and self._http is not None:
+            await self._http.aclose()
+            self._http = None
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
+
+    async def call(
+        self,
+        method: str,
+        path: str,
+        what: str,
+        headers: Mapping[str, str],
+        body: object | None = None,
+        deadline: float | None = None,
+        secret: str = "",
+    ) -> tuple[Any, int, float]:
+        """The JSON answer, the number of attempts it took, and the last attempt's time.
+        `deadline` is a time on `clock` by which everything, waits included, must end."""
+        attempt = 0
+        while True:
+            attempt += 1
+            limit = self.timeout
+            if deadline is not None:
+                limit = min(limit, deadline - self.clock())
+                if limit <= 0:
+                    raise Unavailable(f"{what} ran out of time before attempt {attempt}.")
+            start = self.clock()
+            wait: float | None = None
+            try:
+                async with asyncio.timeout(limit):  # the whole attempt, not each read
+                    response = await self.client().request(
+                        method, self.base + path, headers=dict(headers), json=body, timeout=limit
+                    )
+            except (TimeoutError, httpx2.TimeoutException):
+                failure: ModelError = Unavailable(f"{what} got no answer within {limit:.0f} s.")
+            except httpx2.TransportError as error:
+                failure = Unavailable(f"{what} couldn't reach {self.base}: {type(error).__name__}.")
+            else:
+                seconds = self.clock() - start
+                if response.status_code < 300:
+                    return _json(response, what), attempt, seconds
+                failure, wait = _failure(response, what, secret)
+            if isinstance(failure, Refused) or attempt > self.retries:
+                raise failure
+            if isinstance(failure, RateLimited) and failure.daily:
+                raise failure
+            if wait is None:
+                wait = min(MAX_BACKOFF, BACKOFF * 2 ** (attempt - 1)) * (0.5 + self.rng())
+            if deadline is not None and self.clock() + wait >= deadline:
+                raise failure
+            await self.sleep(wait)
+
+
+class GeminiBackend(_Http):
+    """Gemma, or another model, through Google's Gemini API."""
+
+    name = "gemini"
+
+    def __init__(
+        self,
+        model: str = DEFAULT_MODEL,
+        *,
+        key: str | None = None,
+        base: str = GEMINI_API,
+        http: httpx2.AsyncClient | None = None,
+        timeout: float = TIMEOUT,
+        retries: int = RETRIES,
+        sleep: Sleep = asyncio.sleep,
+        clock: Clock = time.monotonic,
+        rng: Random = random.random,
+    ) -> None:
+        super().__init__(base, http, timeout, retries, sleep, clock, rng)
+        self.model = model
+        self._key = os.environ.get(KEY_VARIABLE, "") if key is None else key
+
+    def __repr__(self) -> str:
+        state = "set" if self._key else "missing"
+        return f"GeminiBackend(model={self.model!r}, base={self.base!r}, key={state})"
+
+    @property
+    def has_key(self) -> bool:
+        return bool(self._key)
+
+    async def generate(self, prompt: Prompt, deadline: float | None = None) -> Reply:
+        data, attempts, seconds = await self.call(
+            "POST",
+            f"/v1beta/models/{self.model}:generateContent",
+            self.model,
+            self._headers(),
+            gemini_body(prompt),
+            deadline,
+            self._key,
+        )
+        return parse_gemini(data, self.model, attempts, seconds)
+
+    async def stream(self, prompt: Prompt) -> AsyncIterator[str]:
+        """The answer in pieces as the model writes them, as server-sent events. A stream
+        isn't retried: once text has arrived, starting over would repeat it."""
+        url = f"{self.base}/v1beta/models/{self.model}:streamGenerateContent?alt=sse"
+        request = self.client().stream(
+            "POST", url, headers=self._headers(), json=gemini_body(prompt), timeout=self.timeout
+        )
+        async with request as response:
+            if response.status_code >= 300:
+                await response.aread()
+                raise _failure(response, self.model, self._key)[0]
+            async for line in response.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                for text in _texts(json.loads(line[5:].strip())):
+                    yield text
+
+    async def models(self) -> list[ModelInfo]:
+        """Every model the key can call, from the API's own list."""
+        found: list[ModelInfo] = []
+        token = ""
+        while True:
+            path = "/v1beta/models?pageSize=1000" + (f"&pageToken={token}" if token else "")
+            data, _, _ = await self.call(
+                "GET", path, "the model list", self._headers(), None, None, self._key
+            )
+            for entry in data.get("models") or []:
+                found.append(
+                    ModelInfo(
+                        name=str(entry.get("name", "")).removeprefix("models/"),
+                        display=str(entry.get("displayName", "")),
+                        input_limit=int(entry.get("inputTokenLimit") or 0),
+                        output_limit=int(entry.get("outputTokenLimit") or 0),
+                        methods=tuple(entry.get("supportedGenerationMethods") or ()),
+                    )
+                )
+            token = data.get("nextPageToken") or ""
+            if not token:
+                return found
+
+    def _headers(self) -> dict[str, str]:
+        if not self._key:
+            raise NoKey(
+                f"{KEY_VARIABLE} isn't set. Put the key in .env as {KEY_VARIABLE}=… "
+                "(git ignores that file), or export it in the shell."
+            )
+        return {"x-goog-api-key": self._key}
+
+
+class OllamaBackend(_Http):
+    """A model running on this computer through Ollama. Its default address answers only
+    locally, so nothing leaves the machine."""
+
+    name = "ollama"
+
+    def __init__(
+        self,
+        model: str,
+        *,
+        base: str = OLLAMA_API,
+        http: httpx2.AsyncClient | None = None,
+        timeout: float = TIMEOUT,
+        retries: int = 1,
+        sleep: Sleep = asyncio.sleep,
+        clock: Clock = time.monotonic,
+        rng: Random = random.random,
+    ) -> None:
+        super().__init__(base, http, timeout, retries, sleep, clock, rng)
+        self.model = model
+
+    def __repr__(self) -> str:
+        return f"OllamaBackend(model={self.model!r}, base={self.base!r})"
+
+    async def generate(self, prompt: Prompt, deadline: float | None = None) -> Reply:
+        messages = [{"role": "user", "content": prompt.user}]
+        if prompt.system:
+            messages.insert(0, {"role": "system", "content": prompt.system})
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "options": {"temperature": prompt.temperature, "num_predict": prompt.max_tokens},
+        }
+        if prompt.thinking is not None:
+            body["think"] = prompt.thinking != "minimal"
+        if prompt.json:
+            body["format"] = "json"
+        data, attempts, seconds = await self.call(
+            "POST", "/api/chat", self.model, {}, body, deadline
+        )
+        message = data.get("message") or {}
+        return Reply(
+            text=str(message.get("content", "")).strip(),
+            model=str(data.get("model") or self.model),
+            finish=str(data.get("done_reason", "")),
+            input_tokens=int(data.get("prompt_eval_count") or 0),
+            output_tokens=int(data.get("eval_count") or 0),
+            thought_tokens=0,
+            seconds=seconds,
+            attempts=attempts,
+        )
+
+
+def backend(spec: str, **options: Any) -> GeminiBackend | OllamaBackend:
+    """A backend from a name like "gemini:gemma-4-26b-a4b-it" or "ollama:gemma4:e4b"."""
+    kind, _, model = spec.partition(":")
+    if kind == "gemini":
+        return GeminiBackend(model or DEFAULT_MODEL, **options)
+    if kind == "ollama" and model:
+        return OllamaBackend(model, **options)
+    raise ValueError(f"{spec!r} isn't a model: use gemini:<model> or ollama:<model>")
+
+
+def gemini_body(prompt: Prompt) -> dict[str, Any]:
+    """The request body for generateContent."""
+    config: dict[str, Any] = {
+        "maxOutputTokens": prompt.max_tokens,
+        "temperature": prompt.temperature,
+    }
+    if prompt.thinking is not None:
+        config["thinkingConfig"] = {"thinkingLevel": THINKING[prompt.thinking]}
+    if prompt.json:
+        config["responseMimeType"] = "application/json"
+    body: dict[str, Any] = {
+        "contents": [{"role": "user", "parts": [{"text": prompt.user}]}],
+        "generationConfig": config,
+    }
+    if prompt.system:
+        body["systemInstruction"] = {"parts": [{"text": prompt.system}]}
+    return body
+
+
+def parse_gemini(data: Mapping[str, Any], model: str, attempts: int, seconds: float) -> Reply:
+    """A Reply from generateContent's answer. A prompt the API blocked comes back with no
+    text, and its reason in `finish`."""
+    usage = data.get("usageMetadata") or {}
+    candidates = data.get("candidates") or []
+    finish = str(candidates[0].get("finishReason", "")) if candidates else ""
+    if not candidates:
+        reason = (data.get("promptFeedback") or {}).get("blockReason") or "no answer"
+        finish = f"blocked: {reason}"
+    return Reply(
+        text="".join(_texts(data)).strip(),
+        model=str(data.get("modelVersion") or model),
+        finish=finish,
+        input_tokens=int(usage.get("promptTokenCount") or 0),
+        output_tokens=int(usage.get("candidatesTokenCount") or 0),
+        thought_tokens=int(usage.get("thoughtsTokenCount") or 0),
+        seconds=seconds,
+        attempts=attempts,
+    )
+
+
+def _texts(data: Mapping[str, Any]) -> list[str]:
+    """The first candidate's text parts, leaving out the model's thoughts."""
+    candidates = data.get("candidates") or []
+    if not candidates:
+        return []
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    return [
+        str(part.get("text", "")) for part in parts if part.get("text") and not part.get("thought")
+    ]
+
+
+def _json(response: httpx2.Response, what: str) -> Any:
+    try:
+        return response.json()
+    except ValueError:
+        raise Unavailable(f"{what} answered with something that isn't JSON.") from None
+
+
+def _failure(response: httpx2.Response, what: str, secret: str) -> tuple[ModelError, float | None]:
+    """The error a failed answer means, and how long the API asked to wait, if it did."""
+    status = response.status_code
+    error = _error_body(response)
+    reason = str(error.get("status") or response.reason_phrase or status)
+    message = _scrub(str(error.get("message") or response.text or "").strip(), secret)
+    detail = f"{status} {reason}" + (f": {_clip(message)}" if message else "")
+    if status == 429:
+        wait = _retry_delay(error, response.headers.get("retry-after"))
+        daily = _daily(error)
+        where = " for the day" if daily else ""
+        return RateLimited(f"{what} hit a rate limit{where} ({detail}).", wait, daily), wait
+    if status in RETRY_STATUSES:
+        return Unavailable(f"{what} failed ({detail})."), None
+    return Refused(f"{what} was refused ({detail}).", status, reason), None
+
+
+def _error_body(response: httpx2.Response) -> dict[str, Any]:
+    try:
+        data = response.json()
+    except ValueError:
+        return {}
+    error = data.get("error") if isinstance(data, dict) else None
+    return error if isinstance(error, dict) else {}
+
+
+_SECONDS = re.compile(r"^(\d+(?:\.\d+)?)s$")
+
+
+def _retry_delay(error: Mapping[str, Any], header: str | None) -> float | None:
+    """The wait a 429 asks for: RetryInfo's retryDelay (like "17s"), or Retry-After."""
+    for detail in error.get("details") or []:
+        if str(detail.get("@type", "")).endswith("google.rpc.RetryInfo"):
+            found = _SECONDS.match(str(detail.get("retryDelay", "")))
+            if found:
+                return float(found.group(1))
+    if header and header.strip().isdigit():
+        return float(header.strip())
+    return None
+
+
+def _daily(error: Mapping[str, Any]) -> bool:
+    """Whether a 429 is for a quota per day, from QuotaFailure's quota ids."""
+    for detail in error.get("details") or []:
+        if not str(detail.get("@type", "")).endswith("google.rpc.QuotaFailure"):
+            continue
+        for violation in detail.get("violations") or []:
+            quota = f"{violation.get('quotaId', '')} {violation.get('quotaMetric', '')}"
+            if "PerDay" in quota or "per_day" in quota:
+                return True
+    return False
+
+
+def _scrub(text: str, secret: str) -> str:
+    return text.replace(secret, "[the key]") if secret else text
+
+
+def _clip(text: str, limit: int = 300) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"

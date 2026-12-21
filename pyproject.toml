@@ -24,6 +24,9 @@ dependencies = [
     # Only the gateway (src/trustlayer/gateway/) imports FastMCP. It's pinned exactly because
     # its API moves fast, and the gateway's tests run against this one version.
     "fastmcp==4.2.9",
+    # Only the Gemma judge (src/trustlayer/judge/) imports httpx2, to ask its model. FastMCP
+    # brings it already, so it adds nothing to install.
+    "httpx2>=2.18",
     "numpy>=2.5",
     "pyyaml>=6.0.2",
 ]

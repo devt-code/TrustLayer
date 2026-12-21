@@ -747,6 +747,7 @@ source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
     { name = "fastmcp" },
+    { name = "httpx2" },
     { name = "numpy" },
     { name = "pyyaml" },
 ]
@@ -769,6 +770,7 @@ ml = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.168" },
     { name = "fastmcp", specifier = "==4.2.9" },
+    { name = "httpx2", specifier = ">=2.18" },
     { name = "numpy", specifier = ">=2.5" },
     { name = "pyyaml", specifier = ">=6.0.2" },
 ]

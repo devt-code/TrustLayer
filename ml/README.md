@@ -52,6 +52,10 @@ The risk scorecard weighs 13 signals about a data-sending call, such as a tainte
 
 LightGBM is the challenger: the same rows, weights, thresholds and tests. It takes the logistic regression's place only if it catches more of the held-out families by at least 2 points, because it would cost the gateway more. [reports/classifier.md](reports/classifier.md) is the model card, and [reports/challenger.md](reports/challenger.md) the comparison.
 
+## The judge's own test
+
+The judge asks Gemma, through the Gemini API, whether a text holds instructions aimed at an AI agent, and whether an outgoing call carries out instructions from a stranger's text ([judge/prompts.py](../src/trustlayer/judge/prompts.py)). The answer's first line must be `VERDICT: injection` or `VERDICT: clean`; anything else is no verdict. `make judge-test` asks the first question about a fixed sample of 358 held-out texts and sets each verdict beside the classifier's label, to show whether the two miss the same attacks. Answers are kept by the request's hash in `DATA/build/judge-cache.jsonl`, so a run stopped by a rate limit picks up where it left off, and running it again asks nothing. It needs `GEMINI_API_KEY` in `.env`; `make judge-test ARGS=--plan` shows what it would send without one. [reports/judge.md](reports/judge.md) has the results once it has run.
+
 ## Commands
 
 ```bash
@@ -63,6 +67,7 @@ make card      # write reports/classifier.md again after editing review-notes.md
 make challenger  # train LightGBM the same way and compare it (on macOS, brew install libomp first)
 make heldout   # test the classifier on text training never saw, and against an n-gram-only model
 make scorecard  # train the risk scorecard on the benchmark's calls, out of fold
+make judge-test  # ask Gemma about held-out texts, beside the classifier (GEMINI_API_KEY in .env)
 ```
 
 Set `DATA=/some/folder` to keep the data somewhere else. `make dataset` refuses to run until all thirty reworded attacks are written.
@@ -86,5 +91,6 @@ Set `DATA=/some/folder` to keep the data somewhere else. `make dataset` refuses 
 | `review-notes.md` | What the review of the classifier's false alarms and misses found |
 | `heldout.py` | Tests the classifier on the held-out sets, beside a model trained on n-grams alone |
 | `scorecard.py` | Trains the risk scorecard out of fold, sets its threshold, and writes it with its report |
+| `judge.py` | Asks the judge about a fixed sample of held-out texts, and compares its verdicts with the classifier's labels |
 | `reworded.yaml` | Thirty attacks written for this project, for testing only |
 | `reports/` | What the audit, the builder and training found, committed |

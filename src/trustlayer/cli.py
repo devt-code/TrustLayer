@@ -32,6 +32,7 @@ from trustlayer.eval.report import evaluate, format_summary, write_results
 from trustlayer.eval.site import build_site, read_reports
 from trustlayer.gateway.setup import CLIENTS
 from trustlayer.policies import load_policy
+from trustlayer.sim.judging import VERDICTS, Replay
 from trustlayer.sim.scenario import ScenarioError, load_scenarios
 from trustlayer.testrange import POLICY_FILE
 
@@ -51,6 +52,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="a policy file, or a preset name (default: the test range's policy)",
     )
     run_eval.add_argument("--out", default="results/results.json", help="results file to write")
+    run_eval.add_argument(
+        "--verdicts",
+        help="recorded Gemma verdicts to replay (default: judge-verdicts.jsonl in the scenarios folder)",
+    )
 
     site = commands.add_parser("site", help="build the static results page")
     site.add_argument("--results", default="results/results.json", help="results file to read")
@@ -148,7 +153,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == "eval":
-        return _eval(args.scenarios, args.policy, args.out)
+        return _eval(args.scenarios, args.policy, args.out, args.verdicts)
     if args.command == "serve":
         return _serve(args.config)
     if args.command == "log":
@@ -187,14 +192,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     return _site(args.results, args.out, args.reports)
 
 
-def _eval(scenarios_dir: str, policy_source: str, out: str) -> int:
+def _eval(scenarios_dir: str, policy_source: str, out: str, verdicts: str | None = None) -> int:
     try:
         scenarios = load_scenarios(scenarios_dir)
         policy = load_policy(policy_source)
-    except (ScenarioError, PolicyError) as exc:
+        judging = Replay.from_file(Path(verdicts or Path(scenarios_dir) / VERDICTS))
+    except (ScenarioError, PolicyError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    results = evaluate(scenarios, policy=policy)
+    results = evaluate(scenarios, policy=policy, judging=judging)
     path = write_results(results, out)
     print(format_summary(results))
     print(f"\nWrote {path}")

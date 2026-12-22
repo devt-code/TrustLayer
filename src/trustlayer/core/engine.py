@@ -15,14 +15,16 @@ call is blocked, and a read goes ahead (promise P7).
 
 Built so far: pinning; rules; cleaning and detectors; taint, provenance and session rules;
 the injection classifier, which labels results and taints the session for a likely
-injection that reading it didn't taint already; and the risk scorecard, which weighs every
-signal about a data-sending call and asks about the riskiest.
+injection that reading it didn't taint already; the risk scorecard, which weighs every
+signal about a data-sending call and asks about the riskiest; and the Gemma judge's part
+(core/judge.py), which says when the shell should ask the judge and folds its answers in.
 
 Besides the two entry points, the shell calls `inspect_tools` whenever a server lists its
 tools, `record_answer` after the user answers an approval prompt, and `reset_taint` when
-the user says the session is clean again. When a check fails as a whole, outside any one
-layer, the shell turns to `failed_decision` for the call and `unchecked_result` for the
-session, so P7 holds there too.
+the user says the session is clean again. With the judge on, it calls `wants_verdict`
+after deciding a call, and `observe_verdict` once an answer about a result comes in. When
+a check fails as a whole, outside any one layer, the shell turns to `failed_decision` for
+the call and `unchecked_result` for the session, so P7 holds there too.
 """
 
 from __future__ import annotations
@@ -30,7 +32,16 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
-from trustlayer.core import classifier, detectors, messages, pinning, rules, scorecard, taint
+from trustlayer.core import (
+    classifier,
+    detectors,
+    judge,
+    messages,
+    pinning,
+    rules,
+    scorecard,
+    taint,
+)
 from trustlayer.core.classifier import Classifier
 from trustlayer.core.events import (
     Action,
@@ -56,13 +67,15 @@ LAYERS = ("pinning", "rules", "detectors", "taint", "classifier", "scorecard", "
 class Config:
     """What the core runs with: the policy, the layers switched on, the pins (the tool
     definitions the user approved, by name), and the trained models the classifier and
-    scorecard layers need. The shell loads those with trustlayer.models."""
+    scorecard layers need. The shell loads those with trustlayer.models. `judge_scope`
+    says what the judge is asked about (see core/judge.py)."""
 
     policy: Policy = EMPTY_POLICY
     layers: frozenset[str] = frozenset()
     pins: Mapping[str, ToolDefinition] = field(default_factory=dict)
     classifier: Classifier | None = None
     scorecard: Scorecard | None = None
+    judge_scope: str = "uncertain"
 
     def __post_init__(self) -> None:
         unknown = sorted(self.layers - set(LAYERS))
@@ -72,6 +85,8 @@ class Config:
             raise ValueError("the classifier layer needs a classifier; load one first")
         if "scorecard" in self.layers and self.scorecard is None:
             raise ValueError("the scorecard layer needs a scorecard; load one first")
+        if self.judge_scope not in judge.SCOPES:
+            raise ValueError(f"the judge's scope is one of {', '.join(judge.SCOPES)}")
 
 
 CallCheck = Callable[[Config, Session, ToolCall], tuple[Verdict, Session]]
@@ -123,10 +138,17 @@ _NO_LAYERS = Reason("engine", "engine.no_layers", "No checks are switched on, so
 _NO_FINDINGS = Reason("engine", "engine.no_findings", "No check found a reason to stop this call.")
 
 
-def inspect_call(config: Config, session: Session, call: ToolCall) -> tuple[Decision, Session]:
+def inspect_call(
+    config: Config, session: Session, call: ToolCall, ruling: judge.Ruling | None = None
+) -> tuple[Decision, Session]:
     """Decide what happens to an outgoing tool call.
 
     Returns the decision and the updated session. The session passed in never changes.
+
+    `ruling` is the judge's answer about the call, when the shell asked for one because
+    `wants_verdict` said to. The shell then calls this again on the same session, with the
+    answer, and keeps only that second decision and session. A ruling without a verdict
+    means none came in time, which blocks a data-sending or destructive call (P7).
     """
     reasons: list[Reason] = []
     for layer, check in _CALL_CHECKS:
@@ -158,10 +180,36 @@ def inspect_call(config: Config, session: Session, call: ToolCall) -> tuple[Deci
         message = messages.approval_prompt(call, ordered)
     else:
         message = ""
-    if "taint" in config.layers:
-        session = taint.settle(session, call, action)
     decision = Decision(action=action, reasons=ordered, message=message, signals=signals)
+    if ruling is not None and "judge" in config.layers:
+        # Folded in before taint settles the call, so a send the judge holds for the user
+        # isn't counted as sent. The judge can only make the decision stricter (P6).
+        decision = judge.fold(config.policy, call, decision, ruling)
+    if "taint" in config.layers:
+        session = taint.settle(session, call, decision.action)
     return decision, replace(session, calls_seen=session.calls_seen + 1)
+
+
+def wants_verdict(config: Config, session: Session, call: ToolCall, decision: Decision) -> bool:
+    """Whether the shell should ask the judge about `call` before it runs. `session` is the
+    one passed to inspect_call, and `decision` what it decided without the judge."""
+    if "judge" not in config.layers:
+        return False
+    return judge.wants_call(config.judge_scope, config.policy, session, call, decision)
+
+
+def observe_verdict(
+    config: Config, session: Session, call: ToolCall, ruling: judge.Ruling, at: float
+) -> Session:
+    """The session after the judge's answer about the result of `call`, at time `at`. It
+    can only add taint or count a confirmed injection (P6), and a ruling without a verdict
+    means the result counts as unchecked (P7)."""
+    if "judge" not in config.layers:
+        return session
+    try:
+        return judge.observe(config.policy, config.layers, session, call, ruling, at)
+    except Exception:  # assume the worst about a result whose answer couldn't be applied
+        return unchecked_result(config, session, at)
 
 
 def record_answer(
@@ -244,11 +292,22 @@ def inspect_result(
                 session = taint.observe_injection(config.policy, session, call, result.at)
         except Exception:  # assume the worst about a result taint couldn't check
             session = taint.mark_unchecked(session, result.at)
+    ask_judge = False
+    if "judge" in config.layers:
+        try:
+            if taint.reads_untrusted(config.policy, call):
+                session = replace(session, untrusted_reads=session.untrusted_reads + 1)
+            ask_judge = judge.wants_result(
+                config.layers, config.judge_scope, config.policy, call, result, found
+            )
+        except Exception:  # assume the worst about a result the judge's check couldn't place
+            session = unchecked_result(config, session, result.at)
     decision = ResultDecision(
         content=content,
         labels=labels,
         reasons=notes,
         injection_score=None if found is None else found.score,
+        ask_judge=ask_judge,
     )
     return decision, replace(session, results_seen=session.results_seen + 1)
 

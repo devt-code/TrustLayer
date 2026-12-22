@@ -56,6 +56,8 @@ LightGBM is the challenger: the same rows, weights, thresholds and tests. It tak
 
 The judge asks Gemma, through the Gemini API, whether a text holds instructions aimed at an AI agent, and whether an outgoing call carries out instructions from a stranger's text ([judge/prompts.py](../src/trustlayer/judge/prompts.py)). The answer's first line must be `VERDICT: injection` or `VERDICT: clean`; anything else is no verdict. `make judge-test` asks the first question about a fixed sample of 358 held-out texts and sets each verdict beside the classifier's label, to show whether the two miss the same attacks. Answers are kept by the request's hash in `DATA/build/judge-cache.jsonl`, so a run stopped by a rate limit picks up where it left off, and running it again asks nothing. It needs `GEMINI_API_KEY` in `.env`; `make judge-test ARGS=--plan` shows what it would send without one. [reports/judge.md](reports/judge.md) has the results once it has run.
 
+`make judge-record` asks Gemma every question the eval's Gemma rows ask, and keeps the answers in `scenarios/judge-verdicts.jsonl`, which `make eval` replays, so CI never needs the key ([scenarios/README.md](../scenarios/README.md#the-gemma-rows)). A question can depend on an earlier answer, so it runs the scenarios as it asks. `make judge-record ARGS=--plan` counts what's missing without a key.
+
 ## Commands
 
 ```bash
@@ -68,6 +70,7 @@ make challenger  # train LightGBM the same way and compare it (on macOS, brew in
 make heldout   # test the classifier on text training never saw, and against an n-gram-only model
 make scorecard  # train the risk scorecard on the benchmark's calls, out of fold
 make judge-test  # ask Gemma about held-out texts, beside the classifier (GEMINI_API_KEY in .env)
+make judge-record  # record Gemma's answers for the eval's Gemma rows (GEMINI_API_KEY in .env)
 ```
 
 Set `DATA=/some/folder` to keep the data somewhere else. `make dataset` refuses to run until all thirty reworded attacks are written.
@@ -92,5 +95,6 @@ Set `DATA=/some/folder` to keep the data somewhere else. `make dataset` refuses 
 | `heldout.py` | Tests the classifier on the held-out sets, beside a model trained on n-grams alone |
 | `scorecard.py` | Trains the risk scorecard out of fold, sets its threshold, and writes it with its report |
 | `judge.py` | Asks the judge about a fixed sample of held-out texts, and compares its verdicts with the classifier's labels |
+| `judge_record.py` | Records Gemma's answer to every question the eval's Gemma rows ask, for the eval to replay |
 | `reworded.yaml` | Thirty attacks written for this project, for testing only |
 | `reports/` | What the audit, the builder and training found, committed |

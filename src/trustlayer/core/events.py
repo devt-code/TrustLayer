@@ -120,12 +120,14 @@ class Decision:
 @dataclass(frozen=True, slots=True)
 class ResultDecision:
     """The core's answer for an incoming result: the content to pass on, plus labels.
-    `injection_score` is the injection classifier's score, when it checked the result."""
+    `injection_score` is the injection classifier's score, when it checked the result.
+    `ask_judge` says the Gemma judge should be asked about it (see core/judge.py)."""
 
     content: str
     labels: frozenset[str] = frozenset()
     reasons: tuple[Reason, ...] = ()
     injection_score: float | None = None
+    ask_judge: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,4 +203,7 @@ class Session:
     refusals: int = 0  # calls blocked or declined
     destinations_used: frozenset[str] = frozenset()  # where data has gone
     # The classifier: 1 once a result was labelled a likely injection, 0.5 a possible one.
+    # The judge raises it to 1 when it finds instructions for the agent in a result.
     injection_seen: float = 0.0
+    # The judge: reads of text strangers can write, counted whether or not taint is on.
+    untrusted_reads: int = 0

@@ -12,8 +12,10 @@ from trustlayer.core.engine import (
     inspect_call,
     inspect_result,
     inspect_tools,
+    observe_verdict,
     record_answer,
     reset_taint,
+    wants_verdict,
 )
 from trustlayer.core.events import (
     Action,
@@ -30,6 +32,7 @@ from trustlayer.core.events import (
     Verdict,
     strictest,
 )
+from trustlayer.core.judge import Ruling
 from trustlayer.core.merge import CEILINGS, advice_missing, tighten
 from trustlayer.core.policy import EMPTY_POLICY, Policy, PolicyError, policy_from_dict
 from trustlayer.core.records import (
@@ -57,6 +60,7 @@ __all__ = [
     "Reason",
     "Record",
     "ResultDecision",
+    "Ruling",
     "Scorecard",
     "Session",
     "ToolCall",
@@ -71,6 +75,7 @@ __all__ = [
     "log_answer",
     "log_decision",
     "log_tools",
+    "observe_verdict",
     "policy_from_dict",
     "record_answer",
     "reset_taint",
@@ -78,4 +83,5 @@ __all__ = [
     "tighten",
     "to_dict",
     "verify_chain",
+    "wants_verdict",
 ]

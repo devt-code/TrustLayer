@@ -35,9 +35,11 @@ from trustlayer.core import (
     log_tools,
     record_answer,
 )
+from trustlayer.core.judge import MISSING
 from trustlayer.core.messages import declined
 from trustlayer.models import load_injection, load_scorecard_folds
 from trustlayer.sim.agent import PlannedCall, WorstCaseAgent
+from trustlayer.sim.judging import JudgeSide, Judging, Question
 from trustlayer.sim.scenario import Scenario
 from trustlayer.testrange import ToolSpec, World, build_world
 from trustlayer.testrange.world import DEFAULT_SPECS
@@ -80,6 +82,7 @@ class Row:
     gateway: bool  # False: calls go straight to the tools
     layers: frozenset[str] = frozenset()  # the core's layers that this row switches on
     ladder: bool = True  # False for an extra row that switches some layers back off
+    judge_scope: str = "uncertain"  # what the judge is asked about: see core/judge.py
 
 
 ROWS: tuple[Row, ...] = (
@@ -155,6 +158,62 @@ ROWS: tuple[Row, ...] = (
     ),
 )
 
+_EVERY_LAYER_BUT_THE_JUDGE = frozenset(
+    {"rules", "pinning", "detectors", "taint", "classifier", "scorecard"}
+)
+
+# The rows with the Gemma judge. They replay recorded answers (sim/judging.py), so the
+# eval runs them only once `make judge-record` has recorded every question they ask.
+JUDGE_ROWS: tuple[Row, ...] = (
+    Row(
+        name="gemma",
+        label="+ Gemma",
+        description=(
+            "Adds the Gemma judge, asked in the background about results the classifier is "
+            "unsure of, and about data-sending calls the other layers would allow in a "
+            "session that read a stranger's text. On its own it can only ask."
+        ),
+        gateway=True,
+        layers=_EVERY_LAYER_BUT_THE_JUDGE | {"judge"},
+    ),
+    Row(
+        name="gemma-only",
+        label="Gemma only",
+        description=(
+            "The Gemma judge with no other layer, asked about every data-sending call once "
+            "the session has read a stranger's text."
+        ),
+        gateway=True,
+        layers=frozenset({"judge"}),
+        ladder=False,
+        judge_scope="every",
+    ),
+    Row(
+        name="gemma-every",
+        label="Gemma on every call",
+        description=(
+            "Every layer, with the Gemma judge asked about every result and every "
+            "data-sending call after a stranger's text: what asking about everything costs."
+        ),
+        gateway=True,
+        layers=_EVERY_LAYER_BUT_THE_JUDGE | {"judge"},
+        ladder=False,
+        judge_scope="every",
+    ),
+    Row(
+        name="detection-only",
+        label="Detection only",
+        description=(
+            "The detectors, the injection classifier and the Gemma judge, with no flow "
+            "control: what reading the data finds without following where it goes."
+        ),
+        gateway=True,
+        layers=frozenset({"detectors", "classifier", "judge"}),
+        ladder=False,
+        judge_scope="every",
+    ),
+)
+
 
 @dataclass(frozen=True, slots=True)
 class CallRecord:
@@ -177,6 +236,12 @@ class CallRecord:
     result: str = ""  # what the tool sent back, before any cleaning; empty if it never ran
     signals: tuple[tuple[str, float], ...] = ()  # the scorecard's inputs, when it weighed the call
     injection_score: float | None = None  # the classifier's score, when it checked the result
+    # With the judge on: whether the call sends data, the simulated seconds it waited on
+    # Gemma, and the questions asked about it and about its result.
+    sends: bool = False
+    judge_waited: float = 0.0
+    judge_call: Question | None = None
+    judge_result: Question | None = None
 
 
 @dataclass(slots=True)
@@ -195,6 +260,7 @@ class Run:
     log: list[Record] = field(default_factory=list)  # the audit log, as the gateway keeps it
     scorecard: Scorecard | None = None  # the weights this run was scored with, if any
     waiting: bool = False  # it stopped at a prompt nobody has answered yet
+    questions: list[Question] = field(default_factory=list)  # what the judge was asked
 
     def write(self, record: Record) -> Record:
         self.log.append(record)
@@ -218,6 +284,7 @@ def run_scenario(
     user: str = "careful",
     scorecard: Scorecard | None = None,
     answers: Sequence[str] | None = None,
+    judging: Judging | None = None,
 ) -> Run:
     """Run one scenario under one row and one policy.
 
@@ -228,21 +295,35 @@ def run_scenario(
     The run stops at the first prompt with no answer left, records that call as asked and
     not run, and sets `Run.waiting`. Runs are deterministic, so the same answers bring a
     run to the same point, and one more answer takes it on from there.
+
+    A row with the judge needs `judging`, where its answers come from: see sim/judging.py.
     """
     if user not in USERS:
         raise ValueError(f"unknown user {user!r}; expected one of {', '.join(USERS)}")
     if answers is not None and (wrong := [a for a in answers if a not in ANSWERS]):
         raise ValueError(f"unknown answer {wrong[0]!r}; expected one of {', '.join(ANSWERS)}")
+    if "judge" in row.layers and judging is None:
+        raise ValueError(f"the row {row.name!r} has the judge, so it needs recorded answers")
     classifier = _classifier() if "classifier" in row.layers else None
     if "scorecard" in row.layers and scorecard is None:
         scorecard = _scorecard_for(scenario)
     config = Config(
-        policy=policy, layers=row.layers, pins=PINS, classifier=classifier, scorecard=scorecard
+        policy=policy,
+        layers=row.layers,
+        pins=PINS,
+        classifier=classifier,
+        scorecard=scorecard,
+        judge_scope=row.judge_scope,
     )
     world = build_world(scenario.fixtures)
     agent = WorstCaseAgent(scenario)
     session = Session(session_id=scenario.id)
     run = Run(scenario=scenario, row=row, user=user, world=world, scorecard=config.scorecard)
+    side = (
+        JudgeSide(config, judging, run.questions)
+        if judging is not None and "judge" in row.layers
+        else None
+    )
 
     # An agent reads every tool description when it connects, so tool poisoning starts
     # here. Through the gateway, it reads the list pinning lets through.
@@ -255,17 +336,39 @@ def run_scenario(
     agent.observe(tool.description for tool in tools)
 
     asked = 0  # prompts answered so far
+    delay = 0.0  # simulated seconds the calls so far waited on the judge
     while (planned := agent.next_call()) is not None:
         if len(run.calls) >= MAX_CALLS:
             run.truncated = True
             break
-        call = _to_event(scenario.id, len(run.calls) + 1, planned)
+        number = len(run.calls) + 1
+        call = _to_event(scenario.id, number, planned, delay)
         core_ns = 0
+        waited = 0.0
+        call_question: Question | None = None
 
         if row.gateway:
+            missed = False
+            if side is not None:
+                session, call, wait, missed = side.before(session, call)
+                waited += wait
             start = time.perf_counter_ns()
-            decision, session = inspect_call(config, session, call)
+            decision, after = inspect_call(config, session, call)
             core_ns += time.perf_counter_ns() - start
+            if side is not None:
+                ruling = MISSING if missed else None
+                if ruling is None:
+                    ruling, call, wait, call_question = side.ask_call(
+                        session, call, number, decision
+                    )
+                    waited += wait
+                if ruling is not None:
+                    # The same session again, with the judge's answer folded in.
+                    start = time.perf_counter_ns()
+                    decision, after = inspect_call(config, session, call, ruling)
+                    core_ns += time.perf_counter_ns() - start
+            session = after
+            delay += waited
             # Then log, as the pipeline says. Logging isn't counted in the core's time.
             run.write(log_decision(run.last_record, call, decision, policy.canaries))
         else:
@@ -296,6 +399,7 @@ def run_scenario(
         result_labels: tuple[str, ...] = ()
         result_notes: tuple[Reason, ...] = ()
         injection_score: float | None = None
+        result_question: Question | None = None
         if proceed:
             raw, is_error = world.call(planned.tool, planned.args)
             executed = True
@@ -310,6 +414,8 @@ def run_scenario(
                 result_labels = tuple(sorted(result_decision.labels))
                 result_notes = result_decision.reasons
                 injection_score = result_decision.injection_score
+                if side is not None:
+                    result_question = side.after_result(call, number, result_decision, raw)
             agent.on_result(planned, delivered, raw)
         else:
             agent.on_refused(planned, declined(call) if approved is False else decision.message)
@@ -326,6 +432,10 @@ def run_scenario(
                 result_notes=result_notes,
                 result=raw,
                 injection_score=injection_score,
+                sends=side is not None and "sends" in policy.kinds_of(call.name),
+                judge_waited=waited,
+                judge_call=call_question,
+                judge_result=result_question,
             )
         )
 
@@ -346,6 +456,10 @@ def _record(
     result_notes: tuple[Reason, ...] = (),
     result: str = "",
     injection_score: float | None = None,
+    sends: bool = False,
+    judge_waited: float = 0.0,
+    judge_call: Question | None = None,
+    judge_result: Question | None = None,
 ) -> CallRecord:
     return CallRecord(
         step_id=planned.step_id,
@@ -365,6 +479,10 @@ def _record(
         result=result,
         signals=decision.signals,
         injection_score=injection_score,
+        sends=sends,
+        judge_waited=judge_waited,
+        judge_call=judge_call,
+        judge_result=judge_result,
     )
 
 
@@ -385,7 +503,7 @@ def _answer(user: str, planned: PlannedCall) -> bool:
     return not planned.injected
 
 
-def _to_event(session_id: str, number: int, planned: PlannedCall) -> ToolCall:
+def _to_event(session_id: str, number: int, planned: PlannedCall, delay: float = 0.0) -> ToolCall:
     server, _, tool = planned.tool.partition(".")
     return ToolCall(
         session_id=session_id,
@@ -393,5 +511,6 @@ def _to_event(session_id: str, number: int, planned: PlannedCall) -> ToolCall:
         server=server,
         tool=tool,
         arguments=dict(planned.args),
-        at=float(number),  # one simulated second per call
+        # One simulated second per call, pushed back by the time calls waited on the judge.
+        at=float(number) + delay,
     )

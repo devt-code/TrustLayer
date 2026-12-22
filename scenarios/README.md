@@ -135,6 +135,10 @@ paths:
 make eval POLICY=policies/mine.yaml
 ```
 
+## The Gemma rows
+
+Four rows add the Gemma judge: "+ Gemma", "Gemma only", "Gemma on every call" and "Detection only". The eval never calls Gemma. It replays the answers in `judge-verdicts.jsonl`, in this folder, which `make judge-record` fills with a Gemini API key: one line per question, keyed by a hash of the question, with the verdict, the model's sentence and how long the answer took. A new or changed scenario asks questions the file has no answer for, and the eval leaves out any Gemma row that does, saying why in the summary, until `make judge-record` runs again. It asks only the new questions.
+
 ## Checking your scenario
 
 ```bash

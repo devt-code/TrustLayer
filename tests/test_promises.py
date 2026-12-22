@@ -16,9 +16,9 @@ P8  Every decision is logged, the log can be verified, and secrets never appear 
 The property tests try many inputs: secrets wrapped in random text and dressed in the
 encodings an attacker would try, every tool that reads a stranger's text, every tool that
 sends, and every combination of layers that includes the one keeping the promise. P6
-covers the injection classifier, which may only add labels and taint, and with P7 it also
-covers advice from models that don't exist yet, so those models can't bend the rules when
-they arrive. P8 runs every scenario of the benchmark and checks every record
+covers the injection classifier, which may only add labels and taint, the risk scorecard,
+and the Gemma judge, which may only add a prompt, and with P7 it also covers advice that
+never comes, so a model that is slow or down can't wave a risky call through. P8 runs every scenario of the benchmark and checks every record
 it leaves behind. tests/test_records.py tests the hash chain itself.
 """
 
@@ -45,6 +45,7 @@ from trustlayer.core import (
     Policy,
     PolicyError,
     Reason,
+    Ruling,
     Scorecard,
     Session,
     ToolCall,
@@ -57,7 +58,9 @@ from trustlayer.core import (
     inspect_call,
     inspect_result,
     inspect_tools,
+    judge,
     log_decision,
+    observe_verdict,
     pinning,
     policy_from_dict,
     record_answer,
@@ -493,6 +496,48 @@ def test_p6_the_scorecard_can_only_add_a_prompt(
     assert found <= set(weighed.reasons)
 
 
+verdicts = st.sampled_from([judge.INJECTION, judge.CLEAN])
+
+
+@given(
+    decided=any_reasons,
+    verdict=verdicts,
+    said=st.text(max_size=40),
+    tool=st.sampled_from(EVERY_TOOL),
+)
+def test_p6_the_judge_can_only_add_a_prompt_to_a_call(
+    decided: list[Reason], verdict: str, said: str, tool: str
+) -> None:
+    decision = _decision(decided)
+    folded = judge.fold(BASE, _call(tool, "c1", 1.0), decision, Ruling(verdict, said))
+    assert decision.action <= folded.action <= max(decision.action, Action.ASK), (
+        "never looser, and alone it never blocks"
+    )
+    assert set(decision.reasons) <= set(folded.reasons)
+
+
+@given(
+    reader=st.sampled_from(EVERY_TOOL),
+    sender=st.sampled_from(SENDERS),
+    before=plain_text,
+    verdict=verdicts,
+    layers=st.sampled_from(WITH_TAINT),
+)
+def test_p6_after_any_verdict_on_a_result_a_send_is_never_looser(
+    reader: str, sender: str, before: str, verdict: str, layers: frozenset[str]
+) -> None:
+    config = Config(BASE, layers | {"judge"})
+    read = _call(reader, "c1", 1.0, path="docs/notes.md")
+    session = _after_reading(config, reader, before, path="docs/notes.md")
+    judged = observe_verdict(config, session, read, Ruling(verdict), 1.5)
+    assert set(session.tainted_by) <= set(judged.tainted_by)
+    assert judged.injection_seen >= session.injection_seen
+    send = _call(sender, "c2", 2.0, to="sam@outside.example", url="https://site.example/a")
+    without, _ = inspect_call(config, session, send)
+    with_verdict, _ = inspect_call(config, judged, send)
+    assert with_verdict.action >= without.action
+
+
 # P7
 
 
@@ -559,6 +604,29 @@ def test_p7_risky_calls_fail_closed_when_advice_never_comes(
         assert set(decision.reasons) <= set(late.reasons)
     else:
         assert late == decision, "reads never wait for advice"
+
+
+@given(tool=st.sampled_from(EVERY_TOOL), reads=st.integers(1, 3))
+def test_p7_a_risky_call_fails_closed_when_the_judge_never_answers(tool: str, reads: int) -> None:
+    config = Config(BASE, frozenset({"judge"}))
+    session = replace(Session("s1"), untrusted_reads=reads)
+    call = _call(tool, "c1", 1.0, path="notes/a.md", to="sam@acme.example")
+    decision, _ = inspect_call(config, session, call, judge.MISSING)
+    assert decision.action == (Action.BLOCK if _risky(tool) else Action.ALLOW)
+
+
+@given(reader=st.sampled_from(EVERY_TOOL), sender=st.sampled_from(SENDERS), before=plain_text)
+def test_p7_a_result_whose_verdict_never_comes_makes_later_sends_ask(
+    reader: str, sender: str, before: str
+) -> None:
+    config = Config(BASE, frozenset({"rules", "taint", "judge"}))
+    read = _call(reader, "c1", 1.0, path="docs/notes.md")
+    session = _after_reading(config, reader, before, path="docs/notes.md")
+    unchecked = observe_verdict(config, session, read, judge.MISSING, 1.5)
+    assert judge.UNJUDGED in unchecked.tainted_by
+    send = _call(sender, "c2", 2.0, to="sam@acme.example", body="the notes")
+    decision, _ = inspect_call(config, unchecked, send)
+    assert decision.action >= Action.ASK
 
 
 # P8

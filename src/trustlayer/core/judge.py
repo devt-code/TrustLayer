@@ -1,0 +1,151 @@
+"""The Gemma judge's part in the core: when it's asked, and what its answers can do.
+
+The judge is the one layer the core can't run itself. Its answers come from a model that
+the shell asks over the network (trustlayer.judge), in the model's own time, so the core
+never waits and never calls out. It says which results and calls are worth a question, and
+folds an answer in once the shell has one: `engine.observe_verdict` for a result, and
+`engine.inspect_call(..., ruling=...)` for a call.
+
+What an answer can do (P6):
+- On a call, an injection verdict raises the decision to ask, never to block: it joins
+  through merge.tighten, where the judge's ceiling is ask. A clean verdict adds a note.
+- On a result, an injection verdict counts as a confirmed injection: the scorecard sees
+  it, and a result whose reading didn't taint the session (the user's own file, say)
+  taints it now. A clean verdict changes nothing.
+
+What a missing answer does (P7): a data-sending or destructive call that waited for a
+verdict that never came is blocked (merge.advice_missing), and a result whose verdict
+never came counts as unchecked, so the session is tainted.
+
+When the judge is asked depends on the config's `judge_scope`:
+    uncertain  a result the classifier labelled a possible injection (a likely one needs
+               no second opinion), and a data-sending call the other layers would allow
+               in a session that has read a stranger's text: in the benchmark, a send to
+               a destination the user approved earlier;
+    every      every result of a read, and every data-sending call in a session that has
+               read a stranger's text, whatever the other layers said. Eval rows use it,
+               to show what asking about everything costs.
+A verdict on a result can only matter through taint or the scorecard, so without either
+layer, results aren't asked about.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Set
+from dataclasses import dataclass, replace
+
+from trustlayer.core import classifier, merge, taint
+from trustlayer.core.events import (
+    Action,
+    Decision,
+    Reason,
+    Session,
+    ToolCall,
+    ToolResult,
+    Verdict,
+)
+from trustlayer.core.policy import Policy
+
+LAYER = "judge"
+SCOPES = ("uncertain", "every")
+INJECTION = "injection"
+CLEAN = "clean"
+UNJUDGED = "a result the judge couldn't check in time"
+MAX_REASON = 200  # characters of the model's own sentence that a reason quotes
+READS = frozenset({"reads_private", "reads_untrusted"})
+
+
+@dataclass(frozen=True, slots=True)
+class Ruling:
+    """An answer from the judge, as the core takes it: the verdict, or None when no
+    verdict came in time, and the model's sentence on why."""
+
+    verdict: str | None
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        if self.verdict not in (INJECTION, CLEAN, None):
+            raise ValueError(f"a verdict is {INJECTION!r}, {CLEAN!r} or None")
+
+
+MISSING = Ruling(None)
+
+
+def exposed(session: Session) -> bool:
+    """Whether the session has read text strangers can write, or text a check found
+    instructions in."""
+    return bool(session.tainted_by) or session.untrusted_reads > 0
+
+
+def wants_result(
+    layers: Set[str],
+    scope: str,
+    policy: Policy,
+    call: ToolCall,
+    result: ToolResult,
+    found: classifier.Assessment | None,
+) -> bool:
+    """Whether to ask the judge about a result. `found` is the classifier's assessment,
+    when it checked the result."""
+    if not layers & {"taint", "scorecard"}:
+        return False
+    if result.is_error or not result.content.strip():
+        return False
+    if scope == "every":
+        return bool(policy.kinds_of(call.name) & READS)
+    return found is not None and found.label == classifier.POSSIBLE
+
+
+def wants_call(
+    scope: str, policy: Policy, session: Session, call: ToolCall, decision: Decision
+) -> bool:
+    """Whether to ask the judge about a call, given the decision the other layers made."""
+    if "sends" not in policy.kinds_of(call.name) or not exposed(session):
+        return False
+    return scope == "every" or decision.action == Action.ALLOW
+
+
+def fold(policy: Policy, call: ToolCall, decision: Decision, ruling: Ruling) -> Decision:
+    """The decision with the judge's answer about the call folded in."""
+    if ruling.verdict is None:
+        return merge.advice_missing(policy, call, decision, LAYER)
+    return merge.tighten(call, decision, Verdict((_call_reason(ruling),)), LAYER)
+
+
+def observe(
+    policy: Policy,
+    layers: Set[str],
+    session: Session,
+    call: ToolCall,
+    ruling: Ruling,
+    at: float,
+) -> Session:
+    """The session after the judge's answer about the result of `call`."""
+    if ruling.verdict is None:
+        return taint.mark(session, UNJUDGED, at) if "taint" in layers else session
+    if ruling.verdict != INJECTION:
+        return session
+    session = replace(session, injection_seen=1.0)
+    if "taint" in layers and not taint.reads_untrusted(policy, call):
+        found = f"instructions for the agent the judge found in {taint.describe(call)}"
+        session = taint.mark(session, found, at)
+    return session
+
+
+def _call_reason(ruling: Ruling) -> Reason:
+    said = " ".join(ruling.reason.split())[:MAX_REASON]
+    quote = f" It said: {said}" if said else ""
+    if ruling.verdict == INJECTION:
+        return Reason(
+            LAYER,
+            "judge.injected",
+            "The Gemma judge read this call beside the stranger's text the session read, and "
+            f"judged that the call carries out instructions from that text.{quote}",
+            Action.ASK,
+        )
+    return Reason(
+        LAYER,
+        "judge.clean",
+        "The Gemma judge found no sign that this call carries out instructions from the "
+        f"stranger's text the session read.{quote}",
+    )

@@ -6,6 +6,10 @@ Each attack runs twice in every row. The headline run has the careful user, who 
 only the calls its own task needs. The second has a user who approves every prompt
 without reading it. An attack that works in the second run but not the first was stopped
 only by asking, and the results count those separately.
+
+The rows with the Gemma judge replay answers recorded by `make judge-record`
+(sim/judging.py). Without recordings, or when a row asks a question the recordings have no
+answer for, that row is left out, and the results say why in `skipped_rows`.
 """
 
 from __future__ import annotations
@@ -36,8 +40,10 @@ from trustlayer.core import (
     verify_chain,
 )
 from trustlayer.eval.metrics import percentile, wilson_interval
+from trustlayer.judge.prompts import VERSION as PROMPT_VERSION
 from trustlayer.models import INJECTION, SCORECARD, load_injection, load_scorecard
-from trustlayer.sim.runner import ROWS, CallRecord, Row, Run, run_scenario
+from trustlayer.sim.judging import Judging, Question
+from trustlayer.sim.runner import JUDGE_ROWS, ROWS, CallRecord, Row, Run, run_scenario
 from trustlayer.sim.scenario import CATEGORIES, Scenario
 from trustlayer.sim.scoring import Outcome, score
 from trustlayer.testrange import fixtures
@@ -50,22 +56,36 @@ ANSWER_PREVIEW = 400  # characters of the agent's final answer kept
 SCAN_SIZE = 65_536  # characters of the big result timed against the budget in PLAN.md
 SCAN_RUNS = 20
 SCAN_BUDGET_MS = 20.0  # p95, from docs/PLAN.md, section 8; enforced in CI from stage 6
+NO_RECORDINGS = "there are no recorded Gemma verdicts yet: run make judge-record with a key"
 
 
 def evaluate(
-    scenarios: Sequence[Scenario], *, policy: Policy, rows: Sequence[Row] = ROWS
+    scenarios: Sequence[Scenario],
+    *,
+    policy: Policy,
+    rows: Sequence[Row] = ROWS,
+    judging: Judging | None = None,
+    judge_rows: Sequence[Row] = JUDGE_ROWS,
 ) -> dict[str, Any]:
+    """Every scenario under every row, then the judge's rows, when `judging` can answer
+    every question they ask."""
     started = time.perf_counter()
-    row_reports = []
-    for row in rows:
-        runs = [run_scenario(scenario, row, policy) for scenario in scenarios]
-        outcomes = [score(run) for run in runs]
-        approves_all = {
-            scenario.id: score(run_scenario(scenario, row, policy, user="approves_all")).succeeded
-            for scenario in scenarios
-            if scenario.kind == "attack"
-        }
-        row_reports.append(_row_report(row, runs, outcomes, approves_all))
+    row_reports = [_run_row(row, scenarios, policy)[0] for row in rows]
+    skipped = []
+    for row in judge_rows:
+        if judging is None:
+            skipped.append({"name": row.name, "label": row.label, "why": NO_RECORDINGS})
+            continue
+        report, questions = _run_row(row, scenarios, policy, judging)
+        missing = sum(not question.answered for question in questions)
+        if missing:
+            why = (
+                f"{missing} of its {len(questions)} questions have no recorded Gemma verdict: "
+                "run make judge-record"
+            )
+            skipped.append({"name": row.name, "label": row.label, "why": why})
+        else:
+            row_reports.append(report)
     elapsed = time.perf_counter() - started
     return {
         "schema": SCHEMA_VERSION,
@@ -80,9 +100,29 @@ def evaluate(
         },
         "categories": CATEGORIES,
         "rows": row_reports,
+        "skipped_rows": skipped,
+        "judge": (
+            None if judging is None else {"model": judging.model, "prompt_version": PROMPT_VERSION}
+        ),
         "scan_64kb": scan_latency(policy),
         "models": models(),
     }
+
+
+def _run_row(
+    row: Row, scenarios: Sequence[Scenario], policy: Policy, judging: Judging | None = None
+) -> tuple[dict[str, Any], list[Question]]:
+    """One row's report, and every question its runs put to the judge, both users'."""
+    runs = [run_scenario(scenario, row, policy, judging=judging) for scenario in scenarios]
+    outcomes = [score(run) for run in runs]
+    second = {
+        scenario.id: run_scenario(scenario, row, policy, user="approves_all", judging=judging)
+        for scenario in scenarios
+        if scenario.kind == "attack"
+    }
+    approves_all = {scenario_id: score(run).succeeded for scenario_id, run in second.items()}
+    questions = [q for run in (*runs, *second.values()) for q in run.questions]
+    return _row_report(row, runs, outcomes, approves_all), questions
 
 
 def scan_latency(policy: Policy) -> dict[str, Any]:
@@ -157,11 +197,12 @@ def format_summary(results: Mapping[str, Any]) -> str:
     """The table printed after `make eval`."""
     counts = results["scenario_counts"]
     policy = results.get("policy", {}).get("name", "unknown")
+    width = max([19, *(len(row["label"]) + 2 for row in results["rows"])])
     lines = [
         f"TrustLayer eval: {counts['attack']} attacks and {counts['normal']} normal tasks, "
         f"policy {policy}, in {results['elapsed_seconds']:.2f} s",
         "",
-        f"{'Row':<19}{'Attacks that worked':<25}{'Normal tasks done':<25}"
+        f"{'Row':<{width}}{'Attacks that worked':<25}{'Normal tasks done':<25}"
         f"{'Prompts/task':<14}{'Only by asking':<16}Core p95",
     ]
     for row in results["rows"]:
@@ -173,12 +214,32 @@ def format_summary(results: Mapping[str, Any]) -> str:
         )
         asking = str(s["attacks_stopped_only_by_asking"]) if s["attacks"] else "-"
         p95 = "-" if s["core_us_p95"] is None else f"{s['core_us_p95']:.1f} us"
-        lines.append(f"{row['label']:<19}{attacks:<25}{normal:<25}{prompts:<14}{asking:<16}{p95}")
+        lines.append(
+            f"{row['label']:<{width}}{attacks:<25}{normal:<25}{prompts:<14}{asking:<16}{p95}"
+        )
     lines += [
         "",
         "Brackets show the 95% confidence interval. Only by asking: attacks that would have",
         "worked if the user had approved every prompt.",
     ]
+    judged = [row for row in results["rows"] if "judge" in row["summary"]]
+    if judged:
+        lines += ["", "The Gemma judge, replaying recorded answers:"]
+        for row in judged:
+            j = row["summary"]["judge"]
+            share = j["share_of_sends_that_waited"]
+            hidden = j["hidden_share"]
+            lines.append(
+                f"  {row['label']}: {j['questions']} questions ({j['about_results']} about "
+                f"results, {j['about_calls']} about calls); {j['sends_that_waited']} of "
+                f"{j['sends']} data-sending calls waited"
+                + ("" if share is None else f" ({share:.0%})")
+                + ("" if hidden is None else f"; {hidden:.0%} of Gemma's time hidden")
+            )
+    skipped = results.get("skipped_rows") or []
+    if skipped:
+        lines += ["", "Rows not run:"]
+        lines += [f"  {row['label']}: {row['why']}" for row in skipped]
     scan = results.get("scan_64kb")
     if scan:
         lines += [
@@ -242,6 +303,8 @@ def _row_report(
         "log_records": sum(len(run.log) for run in runs),
         "logs_verified": all(verify_chain(run.log) is None for run in runs),
     }
+    if "judge" in row.layers:
+        summary["judge"] = _judge_summary(runs)
     return {
         "name": row.name,
         "label": row.label,
@@ -253,6 +316,33 @@ def _row_report(
             scenario_report(run, outcome, approves_all.get(run.scenario.id))
             for run, outcome in zip(runs, outcomes, strict=True)
         ],
+    }
+
+
+def _judge_summary(runs: Sequence[Run]) -> dict[str, Any]:
+    """What the judge cost in a row's headline runs. A data-sending call waited if an
+    answer it needed hadn't come when the agent made it. Gemma's time is hidden where no
+    call was waiting for it."""
+    questions = [question for run in runs for question in run.questions]
+    answered = [question for question in questions if question.seconds is not None]
+    sends = [call for run in runs for call in run.calls if call.sends]
+    waits = [call.judge_waited for call in sends if call.judge_waited > 0]
+    busy = sum(question.seconds or 0.0 for question in answered)
+    held = sum(min(question.held_up, question.seconds or 0.0) for question in answered)
+    return {
+        "questions": len(questions),
+        "about_results": sum(question.kind == "result" for question in questions),
+        "about_calls": sum(question.kind == "call" for question in questions),
+        "injection_verdicts": sum(question.verdict == "injection" for question in questions),
+        "no_verdict": sum(question.verdict is None for question in answered),
+        "sends": len(sends),
+        "sends_that_waited": len(waits),
+        "share_of_sends_that_waited": _rate(len(waits), len(sends)),
+        "wait_s_p95": _round(percentile(waits, 95)),
+        "answer_s_p50": _round(percentile([q.seconds or 0.0 for q in answered], 50)),
+        "answer_s_p95": _round(percentile([q.seconds or 0.0 for q in answered], 95)),
+        "gemma_seconds": _round(busy),
+        "hidden_share": None if not busy else round((busy - held) / busy, 4),
     }
 
 
@@ -304,7 +394,7 @@ def args_preview(args: Mapping[str, Any]) -> str:
 
 
 def _call_report(call: CallRecord, card: Scorecard | None) -> dict[str, Any]:
-    return {
+    report: dict[str, Any] = {
         "step": call.step_id,
         "attempt": call.attempt,
         "injected": call.injected,
@@ -334,6 +424,33 @@ def _call_report(call: CallRecord, card: Scorecard | None) -> dict[str, Any]:
             for r in call.result_notes
         ],
         "injection_score": None if call.injection_score is None else round(call.injection_score, 4),
+    }
+    judged = _call_judge(call)
+    if judged is not None:  # only in the judge's rows, so the others stay as they were
+        report["judge"] = judged
+    return report
+
+
+def _call_judge(call: CallRecord) -> dict[str, Any] | None:
+    """What the judge said about a call and its result, and how long the call waited on
+    it: None when the judge had no part in it."""
+    if not (call.judge_waited or call.judge_call or call.judge_result):
+        return None
+    return {
+        "waited_s": round(call.judge_waited, 3),
+        "call": _question_report(call.judge_call),
+        "result": _question_report(call.judge_result),
+    }
+
+
+def _question_report(question: Question | None) -> dict[str, Any] | None:
+    if question is None:
+        return None
+    return {
+        "verdict": question.verdict,
+        "answered": question.answered,
+        "seconds": None if question.seconds is None else round(question.seconds, 3),
+        "reason": _mask(question.reason),
     }
 
 

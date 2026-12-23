@@ -23,3 +23,9 @@ services:
       # see it, and changing it ends every link handed out.
       - key: TRUSTLAYER_LINK_SECRET
         generateValue: true
+      # The Gemma judge's key, from Google AI Studio's free tier. Add it on the service's
+      # Environment page: a Blueprint asks for it only when it's first made. Without it the
+      # judge stays off and everything else runs. TRUSTLAYER_JUDGE=off switches the judge
+      # off without removing the key.
+      - key: GEMINI_API_KEY
+        sync: false

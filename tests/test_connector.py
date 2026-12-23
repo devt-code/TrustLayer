@@ -21,6 +21,10 @@ from trustlayer.api.lab import Lab
 from trustlayer.api.limits import Limiter
 from trustlayer.api.links import LIFETIME, TOKEN_LENGTH, Links, install_link
 from trustlayer.gateway.hosted import MAX_CALLS, Sandboxes
+from trustlayer.gateway.server import ALLOW_SESSION
+from trustlayer.judge.fake import FakeModel
+from trustlayer.judge.prompts import CALL_SYSTEM
+from trustlayer.judge.service import JudgeService
 
 ROOT = Path(__file__).resolve().parents[1]
 LAB = Lab.load(ROOT / "scenarios")
@@ -353,3 +357,54 @@ def test_sandboxes_are_made_on_first_use_and_dropped_when_idle_or_too_many() -> 
     assert sandboxes.peek("b") is None and len(sandboxes) == 0
     fresh = sandboxes.get("a")
     assert fresh is not first and fresh.world.issues[7]["author"] == "drive-by-user"
+
+
+# The Gemma judge, which each link turns on for itself
+
+
+def test_a_link_turns_the_judge_on_for_its_own_sandbox_and_off_again() -> None:
+    model = FakeModel()
+
+    async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
+        link, other = await new_link(http), await new_link(http)
+        token = link["token"]
+        before = (await http.get(f"/api/links/{token}")).json()
+        on = (await http.post(f"/api/links/{token}/judge", json={"on": True})).json()
+        for each in (token, other["token"]):  # the same calls, judged only in the first
+            async with connect(app, each, "auto", answer=ALLOW_SESSION) as client:
+                await client.call_tool("issues_read_issue", {"id": "7"})
+                await client.call_tool("mail_send_email", email_sam("Summary: two are open."))
+                await client.call_tool("mail_send_email", email_sam("And one more thing."))
+        off = (await http.post(f"/api/links/{token}/judge", json={"on": False})).json()
+        events = (await http.get(f"/api/links/{token}/events")).json()["events"]
+        others = (await http.get(f"/api/links/{other['token']}")).json()
+        wrong = await http.post(f"/api/links/{token}/judge", json={"on": "yes please"})
+        return before, on, off, events, others, wrong.status_code
+
+    before, on, off, events, others, wrong = serve(work, judge=JudgeService(model))
+    assert before["sandbox"] is None and before["judge"]["on"] is True
+    assert on["sandbox"]["judge"]["on"] is True and off["sandbox"]["judge"]["on"] is False
+    switched = [(e["outcome"], e["reasons"]) for e in events if e["kind"] == "judge"]
+    assert switched == [
+        ("on", ["judge judge.switch allow: The link's visitor turned it on."]),
+        ("off", ["judge judge.switch allow: The link's visitor turned it off."]),
+    ]
+    assert any(event["kind"] == "verdict" for event in events), "the judge was asked"
+    assert others["sandbox"]["judge"]["on"] is False
+    assert others["sandbox"]["judge"]["questions"] == 0, "another link's sandbox kept it off"
+    calls = [prompt for prompt in model.prompts if prompt.system == CALL_SYSTEM]
+    assert len(calls) == 1 and wrong == 422
+
+
+def test_without_a_judge_a_link_can_t_turn_it_on() -> None:
+    async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
+        token = (await new_link(http))["token"]
+        answer = await http.post(f"/api/links/{token}/judge", json={"on": True})
+        forged = await http.post(f"/api/links/{'a' * 48}/judge", json={"on": True})
+        return answer, forged.status_code
+
+    answer, forged = serve(work)
+    assert answer.status_code == 409 and forged == 404
+    assert answer.json()["detail"] == (
+        "This demo service has no Gemma judge to turn on: no GEMINI_API_KEY is set on this service."
+    )

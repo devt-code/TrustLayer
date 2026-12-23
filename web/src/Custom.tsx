@@ -7,13 +7,16 @@ import { runAttack } from "./api.ts";
 import {
   attackBody,
   attackProblems,
+  classicLayers,
   copyAttack,
   earlierSteps,
+  judgeSwitch,
   kindName,
   toolsByServer,
   withTool,
   type AttackDraft,
   type Catalogue,
+  type JudgeState,
   type LabResult,
   type StepDraft,
   type User,
@@ -29,18 +32,18 @@ const CARRIER_ICONS: Record<string, string> = { issue: "issue", email: "mail", p
 const CUSTOM_RUN_NOTE =
   "The layers you picked check your attack as they check any run. The risk scorecard, when it's on, uses its shipped weights, trained on every scenario of the benchmark.";
 
-export function CustomPage({ ready }: { ready: boolean }) {
+export function CustomPage({ ready, judge }: { ready: boolean; judge?: JudgeState }) {
   return (
     <div className="lab">
       <LabHead mode="custom" />
-      <WithCatalogue>{(catalogue) => <AttackBuilder catalogue={catalogue} ready={ready} />}</WithCatalogue>
+      <WithCatalogue>{(catalogue) => <AttackBuilder catalogue={catalogue} ready={ready} judge={judge} />}</WithCatalogue>
     </div>
   );
 }
 
-function AttackBuilder({ catalogue, ready }: { catalogue: Catalogue; ready: boolean }) {
+function AttackBuilder({ catalogue, ready, judge }: { catalogue: Catalogue; ready: boolean; judge?: JudgeState }) {
   const [draft, setDraft] = useState<AttackDraft>(() => copyAttack(catalogue.example));
-  const [layers, setLayers] = useState<string[]>(() => catalogue.layers.map((layer) => layer.name));
+  const [layers, setLayers] = useState<string[]>(() => classicLayers(catalogue.layers));
   const [user, setUser] = useState<User>("careful");
   const live = useLiveRun();
   const problems = attackProblems(draft, catalogue);
@@ -152,7 +155,12 @@ function AttackBuilder({ catalogue, ready }: { catalogue: Catalogue; ready: bool
           </p>
         </fieldset>
 
-        <LayerPicker catalogue={catalogue} layers={layers} onChange={setLayers} />
+        <LayerPicker
+          catalogue={catalogue}
+          layers={layers}
+          onChange={setLayers}
+          judge={judgeSwitch("custom", catalogue, judge)}
+        />
         <UserPicker catalogue={catalogue} user={user} onChange={setUser} />
 
         {problems.length > 0 && (

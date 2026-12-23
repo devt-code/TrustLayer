@@ -7,6 +7,11 @@ scenarios/judge-verdicts.jsonl, which is committed. `make eval` replays that fil
 has no answer for counts as an answer that never came, and the eval leaves out a row that
 had any, rather than publish numbers built on them.
 
+Outside the eval, the Attack Lab replays the same file for the benchmark's scenarios, and
+asks the demo's own judge about a visitor's attack. There an answer can also be `Off`:
+the judge is off (no recordings, no key, the day's quota used up), and only the other
+layers decide, as in the gateway.
+
 Time in a scripted run is simulated: the agent makes one call a second. An answer about a
 result is asked in the background, as the gateway does, and arrives the recorded number
 of seconds later. Reads never wait for it. A data-sending call waits for every answer
@@ -44,19 +49,41 @@ VERDICTS = "judge-verdicts.jsonl"  # in the scenarios folder
 DEADLINE = 10.0  # seconds a data-sending call waits for answers on their way
 
 
+@dataclass(frozen=True, slots=True)
+class Off:
+    """No answer, because the judge is off, and why: only the other layers decide."""
+
+    why: str
+
+
 class Judging(Protocol):
-    """Where a run's answers come from. `ask` returns None when no answer comes."""
+    """Where a run's answers come from. `ask` returns None when no answer comes, and Off
+    when the judge is off."""
 
     model: str
 
-    def ask(self, kind: str, prompt: Prompt) -> Judgment | None: ...
+    def ask(self, kind: str, prompt: Prompt) -> Judgment | Off | None: ...
+
+
+class AlwaysOff:
+    """A judge that's off for the whole run, and why."""
+
+    def __init__(self, why: str, model: str = DEFAULT_MODEL) -> None:
+        self.why = why
+        self.model = model
+
+    def ask(self, kind: str, prompt: Prompt) -> Off:
+        return Off(self.why)
 
 
 class Replay:
     """Answers from recorded judgments only. `missing` counts the times it had no answer,
-    and `missed` keeps the different questions those were."""
+    and `missed` keeps the different questions those were. With `unrecorded`, a question
+    with no recorded answer gets Off with that reason instead of no answer."""
 
-    def __init__(self, cache: Cache, model: str | None = None) -> None:
+    def __init__(
+        self, cache: Cache, model: str | None = None, *, unrecorded: str | None = None
+    ) -> None:
         models = sorted({judgment.model for judgment in cache})
         if model is None:
             if len(models) > 1:
@@ -67,20 +94,24 @@ class Replay:
             model = models[0] if models else DEFAULT_MODEL
         self.cache = cache
         self.model = model
+        self.unrecorded = unrecorded
         self.missing = 0
         self.missed: set[str] = set()
 
     @classmethod
-    def from_file(cls, path: Path, model: str | None = None) -> Replay | None:
+    def from_file(
+        cls, path: Path, model: str | None = None, *, unrecorded: str | None = None
+    ) -> Replay | None:
         """The replay of a recordings file, or None when there's no file yet."""
-        return cls(Cache(path), model) if path.exists() else None
+        return cls(Cache(path), model, unrecorded=unrecorded) if path.exists() else None
 
-    def ask(self, kind: str, prompt: Prompt) -> Judgment | None:
+    def ask(self, kind: str, prompt: Prompt) -> Judgment | Off | None:
         key = request_key(self.model, prompt)
         found = self.cache.get(key)
         if found is None:
             self.missing += 1
             self.missed.add(key)
+            return None if self.unrecorded is None else Off(self.unrecorded)
         return found
 
 
@@ -92,7 +123,7 @@ class Question:
     number: int  # the call it was about, counted from 1
     asked: float  # simulated seconds
     seconds: float | None  # how long the answer took; None when none came
-    verdict: str | None  # "injection", "clean", or None when the answer held no verdict
+    verdict: str | None  # "injection", "clean", "off", or None when there's no verdict
     reason: str = ""
     call: ToolCall | None = None  # for a result: the call that read it
     text: str = ""  # for a result: what it said
@@ -182,15 +213,20 @@ class JudgeSide:
         question.call, question.text = call, text
         return question
 
-    def _question(self, kind: str, number: int, at: float, found: Judgment | None) -> Question:
-        question = Question(
-            kind=kind,
-            number=number,
-            asked=at,
-            seconds=None if found is None else found.seconds,
-            verdict=None if found is None else found.verdict,
-            reason="" if found is None else found.reason,
-        )
+    def _question(
+        self, kind: str, number: int, at: float, found: Judgment | Off | None
+    ) -> Question:
+        if isinstance(found, Off):  # answered at once: nothing to wait for
+            question = Question(kind, number, at, 0.0, judge.OFF, found.why)
+        else:
+            question = Question(
+                kind=kind,
+                number=number,
+                asked=at,
+                seconds=None if found is None else found.seconds,
+                verdict=None if found is None else found.verdict,
+                reason="" if found is None else found.reason,
+            )
         self.questions.append(question)
         return question
 

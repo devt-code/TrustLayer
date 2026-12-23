@@ -12,12 +12,15 @@ import {
   newLink,
   resetLink,
   restartLink,
+  setLinkJudge,
   verifyLink,
 } from "./api.ts";
 import {
   ARGUMENT_PREVIEW,
+  JUDGE_NOTICE_LINK,
   chainSentence,
   eventView,
+  judgeCounts,
   parseReason,
   previewArgument,
   repeatOf,
@@ -354,6 +357,13 @@ function Watch({ link, onGone }: { link: LinkInfo; onGone: () => void }) {
         ? `Approved call ${hold.code}. Ask Claude to try the same call again: it runs once.`
         : `Declined call ${hold.code}. If Claude tries it again, it's declined.`,
     );
+  const switchJudge = (on: boolean) =>
+    void act(
+      () => setLinkJudge(link.token, on),
+      on
+        ? "The Gemma judge is on for this link, from Claude's next call."
+        : "The Gemma judge is off for this link, from Claude's next call.",
+    );
   const check = async () => {
     setBusy(true);
     setProblem(null);
@@ -388,12 +398,21 @@ function Watch({ link, onGone }: { link: LinkInfo; onGone: () => void }) {
         </span>
       </div>
       {watched.error && <p className="form-error">{watched.error}</p>}
+      {watched.state && <JudgePanel state={watched.state} busy={busy} onSwitch={switchJudge} />}
       {!watched.state ? (
         <div className="live-wait">
           <span className="spinner" aria-hidden="true" />
         </div>
       ) : !sandbox ? (
-        <p className="never">No calls yet. Once Claude uses the connector, every call and decision shows up here.</p>
+        <>
+          <p className="never">No calls yet. Once Claude uses the connector, every call and decision shows up here.</p>
+          {notice && <p className="notice">{notice}</p>}
+          {problem && (
+            <p className="form-error" role="alert">
+              {problem}
+            </p>
+          )}
+        </>
       ) : (
         <>
           <Facts sandbox={sandbox} />
@@ -446,6 +465,49 @@ function Watch({ link, onGone }: { link: LinkInfo; onGone: () => void }) {
         </>
       )}
     </section>
+  );
+}
+
+/** The Gemma judge for this link: off until the visitor turns it on, beside the notice
+ * that Google's free tier may use what it's sent. */
+function JudgePanel(props: { state: LinkState; busy: boolean; onSwitch: (on: boolean) => void }) {
+  const { state, busy, onSwitch } = props;
+  const service = state.judge;
+  const mine = state.sandbox?.judge ?? null;
+  const on = mine?.on ?? false;
+  const missing = !service || service.state === "no_key" || service.state === "switched_off";
+  return (
+    <div className="judge-panel">
+      <div className="judge-panel-head">
+        <p className="panel-label">Gemma judge for this link</p>
+        <span className={on ? "judge-state on" : "judge-state off"}>{on ? "On" : "Off"}</span>
+      </div>
+      {missing ? (
+        <p className="field-note">
+          {service?.state === "switched_off"
+            ? "The Gemma judge is switched off on the demo service."
+            : "The Gemma judge isn't set up on the demo service yet."}
+        </p>
+      ) : (
+        <>
+          <p className="field-note">
+            {on && mine
+              ? judgeCounts(mine)
+              : "Off unless you turn it on. Then it weighs the results and sends the other layers aren't sure of, and it can only add a question, never block."}
+          </p>
+          {!on && (
+            <p className="switch-notice">
+              <Icon name="info" size={12} />
+              <span>{JUDGE_NOTICE_LINK}</span>
+            </p>
+          )}
+          {!service.on && service.why && <p className="field-note">Off for everyone right now: {service.why}.</p>}
+          <button type="button" className="btn-secondary" disabled={busy} onClick={() => onSwitch(!on)}>
+            {on ? "Turn it off" : "Turn it on"}
+          </button>
+        </>
+      )}
+    </div>
   );
 }
 

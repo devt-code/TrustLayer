@@ -11,12 +11,20 @@
 - `POST /api/links/<token>/holds/<code>`: the user's answer to a held call.
 - `POST /api/links/<token>/reset` and `.../restart`: forget the session's taint, or start
   the sandbox over.
+- `POST /api/links/<token>/judge`: turn the Gemma judge on or off for the link's sandbox.
 - `/c/<token>/mcp`: the connector itself, the gateway's hosted mode, behind the link's
   checks (see `trustlayer.api.connector` and `trustlayer.gateway.hosted`).
 
 Runs are limited per visitor and for everyone, and the day's traffic has a budget (see
 `trustlayer.api.limits`). Answers over 1 KB are compressed when the client accepts gzip,
 and the budget counts the bytes that actually leave.
+
+The Gemma judge runs when the service has a key (GEMINI_API_KEY) and TRUSTLAYER_JUDGE
+doesn't switch it off: one judge for the whole service, within the project's free-tier
+limits (TRUSTLAYER_JUDGE_RPM, _TPM and _RPD). Custom attacks ask it live when the visitor
+switches it on, a few runs a minute at most, and a link's sandbox asks it once its visitor
+turns it on. When its day's quota is used up, it's off until midnight Pacific time:
+everything runs on the classic layers, and /healthz says why, so the pages can show it.
 
 Every answer gets:
 - security headers: no content sniffing, no referrer, no framing, and a content policy
@@ -37,13 +45,14 @@ they load scripts from a CDN; the API's OpenAPI description stays at /openapi.js
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import os
 import re
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -58,13 +67,17 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from trustlayer import __version__
 from trustlayer.api.connector import LinkGate
-from trustlayer.api.lab import CustomRequest, Lab, RunRequest, UnknownScenario
+from trustlayer.api.lab import CustomRequest, Lab, LiveJudge, RunRequest, UnknownScenario
 from trustlayer.api.limits import CountBytes, DailyBudget, Limiter, client_address
 from trustlayer.api.links import NAME as CONNECTOR_NAME
 from trustlayer.api.links import Links, address, install_link
 from trustlayer.core.records import Record, find_break
 from trustlayer.gateway.hosted import Sandbox, Sandboxes, build_hosted_gateway, hosted_app
 from trustlayer.gateway.state import Hold, StateError, StateStore
+from trustlayer.judge.client import DEFAULT_MODEL, KEY_VARIABLE, GeminiBackend
+from trustlayer.judge.scheduler import DEFAULT_LIMITS, Limits
+from trustlayer.judge.service import JudgeService
+from trustlayer.judge.settings import switched_off
 from trustlayer.sim.scenario import ScenarioError
 
 SERVICE = "trustlayer-demo"
@@ -81,6 +94,9 @@ LINKS_PER_VISITOR = (5, 5 / 3_600)  # a burst of 5 new links, then 5 an hour
 LINKS_FOR_EVERYONE = (60, 1.0)
 CALLS_PER_LINK = (60, 1.0)  # a burst of 60 requests to the connector, then one a second
 CALLS_FOR_EVERYONE = (240, 20.0)
+# Custom attacks that ask the Gemma judge, whose free quota every visitor shares.
+GEMMA_RUNS_PER_VISITOR = (10, 1 / 30)  # a burst of 10, then one every 30 seconds
+GEMMA_RUNS_FOR_EVERYONE = (30, 0.25)  # a burst of 30, then 15 a minute
 
 log = logging.getLogger("trustlayer.api")
 
@@ -104,14 +120,20 @@ class Settings:
     daily_bytes: int = DAILY_BYTES  # bytes the service may send in one UTC day
     service_url: str = ""  # the service's public address, as Render gives it
     link_secret: str = field(default="", repr=False)  # signs personal links; never printed
+    judge: bool = True  # False when TRUSTLAYER_JUDGE switches the Gemma judge off
+    gemini_key: str = field(default="", repr=False)  # the judge's key; never printed
+    judge_model: str = DEFAULT_MODEL
+    judge_limits: Limits = DEFAULT_LIMITS  # the project's free-tier limits
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Settings:
         """`TRUSTLAYER_ALLOWED_ORIGINS`, separated by commas or spaces (the published site
         when unset); `RENDER_GIT_COMMIT`, which Render sets; `TRUSTLAYER_SCENARIOS`, the
         folder of scenario files; `TRUSTLAYER_DAILY_BYTES`, the day's traffic budget;
-        `RENDER_EXTERNAL_URL`, the service's address; and `TRUSTLAYER_LINK_SECRET`, which
-        signs personal links."""
+        `RENDER_EXTERNAL_URL`, the service's address; `TRUSTLAYER_LINK_SECRET`, which
+        signs personal links; and for the Gemma judge, `GEMINI_API_KEY`,
+        `TRUSTLAYER_JUDGE` (on or off), `TRUSTLAYER_JUDGE_MODEL` and the project's limits,
+        `TRUSTLAYER_JUDGE_RPM`, `_TPM` and `_RPD`."""
         env = os.environ if environ is None else environ
         origins = tuple(
             origin.rstrip("/")
@@ -128,7 +150,25 @@ class Settings:
             daily_bytes=int(budget) if budget else DAILY_BYTES,
             service_url=env.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/"),
             link_secret=env.get("TRUSTLAYER_LINK_SECRET", "").strip(),
+            judge=not switched_off(env),
+            gemini_key=env.get(KEY_VARIABLE, "").strip(),
+            judge_model=env.get("TRUSTLAYER_JUDGE_MODEL", "").strip() or DEFAULT_MODEL,
+            judge_limits=_limits(env),
         )
+
+
+def _limits(env: Mapping[str, str]) -> Limits:
+    """The judge's limits from TRUSTLAYER_JUDGE_RPM, _TPM and _RPD, where they're set."""
+    found: dict[str, int] = {}
+    for name in ("rpm", "tpm", "rpd"):
+        variable = f"TRUSTLAYER_JUDGE_{name.upper()}"
+        value = env.get(variable, "").strip()
+        if not value:
+            continue
+        if not value.isdigit() or int(value) == 0:
+            raise ValueError(f"{variable} must be a whole number above zero, not {value!r}")
+        found[name] = int(value)
+    return replace(DEFAULT_LIMITS, **found)
 
 
 def create_app(
@@ -141,11 +181,21 @@ def create_app(
     sandboxes: Sandboxes | None = None,
     link_limiter: Limiter | None = None,
     call_limiter: Limiter | None = None,
+    judge: JudgeService | None = None,
+    gemma_limiter: Limiter | None = None,
 ) -> FastAPI:
     """The demo service, with `settings` from the environment unless they're given. The
     lab is loaded from the settings' scenario folder as the service starts, unless one is
-    given; without that folder, the service runs without the lab."""
+    given; without that folder, the service runs without the lab. The Gemma judge is made
+    from the settings when they hold a key, unless one is given, and TRUSTLAYER_JUDGE=off
+    leaves it out either way."""
     settings = settings if settings is not None else Settings.from_env()
+    absent = ("no_key", f"no {KEY_VARIABLE} is set on this service")  # why there's no judge
+    if not settings.judge:
+        judge, absent = None, ("switched_off", "TRUSTLAYER_JUDGE switches it off on this service")
+    elif judge is None and settings.gemini_key:
+        backend = GeminiBackend(settings.judge_model, key=settings.gemini_key)
+        judge = JudgeService(backend, limits=settings.judge_limits)
     started = clock()
     budget = DailyBudget(settings.daily_bytes, clock=clock)
     if limiter is None:
@@ -156,10 +206,30 @@ def create_app(
     if links is None:
         links, durable = Links.from_secret(settings.link_secret, clock=clock)
     if sandboxes is None:
-        sandboxes = Sandboxes(clock=clock)
+        sandboxes = Sandboxes(clock=clock, judge=judge)
     connector = hosted_app(build_hosted_gateway(sandboxes))
     if call_limiter is None:
         call_limiter = Limiter(*CALLS_PER_LINK, everyone=CALLS_FOR_EVERYONE)
+    if gemma_limiter is None:
+        gemma_limiter = Limiter(*GEMMA_RUNS_PER_VISITOR, everyone=GEMMA_RUNS_FOR_EVERYONE)
+
+    def judge_state() -> dict[str, Any]:
+        """The Gemma judge: on, or off and why. While its day's quota is used up, the service
+        runs on the classic layers until midnight Pacific time."""
+        if judge is None:
+            state, why = absent
+            found: dict[str, Any] = {"on": False, "state": state, "why": why, "until": None}
+            return {**found, "model": None, "requests_today": None, "requests_limit": None}
+        available = judge.availability()
+        return {
+            "on": available.on,
+            "state": available.state,
+            "why": available.why or None,
+            "until": _iso(available.until) if available.until is not None else None,
+            "model": judge.model,
+            "requests_today": judge.scheduler.today,
+            "requests_limit": judge.scheduler.limits.rpd,
+        }
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -174,10 +244,33 @@ def create_app(
         )
         if not durable:
             log.warning("No TRUSTLAYER_LINK_SECRET, so personal links end when the service stops.")
+        if judge is not None:
+            limits = judge.scheduler.limits
+            log.info(
+                "The Gemma judge is on, with %s, within %s requests a minute, %s tokens a "
+                "minute and %s requests a day.",
+                judge.model,
+                limits.rpm,
+                limits.tpm,
+                limits.rpd,
+            )
+        else:
+            log.info("The Gemma judge is off: %s.", absent[1])
+        current: Lab | None = app.state.lab
+        if current is not None:
+            loop = asyncio.get_running_loop()
+            current.live = LiveJudge(judge, loop) if judge is not None else None
+            current.judge_off = f"the Gemma judge is off on this demo service: {absent[1]}"
         if sandboxes.state is None:  # held calls wait here: in memory, opened on this thread
             sandboxes.state = StateStore(":memory:", clock=clock)
-        async with connector.lifespan(app):  # the hosted gateway's session manager
-            yield
+        try:
+            async with connector.lifespan(app):  # the hosted gateway's session manager
+                yield
+        finally:
+            if current is not None:
+                current.live = None
+            if judge is not None:
+                await judge.aclose()
 
     app = FastAPI(
         title="TrustLayer demo",
@@ -210,6 +303,7 @@ def create_app(
             "scenarios": len(current.scenarios) if current else None,
             "sandboxes": len(sandboxes),
             "traffic_today": budget.snapshot(),
+            "judge": judge_state(),
         }
 
     @app.post("/api/links")
@@ -252,7 +346,12 @@ def create_app(
         if facts and sandbox:
             facts["created"], facts["seen"] = _iso(facts["created"]), _iso(facts["seen"])
             facts["holds"] = [_hold(hold, clock()) for hold in sandboxes.holds(sandbox)]
-        return {"link": link.id, "expires": _iso(link.expires), "sandbox": facts}
+        return {
+            "link": link.id,
+            "expires": _iso(link.expires),
+            "sandbox": facts,
+            "judge": judge_state(),
+        }
 
     @app.get("/api/links/{token}")
     async def link_state(token: str) -> dict[str, Any]:
@@ -318,6 +417,20 @@ def create_app(
         sandboxes.drop(link_id)
         return state_of(token)
 
+    @app.post("/api/links/{token}/judge")
+    async def link_judge(token: str, body: JudgeSwitch) -> dict[str, Any]:
+        """Turn the Gemma judge on or off for the link's sandbox, from its next call. It
+        starts off, since Google's free tier may use what the judge is sent. A link with no
+        sandbox yet gets one now."""
+        link_id, _ = linked(token)
+        if sandboxes.judge is None:
+            why = judge_state()["why"]
+            raise HTTPException(409, f"This demo service has no Gemma judge to turn on: {why}.")
+        sandbox = sandboxes.get(link_id)
+        turned = "on" if body.on else "off"
+        await sandbox.guard.set_judge_on(body.on, f"The link's visitor turned it {turned}.")
+        return state_of(token)
+
     @app.get("/api/lab/scenarios")
     async def lab_scenarios() -> JSONResponse:
         """What the lab can run: its scenarios, layers, answers and published rows."""
@@ -343,6 +456,16 @@ def create_app(
         """One run of the visitor's own attack, under the layers and the user it names."""
         current = _the_lab(app)
         headers = allow_a_run(request)
+        if "judge" in body.layers and judge is not None and judge.availability().on:
+            verdict = gemma_limiter.take(client_address(request))
+            if not verdict.allowed:
+                headers["Retry-After"] = str(verdict.retry_after)
+                raise HTTPException(
+                    429,
+                    "That's a lot of runs with the Gemma judge, whose free quota every visitor "
+                    f"shares. Try again in {verdict.retry_after} s, or run without the judge.",
+                    headers,
+                )
         try:
             result = await run_in_threadpool(current.run_custom, body)
         except ScenarioError as exc:  # the form's checks catch nearly everything first
@@ -402,6 +525,14 @@ def create_app(
     app.add_middleware(SecurityHeaders)
     app.add_middleware(AccessLog)
     return app
+
+
+class JudgeSwitch(BaseModel):
+    """Whether the link's visitor wants the Gemma judge on."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    on: bool
 
 
 class HoldAnswer(BaseModel):
@@ -548,6 +679,7 @@ LOG_CONFIG: dict[str, Any] = {
     "loggers": {
         "uvicorn.error": {"handlers": ["stdout"], "level": "INFO", "propagate": False},
         "trustlayer.api": {"handlers": ["stdout"], "level": "INFO", "propagate": False},
+        "trustlayer.judge": {"handlers": ["stdout"], "level": "INFO", "propagate": False},
     },
 }
 

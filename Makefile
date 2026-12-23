@@ -86,8 +86,8 @@ package:  ## Build the package, install it into a clean environment and smoke-te
 DEMO_URL ?= https://trustlayer-demo.onrender.com
 PUBLISHED ?= https://devt-code.github.io/TrustLayer/results.json
 
-demo:  ## Run the demo service locally, on http://127.0.0.1:8000
-	uv run trustlayer demo
+demo:  ## Run the demo service locally, on http://127.0.0.1:8000 (with the Gemma judge when .env has GEMINI_API_KEY)
+	uv run $(if $(wildcard .env),--env-file .env) trustlayer demo
 
 smoke-demo:  ## Smoke-test a running demo service (DEMO_URL=... to pick one; the live one by default)
 	uv run python scripts/smoke_demo.py --url "$(DEMO_URL)" --published "$(PUBLISHED)"

@@ -159,3 +159,8 @@ export function resetLink(token: string): Promise<LinkState> {
 export function restartLink(token: string): Promise<LinkState> {
   return request<LinkState>(`${linkPath(token)}/restart`, { method: "POST" });
 }
+
+/** Turn the Gemma judge on or off for the link's sandbox. */
+export function setLinkJudge(token: string, on: boolean): Promise<LinkState> {
+  return request<LinkState>(`${linkPath(token)}/judge`, { method: "POST", body: { on } });
+}

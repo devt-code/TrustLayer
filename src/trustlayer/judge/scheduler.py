@@ -104,15 +104,21 @@ class Scheduler:
         self._roll()
         return self._day_ends
 
-    def wait(self, tokens: int, priority: str = EXIT) -> float:
-        """Seconds before a request of about `tokens` tokens may go: 0 means now, and
-        infinity means not before the day ends."""
+    def exhausted(self, priority: str = EXIT) -> bool:
+        """Whether the day's requests are used up for a request of `priority`: all of
+        them for an exit request, the share background requests may use for one of those.
+        The API saying the daily quota is used up counts for both."""
         if priority not in PRIORITIES:
             raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}")
         self._roll()
-        background = priority == BACKGROUND
-        if self.spent or self._today >= _share(self.limits.rpd, background):
+        return self.spent or self._today >= _share(self.limits.rpd, priority == BACKGROUND)
+
+    def wait(self, tokens: int, priority: str = EXIT) -> float:
+        """Seconds before a request of about `tokens` tokens may go: 0 means now, and
+        infinity means not before the day ends."""
+        if self.exhausted(priority):
             return math.inf
+        background = priority == BACKGROUND
         now = self.timer()
         waits = [self._paused_until - now]
         allowed = _share(self.limits.rpm, background)

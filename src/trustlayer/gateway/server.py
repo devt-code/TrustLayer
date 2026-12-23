@@ -25,11 +25,13 @@ protocol gives the agent an error result, checked like any other. Upstream serve
 plain client: they can't ask the user anything, or ask the agent's model to write
 something, through TrustLayer.
 
-With `judge` in the config, the gateway also runs the Gemma judge, through the Gemini API
-with the key in its GEMINI_API_KEY environment variable: in the background for results the
-classifier wasn't sure of, and before a data-sending call when the core wants it judged
-(see the guard). Without the key it doesn't start, rather than run without the judge it
-was asked for.
+With `judge` in the config, the gateway also runs the Gemma judge, through the Gemini API:
+in the background for results the classifier wasn't sure of, and before a data-sending
+call when the core wants it judged (see the guard). The key is GEMINI_API_KEY in the
+gateway's environment, or else the key file in TrustLayer's home folder
+(trustlayer.judge.settings). Without a key the gateway doesn't start, rather than run
+without the judge it was asked for; `TRUSTLAYER_JUDGE=off` runs it without the judge on
+purpose. The servers the gateway starts never get the key.
 
 While the gateway runs, it writes the waiting batch of audit records every second. When
 it stops, it closes the session's chain, stops asking the judge, and stops every server it
@@ -57,7 +59,7 @@ from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from trustlayer.core import messages
 from trustlayer.core.engine import Config
 from trustlayer.core.events import Decision, ToolCall, ToolDefinition
-from trustlayer.gateway.auditlog import FLUSH_SECONDS, AuditLog, default_path
+from trustlayer.gateway.auditlog import FLUSH_SECONDS, AuditLog, default_path, trustlayer_home
 from trustlayer.gateway.config import (
     ConfigError,
     GatewayConfig,
@@ -81,6 +83,7 @@ from trustlayer.gateway.state import default_path as state_path
 from trustlayer.judge.client import KEY_VARIABLE, GeminiBackend
 from trustlayer.judge.scheduler import Limits
 from trustlayer.judge.service import JudgeService
+from trustlayer.judge.settings import KEY_FILE, SWITCH, SettingError, read_key, switched_off
 from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
 
@@ -250,10 +253,12 @@ def upstream_client(spec: ServerSpec, environ: Mapping[str, str] | None = None) 
     the server can't ask the user, the agent's model or the file system for anything.
 
     The server gets the environment the gateway has, as it would from the client, plus its
-    own `env`. `${VAR}` in the command, arguments, environment and folder expands as
-    Claude Code expands it."""
+    own `env`, but never the judge's key: only a server whose own `env` names
+    GEMINI_API_KEY gets that. `${VAR}` in the command, arguments, environment and folder
+    expands as Claude Code expands it."""
     base = dict(os.environ if environ is None else environ)
-    env = {**base, **{key: expand(value, base) for key, value in spec.env.items()}}
+    inherited = {key: value for key, value in base.items() if key != KEY_VARIABLE}
+    env = {**inherited, **{key: expand(value, base) for key, value in spec.env.items()}}
     transport = StdioTransport(
         command=expand(spec.command, base),
         args=[expand(argument, base) for argument in spec.args],
@@ -312,16 +317,29 @@ async def scan_tools(
 def guard_for(config: GatewayConfig, environ: Mapping[str, str] | None = None) -> Guard:
     """A guard with every layer on, the configured policy and pins, both models, the
     audit log on disk, the command a held call tells the user to run, and the Gemma judge
-    if the config turns it on. Raises ConfigError if it does but there's no key."""
+    if the config turns it on and TRUSTLAYER_JUDGE doesn't switch it off. Raises
+    ConfigError if the judge is on but there's no key."""
+    env = os.environ if environ is None else environ
     judge: JudgeService | None = None
     layers = LAYERS
     settings = config.judge
+    try:
+        if settings is not None and switched_off(env):
+            print(
+                f"TrustLayer: {SWITCH} is off, so the Gemma judge stays off, and only the "
+                "classic layers run.",
+                file=sys.stderr,
+            )
+            settings = None
+        key = read_key(env, trustlayer_home()) if settings is not None else ""
+    except SettingError as exc:
+        raise ConfigError(str(exc)) from None
     if settings is not None:
-        key = (os.environ if environ is None else environ).get(KEY_VARIABLE, "")
         if not key:
             raise ConfigError(
-                f"the config turns the Gemma judge on, but {KEY_VARIABLE} isn't set in the "
-                "gateway's environment"
+                f"the config turns the Gemma judge on, but there's no key: set {KEY_VARIABLE} "
+                f"in the gateway's environment, or put the key in {trustlayer_home() / KEY_FILE}, "
+                "readable only by you"
             )
         backend = GeminiBackend(settings.model, key=key)
         judge = JudgeService(backend, limits=Limits(settings.rpm, settings.tpm, settings.rpd))

@@ -2998,3 +2998,107 @@ fieldset.field > .field-label {
     transition: none !important;
   }
 }
+
+/* The Gemma judge: the banner while it's off for everyone, its switch in the lab, and a
+   link's panel on the Connect page. */
+
+.judge-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  max-width: 1040px;
+  margin: 0 auto 18px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 0.88rem;
+  line-height: 1.45;
+  box-shadow: inset 0 0 0 1px var(--warn-line);
+}
+
+.judge-banner p {
+  margin: 0;
+}
+
+.judge-banner svg,
+.switch-notice svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.switch.disabled {
+  cursor: not-allowed;
+  opacity: 0.62;
+}
+
+.switch.disabled:hover {
+  border-color: var(--line);
+}
+
+.switch-note {
+  color: var(--text-2);
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
+.switch-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 2px 0 0;
+  color: var(--warn);
+  font-size: 0.76rem;
+  line-height: 1.4;
+}
+
+.judge-line {
+  margin-top: 6px;
+}
+
+.judge-panel {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+.judge-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.judge-panel .panel-label,
+.judge-panel .field-note {
+  margin: 0;
+}
+
+.judge-panel .btn-secondary {
+  justify-self: start;
+}
+
+.judge-state {
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.judge-state.on {
+  background: var(--good-bg);
+  color: var(--good);
+  box-shadow: inset 0 0 0 1px var(--good-line);
+}
+
+.judge-state.off {
+  background: var(--plain-bg);
+  color: var(--plain);
+  box-shadow: inset 0 0 0 1px var(--plain-line);
+}

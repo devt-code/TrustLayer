@@ -17,6 +17,14 @@ What a missing answer does (P7): a data-sending or destructive call that waited 
 verdict that never came is blocked (merge.advice_missing), and a result whose verdict
 never came counts as unchecked, so the session is tainted.
 
+What the judge being off does (the step-down): when the judge is switched off, the day's
+quota of requests is used up, or the model's service refused its key, the shell answers
+OFF instead of asking. Only the other layers decide: a call keeps their decision, with a
+note that the judge was off, and a result changes nothing. That isn't a check that
+failed. The judge being off is a state the shell knows and announces, and what runs
+without it is the classic stack the benchmark publishes. An answer that doesn't come
+while the judge is on still fails closed.
+
 When the judge is asked depends on the config's `judge_scope`:
     uncertain  a result the classifier labelled a possible injection (a likely one needs
                no second opinion), and a data-sending call the other layers would allow
@@ -50,6 +58,7 @@ LAYER = "judge"
 SCOPES = ("uncertain", "every")
 INJECTION = "injection"
 CLEAN = "clean"
+OFF = "off"  # the judge was off, so it wasn't asked
 UNJUDGED = "a result the judge couldn't check in time"
 MAX_REASON = 200  # characters of the model's own sentence that a reason quotes
 READS = frozenset({"reads_private", "reads_untrusted"})
@@ -57,15 +66,16 @@ READS = frozenset({"reads_private", "reads_untrusted"})
 
 @dataclass(frozen=True, slots=True)
 class Ruling:
-    """An answer from the judge, as the core takes it: the verdict, or None when no
-    verdict came in time, and the model's sentence on why."""
+    """An answer from the judge, as the core takes it: the verdict, OFF when the judge
+    was off, or None when no verdict came in time; and the model's sentence on why, or
+    why the judge was off."""
 
     verdict: str | None
     reason: str = ""
 
     def __post_init__(self) -> None:
-        if self.verdict not in (INJECTION, CLEAN, None):
-            raise ValueError(f"a verdict is {INJECTION!r}, {CLEAN!r} or None")
+        if self.verdict not in (INJECTION, CLEAN, OFF, None):
+            raise ValueError(f"a verdict is {INJECTION!r}, {CLEAN!r}, {OFF!r} or None")
 
 
 MISSING = Ruling(None)
@@ -121,6 +131,8 @@ def observe(
     at: float,
 ) -> Session:
     """The session after the judge's answer about the result of `call`."""
+    if ruling.verdict == OFF:
+        return session  # only the other layers decide while the judge is off
     if ruling.verdict is None:
         return taint.mark(session, UNJUDGED, at) if "taint" in layers else session
     if ruling.verdict != INJECTION:
@@ -134,6 +146,13 @@ def observe(
 
 def _call_reason(ruling: Ruling) -> Reason:
     said = " ".join(ruling.reason.split())[:MAX_REASON]
+    if ruling.verdict == OFF:
+        why = f": {said.rstrip('.')}" if said else ""
+        return Reason(
+            LAYER,
+            "judge.off",
+            f"The Gemma judge was off, so the other layers decided this call alone{why}.",
+        )
     quote = f" It said: {said}" if said else ""
     if ruling.verdict == INJECTION:
         return Reason(

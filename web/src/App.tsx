@@ -21,7 +21,7 @@ import { LabPage } from "./Lab.tsx";
 import { Configurations, Replay } from "./Replay.tsx";
 import { ResultsTable } from "./Results.tsx";
 import { ScenarioList } from "./ScenarioList.tsx";
-import { ServiceChip, useService } from "./service.tsx";
+import { JudgeBanner, ServiceChip, useService } from "./service.tsx";
 import type { Results } from "./types.ts";
 
 // The site keeps this app in its replay/ folder, next to the results file.
@@ -38,14 +38,16 @@ export function App() {
   const route = parseRoute(hash);
   const { service, retry } = useService();
   const ready = service.state === "live";
+  const judge = service.state === "live" ? service.health.judge : undefined;
   const shell = { view: route.view, service, retry };
 
   if (isLive(route.view)) {
     return (
       <Shell {...shell}>
         <main className="main live-main">
-          {route.view === "lab" && <LabPage key={hash} route={route} ready={ready} />}
-          {route.view === "custom" && <CustomPage ready={ready} />}
+          <JudgeBanner judge={judge} />
+          {route.view === "lab" && <LabPage key={hash} route={route} ready={ready} judge={judge} />}
+          {route.view === "custom" && <CustomPage ready={ready} judge={judge} />}
           {route.view === "connect" && <ConnectPage ready={ready} />}
           <LiveFooter />
         </main>

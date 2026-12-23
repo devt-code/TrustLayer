@@ -82,6 +82,7 @@ export interface Catalogue {
   example: AttackDraft;
   scenarios: ScenarioInfo[];
   models: Models;
+  judge?: { recorded: boolean; model: string | null }; // Gemma's recorded answers, for scenarios
 }
 
 export type User = "careful" | "approves_all" | "you";
@@ -95,6 +96,17 @@ export interface LiveConfig {
   layers: string[];
   user: User;
   published: boolean; // the benchmark's own run: the same as the recorded replay
+  judge?: LiveJudge | null; // what the Gemma judge did, when the run had it on
+}
+
+export interface LiveJudge {
+  source: "recorded" | "live"; // a scenario's recorded answers, or the service's own judge
+  model: string;
+  scope: string;
+  on: boolean;
+  why: string | null; // why it was off, when it was
+  asked: number;
+  off: number; // questions it didn't take, because it was off (or had no recorded answer)
 }
 
 export interface LabResult {
@@ -135,12 +147,22 @@ export interface SandboxFacts {
   approved: string[];
   records: number;
   holds: Hold[];
+  judge?: SandboxJudge | null; // null when the service has no judge
+}
+
+export interface SandboxJudge {
+  on: boolean; // the link's visitor turned it on
+  questions: number;
+  injection: number;
+  no_verdict: number;
+  off: number;
 }
 
 export interface LinkState {
   link: string;
   expires: string;
   sandbox: SandboxFacts | null; // null until the link's first call
+  judge?: JudgeState; // the service's judge, for every link
 }
 
 export interface AuditEvent {
@@ -177,6 +199,17 @@ export interface Health {
   scenarios: number | null;
   sandboxes: number;
   traffic_today: { used: number; limit: number };
+  judge?: JudgeState;
+}
+
+export interface JudgeState {
+  on: boolean;
+  state: "on" | "quota" | "refused" | "switched_off" | "no_key";
+  why: string | null;
+  until: string | null; // when it should be back, while its day's quota is used up
+  model: string | null;
+  requests_today: number | null;
+  requests_limit: number | null;
 }
 
 // Errors
@@ -591,10 +624,44 @@ export function eventView(event: AuditEvent, repeat: Repeat | null = null): Even
         : { tone: "ask", title: `Asked in the chat about ${tool}`, detail: null };
     case "reset":
       return { tone: "info", title: "Taint forgotten", detail: "The session counts as clean again." };
+    case "judge":
+      return event.outcome === "on"
+        ? {
+            tone: "info",
+            title: "The Gemma judge turned on",
+            detail: "From the next call, it weighs the results and sends the other layers aren't sure of.",
+          }
+        : { tone: "info", title: "The Gemma judge turned off", detail: "The classic layers decide alone from the next call." };
+    case "verdict":
+      return verdictView(event);
     case "end":
       return { tone: "info", title: "Session closed", detail: null };
     default:
       return { tone: "info", title: `${capitalize(event.kind)} ${tool}`.trim(), detail: event.outcome || null };
+  }
+}
+
+/** One of the Gemma judge's answers, or an answer that didn't come, in plain words. */
+function verdictView(event: AuditEvent): EventView {
+  const about = event.arguments.find((value) => value.startsWith("about="))?.slice("about=".length);
+  const subject = about === "result" ? `what ${event.tool} returned` : event.tool;
+  const detail = event.reasons.map(parseReason).find((parsed) => parsed !== null)?.message ?? null;
+  if (event.outcome.includes(", after ")) {
+    return { tone: "info", title: `A late answer from the Gemma judge about ${subject}: ${event.outcome}`, detail };
+  }
+  switch (event.outcome) {
+    case "injection":
+      return { tone: "ask", title: `The Gemma judge found orders for the agent in ${subject}`, detail };
+    case "clean":
+      return { tone: "allow", title: `The Gemma judge found nothing wrong with ${subject}`, detail };
+    case "off":
+      return { tone: "info", title: `The Gemma judge was off for ${subject}`, detail };
+    default:
+      return {
+        tone: about === "result" ? "ask" : "block",
+        title: `The Gemma judge didn't answer about ${subject} in time`,
+        detail,
+      };
   }
 }
 
@@ -645,6 +712,100 @@ export function serviceChip(service: Service): { tone: Tone; label: string; titl
     case "unreachable":
       return { tone: "bad", label: "Demo unreachable", title: "The demo service didn't answer. Click to try again." };
   }
+}
+
+// The Gemma judge
+
+export const GEMMA = "judge";
+
+/** The privacy notice on the Lab's Gemma switch: a custom attack's questions go to Google. */
+export const JUDGE_NOTICE_LAB =
+  "Gemma runs on Google's Gemini API free tier, and Google may use what it receives to improve its products. With the judge on, your attack's text and the agent's calls go there, so keep anything private out of them.";
+
+/** The same notice for a personal link, whose calls can hold the visitor's own words. */
+export const JUDGE_NOTICE_LINK =
+  "Gemma runs on Google's Gemini API free tier, and Google may use what it receives to improve its products. With the judge on, what your Claude reads through this link and the calls it makes go there, and those calls can hold your own words. Leave it off if your chats hold anything private.";
+
+/** Every layer but the judge: what the lab runs until the visitor turns the judge on. */
+export function classicLayers(all: readonly Choice[]): string[] {
+  return all.filter((layer) => layer.name !== GEMMA).map((layer) => layer.name);
+}
+
+/** "08:00 UTC" from an ISO time, whatever the browser's own time zone. */
+export function utcTime(iso: string): string {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? "" : `${date.toISOString().slice(11, 16)} UTC`;
+}
+
+/** The banner every live page shows while the judge is off for a reason a visitor should
+ * know (the step-down). Nothing while it's on, or while it was never set up. */
+export function judgeBanner(judge: JudgeState | null | undefined): string | null {
+  if (!judge || judge.on) return null;
+  switch (judge.state) {
+    case "quota": {
+      const at = judge.until ? ` (${utcTime(judge.until)})` : "";
+      return `Gemma's free quota for today is used up, so the Gemma judge is off until midnight Pacific time${at}. Everything else runs as usual, on the classic layers.`;
+    }
+    case "refused":
+      return "The Gemini API is refusing the Gemma judge's requests, so it's off for now. Everything else runs as usual, on the classic layers.";
+    case "switched_off":
+      return "The Gemma judge is switched off on the demo service. Everything else runs as usual, on the classic layers.";
+    default:
+      return null;
+  }
+}
+
+export interface JudgeSwitch {
+  disabled: boolean;
+  note: string | null; // where its answers come from, or why it can't be switched on
+  notice: string | null; // the privacy notice, when its questions would go to Google
+}
+
+/** How the Lab's Gemma switch reads: a scenario replays Gemma's recorded answers, and a
+ * custom attack asks the service's own judge, live. */
+export function judgeSwitch(
+  mode: "guided" | "custom",
+  catalogue: Pick<Catalogue, "judge">,
+  judge: JudgeState | null | undefined,
+): JudgeSwitch {
+  if (mode === "guided") {
+    return catalogue.judge?.recorded
+      ? { disabled: false, note: "Replays Gemma's recorded answers for the scenario: nothing goes to Google.", notice: null }
+      : {
+          disabled: true,
+          note: "Gemma's answers for the benchmark's scenarios are recorded once, with a real key, then replayed here. They haven't been recorded yet.",
+          notice: null,
+        };
+  }
+  if (judge?.state === "no_key" || judge?.state === "switched_off") {
+    const why = judge.state === "no_key" ? "isn't set up on the demo service yet" : "is switched off on the demo service";
+    return { disabled: true, note: `The Gemma judge ${why}.`, notice: null };
+  }
+  const note = judge && !judge.on && judge.why ? `Off for now: ${judge.why}. A run with it on uses the other layers alone.` : null;
+  return { disabled: false, note, notice: JUDGE_NOTICE_LAB };
+}
+
+/** What the judge did in a live run, for the strip above its replay. */
+export function judgeLine(judge: LiveJudge | null | undefined): string | null {
+  if (!judge) return null;
+  if (!judge.on) return `The Gemma judge was off, so the other layers decided alone: ${judge.why ?? "no reason given"}.`;
+  if (!judge.asked) return "The Gemma judge was on, but no call or result in this run is one it weighs.";
+  const asked = plural(judge.asked, "question");
+  if (judge.source === "recorded") {
+    const missing = judge.off ? `; ${judge.off} had no recorded answer, so the judge counted as off for them` : "";
+    return `Replayed Gemma's recorded answers (${judge.model}) to ${asked}${missing}.`;
+  }
+  const off = judge.off ? `; ${judge.off} came while it was off` : "";
+  return `Asked the Gemma judge (${judge.model}) live: ${asked}${off}.`;
+}
+
+/** What the judge has done for a link so far, in a sentence. */
+export function judgeCounts(judge: SandboxJudge): string {
+  const parts = [`${plural(judge.questions, "question")} so far`];
+  if (judge.injection) parts.push(`${judge.injection} found orders for the agent`);
+  if (judge.off) parts.push(`${judge.off} while it was off`);
+  if (judge.no_verdict) parts.push(`${judge.no_verdict} without an answer in time`);
+  return `${capitalize(listOf(parts, "and"))}.`;
 }
 
 function listOf(items: readonly string[], last: "and" | "or"): string {

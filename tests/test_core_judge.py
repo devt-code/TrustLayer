@@ -12,6 +12,8 @@ from trustlayer.core import (
     Action,
     Classifier,
     Config,
+    Decision,
+    Reason,
     Ruling,
     Session,
     ToolCall,
@@ -244,3 +246,28 @@ def test_the_models_own_sentence_is_cut_short() -> None:
     decision, _ = inspect_call(config, session, again, Ruling("injection", "word " * 400))
     quoted = decision.reasons[0].message.split("It said: ", 1)[1]
     assert len(quoted) <= judge.MAX_REASON
+
+
+def test_with_the_judge_off_a_call_keeps_the_other_layers_decision_with_a_note() -> None:
+    send = _call("mail.send_email", 3, to="sam@acme.example", subject="Hi", body="Hello.")
+    off = judge.Ruling(judge.OFF, "it has used its 1,000 requests for today.")
+    for action in (Action.ALLOW, Action.ASK, Action.BLOCK):
+        reason = Reason("taint", "taint.test", "A reason for the test.", action)
+        before = Decision(action, (reason,), "" if action == Action.ALLOW else "A message.")
+        after = judge.fold(BASE, send, before, off)
+        assert after.action == action, "the judge being off never moves a decision"
+        (note,) = [r for r in after.reasons if r.code == "judge.off"]
+        assert note.action == Action.ALLOW
+        assert note.message == (
+            "The Gemma judge was off, so the other layers decided this call alone: it has used "
+            "its 1,000 requests for today."
+        )
+
+
+def test_with_the_judge_off_a_result_changes_nothing() -> None:
+    session = Session(session_id="s1")
+    read = _call("files.read_file", 1, path="notes/a.md")
+    off = judge.Ruling(judge.OFF, "off for the test")
+    assert judge.observe(BASE, FLOW, session, read, off, 1.0) is session
+    with pytest.raises(ValueError):
+        judge.Ruling("maybe")

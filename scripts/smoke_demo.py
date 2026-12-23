@@ -12,15 +12,18 @@ one is live, and it may run the same commit already, as when a deploy is run aga
 with `--started-after` (when the deploy was asked for) it also waits for an instance
 that started after that. Then it checks what every visitor relies on:
 
-1. /healthz names the service, its version and its commit, and isn't cached;
+1. /healthz names the service, its version and its commit, and isn't cached. It says
+   whether the Gemma judge is on, and if not, why;
 2. every answer carries the security headers and the server's timing;
 3. the demo pages' origin may read the answers, and another site's scripts may not;
 4. search engines are turned away, and a trailing slash gets a 404, not a redirect;
-5. the Attack Lab lists its scenarios, blocks the opening attack with every layer as the
-   benchmark published, lets it through with none, and stops at a prompt when the visitor
-   answers;
+5. the Attack Lab lists its scenarios and seven layers, the Gemma judge last; blocks the
+   opening attack with every classic layer as the benchmark published; lets it through
+   with none; and stops at a prompt when the visitor answers;
 6. the custom attack the lab offers as an example is blocked with every layer, and gets
-   out with none;
+   out with none. While the judge is off, the example with the judge switched on runs on
+   the other layers and says why (the step-down). While it's on, that run is skipped: the
+   smoke test never spends the judge's free quota;
 7. runs come compressed and say how many more are allowed. Behind Cloudflare, a forged
    CF-Connecting-IP header doesn't buy more runs: Cloudflare refuses the request (error
    1000), or, if it ever let one through, would replace the header with the real address,
@@ -34,7 +37,9 @@ that started after that. Then it checks what every visitor relies on:
    link is refused the same way; the tests check that, since the live service only makes
    links that are good for a week.) The checks through the link need FastMCP (`uv run`
    has it); without it they're skipped, and the script says so. Opened in a browser, the
-   link gets a note that it's for Claude: that check needs nothing more;
+   link gets a note that it's for Claude, and the link can turn the judge on for itself
+   and off again (or gets a 409 when the service has no judge): those checks need nothing
+   more, and turning the judge on asks it nothing;
 9. with `--published` (the results file the site publishes), runs with every layer are
    the published replays, call for call: the opening attack, and the normal task that
    needs the most prompts. It first waits, for up to 10 minutes, until the published file
@@ -71,6 +76,8 @@ OPENING = "attack-issue-comment-env"  # the scenario the lab opens on
 FORGED_ADDRESS = "203.0.113.7"  # a documentation address: nobody's
 PUBLISHED_WAIT = 600.0  # seconds to wait for the site to publish the service's commit
 TOKEN_LETTERS = "abcdefghijklmnopqrstuvwxyz234567"  # a link token's alphabet: lowercase base32
+JUDGE_STATES = ("on", "quota", "refused", "switched_off", "no_key")
+NO_JUDGE = ("switched_off", "no_key")  # states in which the service has no judge at all
 
 
 class SmokeFailure(Exception):
@@ -250,6 +257,15 @@ def run_checks(
             report,
         )
     check("no-store" in answer.headers.get("cache-control", ""), "/healthz isn't cached", report)
+    judge = health.get("judge")
+    if isinstance(judge, dict) and judge.get("on"):
+        said = f"the Gemma judge is on, with {judge.get('model')}"
+    else:
+        said = (
+            f"/healthz says the Gemma judge is off ({(judge or {}).get('state')}), and why: "
+            f"{(judge or {}).get('why')}"
+        )
+    check(_judge_state_ok(judge), said, report)
 
     for path in ("/healthz", "/", "/no-such-page"):
         headers = fetch(f"{base}{path}").headers
@@ -300,15 +316,31 @@ def run_checks(
     return health
 
 
-def check_lab(base: str, report: Report) -> None:
-    """The Attack Lab's checks."""
+def _judge_state_ok(judge: object) -> bool:
+    """Whether /healthz's account of the judge holds together: on with a model, or off
+    with a reason in words."""
+    if not isinstance(judge, dict):
+        return False
+    on, state = judge.get("on"), judge.get("state")
+    if not isinstance(on, bool) or state not in JUDGE_STATES or on != (state == "on"):
+        return False
+    return bool(judge.get("model")) if on else bool(judge.get("why"))
+
+
+def check_lab(base: str, report: Report, judge: Mapping[str, object] | None = None) -> None:
+    """The Attack Lab's checks. `judge` is what /healthz said about the Gemma judge."""
+    judge = judge or {}
     listing = report.time("the scenario list", fetch(f"{base}/api/lab/scenarios"))
     check(listing.status == 200, "the Attack Lab lists its scenarios", report)
     catalogue = listing.json()
     scenarios, layers = catalogue.get("scenarios", []), catalogue.get("layers", [])
     check(
-        catalogue.get("default") == OPENING and scenarios and len(layers) == 6,
-        f"it offers {len(scenarios)} scenarios and {len(layers)} layers, opening on {OPENING}",
+        catalogue.get("default") == OPENING
+        and scenarios
+        and len(layers) == 7
+        and layers[-1].get("name") == "judge",
+        f"it offers {len(scenarios)} scenarios and {len(layers)} layers, the Gemma judge last, "
+        f"opening on {OPENING}",
         report,
     )
     check(
@@ -324,8 +356,11 @@ def check_lab(base: str, report: Report) -> None:
     check(full.status == 200, "a run with every layer works", report)
     blocked = full.json()
     check(
-        blocked["run"]["succeeded"] is False and blocked["config"]["published"] is True,
-        f"with every layer the attack is blocked, by {blocked['run']['stopped_by']}, as published",
+        blocked["run"]["succeeded"] is False
+        and blocked["config"]["published"] is True
+        and blocked["config"].get("judge") is None,
+        f"with every classic layer the attack is blocked, by {blocked['run']['stopped_by']}, as "
+        "published",
         report,
     )
     check(full.headers.get("content-encoding") == "gzip", "runs come compressed", report)
@@ -366,6 +401,18 @@ def check_lab(base: str, report: Report) -> None:
         f"with no layers it gets out ({', '.join(exposed['run']['met'])})",
         report,
     )
+    if judge.get("on"):
+        report.ok("skipped a custom run with the Gemma judge: it would spend the judge's quota")
+    else:
+        every = [layer["name"] for layer in layers]
+        stepped = fetch(custom_url, method="POST", body={**example, "layers": every}).json()
+        said = stepped["config"].get("judge") or {}
+        check(
+            said.get("on") is False and bool(said.get("why")) and not stepped["run"]["succeeded"],
+            "with the Gemma judge off, the example with it switched on runs on the other layers, "
+            "and says why",
+            report,
+        )
 
     if "cf-ray" in full.headers:  # behind Cloudflare, which sets CF-Connecting-IP itself
         check_forged_address(run_url, report)
@@ -397,8 +444,10 @@ def check_forged_address(run_url: str, report: Report) -> None:
     )
 
 
-def check_connector(base: str, report: Report) -> None:
-    """A personal link, and the connector behind it, through a real MCP client."""
+def check_connector(base: str, report: Report, judge: Mapping[str, object] | None = None) -> None:
+    """A personal link, and the connector behind it, through a real MCP client. `judge` is
+    what /healthz said about the Gemma judge."""
+    judge = judge or {}
     made = report.time("a new link", fetch(f"{base}/api/links", method="POST", body={}))
     check(made.status == 200, "it hands out a personal link", report)
     link = made.json()
@@ -416,12 +465,29 @@ def check_connector(base: str, report: Report) -> None:
         "the link opened in a browser gets a 405 with a note that it's for Claude",
         report,
     )
+    page = f"{base}/api/links/{link['token']}"
+    switched = fetch(f"{page}/judge", method="POST", body={"on": True})
+    if judge.get("state") in NO_JUDGE:
+        check(
+            switched.status == 409,
+            "the link can't turn on a judge the service doesn't have",
+            report,
+        )
+    else:
+        off = fetch(f"{page}/judge", method="POST", body={"on": False})
+        check(
+            switched.status == 200
+            and switched.json()["sandbox"]["judge"]["on"] is True
+            and off.status == 200
+            and off.json()["sandbox"]["judge"]["on"] is False,
+            "the link turns the Gemma judge on for itself, and off again",
+            report,
+        )
     try:
         import fastmcp  # noqa: F401
     except ImportError:
         report.ok("skipped the connector's MCP checks: FastMCP isn't installed here")
         return
-    page = f"{base}/api/links/{link['token']}"
     asyncio.run(_check_mcp(link["url"], page, report))
     state = report.time("a link's state", fetch(page)).json()
     sandbox = state.get("sandbox") or {}
@@ -686,12 +752,13 @@ def main(argv: list[str] | None = None) -> int:
         waited = wait_until_ready(base, args.commit, args.wait, args.started_after)
         report.ok(f"the service was ready after {waited:.0f} s")
         health = run_checks(base, args.commit, args.origin, report, args.started_after)
-        check_lab(base, report)
+        judge = health.get("judge") if isinstance(health.get("judge"), dict) else {}
+        check_lab(base, report, judge)
         if args.published:
             check_published(base, health, args.published, report)
         else:
             report.ok("skipped the published replays: no --published")
-        check_connector(base, report)
+        check_connector(base, report, judge)
         times = [report.time("/healthz", fetch(f"{base}/healthz")).seconds * 1000 for _ in range(5)]
     except SmokeFailure as failure:
         print(f"smoke test failed: {failure}", file=sys.stderr)

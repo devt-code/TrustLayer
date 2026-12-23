@@ -138,3 +138,17 @@ def test_priorities_are_named() -> None:
 )
 def test_the_next_reset_is_midnight_in_los_angeles(now: float, reset: float) -> None:
     assert next_reset(now) == reset
+
+
+def test_exhausted_says_when_the_day_s_requests_are_used_up_for_each_priority() -> None:
+    scheduler = Scheduler(Limits(rpm=100, tpm=100_000, rpd=5))
+    for _ in range(4):
+        scheduler.take(10)
+    assert scheduler.exhausted(BACKGROUND) and not scheduler.exhausted(EXIT)
+    scheduler.take(10)
+    assert scheduler.exhausted(EXIT)
+    fresh = Scheduler(Limits())
+    fresh.spend_day()
+    assert fresh.exhausted(EXIT) and fresh.exhausted(BACKGROUND)
+    with pytest.raises(ValueError):
+        fresh.exhausted("soon")

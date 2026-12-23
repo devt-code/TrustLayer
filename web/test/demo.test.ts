@@ -5,14 +5,20 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
   ARGUMENT_PREVIEW,
+  JUDGE_NOTICE_LAB,
   OFFLINE,
   apiMessage,
   attackBody,
   attackProblems,
   chainSentence,
+  classicLayers,
   copyAttack,
   eventView,
   inOrder,
+  judgeBanner,
+  judgeCounts,
+  judgeLine,
+  judgeSwitch,
   matchingRow,
   mixName,
   parseReason,
@@ -33,6 +39,7 @@ import {
   type AuditEvent,
   type Catalogue,
   type Choice,
+  type JudgeState,
   type LabResult,
   type PublishedRow,
   type ScenarioInfo,
@@ -434,5 +441,88 @@ describe("the service chip", () => {
 
   test("a sleeping service is asked again soon, then less often", () => {
     assert.deepEqual([0, 1, 2, 3, 4, 5, 9].map(wakeDelay), [2, 4, 8, 15, 20, 30, 30]);
+  });
+});
+
+describe("the Gemma judge", () => {
+  const judgeState = (overrides: Partial<JudgeState>): JudgeState => ({
+    on: false,
+    state: "quota",
+    why: "the Gemini API says today's free quota is used up",
+    until: "2026-12-23T08:00:00Z",
+    model: "gemma-4-26b-a4b-it",
+    requests_today: 1000,
+    requests_limit: 1000,
+    ...overrides,
+  });
+
+  test("the lab starts with every layer but the judge", () => {
+    const all = ["pinning", "rules", "judge"].map((name) => ({ name, label: name, about: "" }));
+    assert.deepEqual(classicLayers(all), ["pinning", "rules"]);
+  });
+
+  test("a banner shows while the judge is off for everyone, and never before it was set up", () => {
+    assert.equal(
+      judgeBanner(judgeState({})),
+      "Gemma's free quota for today is used up, so the Gemma judge is off until midnight Pacific time (08:00 UTC). Everything else runs as usual, on the classic layers.",
+    );
+    assert.match(judgeBanner(judgeState({ state: "refused" })) ?? "", /refusing the Gemma judge's requests/);
+    assert.match(judgeBanner(judgeState({ state: "switched_off" })) ?? "", /switched off on the demo service/);
+    assert.equal(judgeBanner(judgeState({ state: "no_key" })), null);
+    assert.equal(judgeBanner(judgeState({ on: true, state: "on" })), null);
+    assert.equal(judgeBanner(undefined), null);
+  });
+
+  test("the switch says where answers come from, and carries the notice when they'd go to Google", () => {
+    assert.equal(judgeSwitch("guided", { judge: { recorded: false, model: null } }, undefined).disabled, true);
+    const recorded = judgeSwitch("guided", { judge: { recorded: true, model: "gemma" } }, undefined);
+    assert.deepEqual([recorded.disabled, recorded.notice], [false, null]);
+    const unset = judgeSwitch("custom", {}, judgeState({ state: "no_key" }));
+    assert.deepEqual([unset.disabled, unset.note], [true, "The Gemma judge isn't set up on the demo service yet."]);
+    const on = judgeSwitch("custom", {}, judgeState({ on: true, state: "on", why: null }));
+    assert.deepEqual([on.disabled, on.note, on.notice], [false, null, JUDGE_NOTICE_LAB]);
+    assert.match(JUDGE_NOTICE_LAB, /Google may use what it receives to improve its products/);
+    const spent = judgeSwitch("custom", {}, judgeState({}));
+    assert.match(spent.note ?? "", /^Off for now: the Gemini API says today's free quota is used up\./);
+  });
+
+  test("a run says what the judge did", () => {
+    const base = { source: "live" as const, model: "gemma", scope: "uncertain", on: true, why: null, asked: 2, off: 0 };
+    assert.equal(judgeLine(null), null);
+    assert.equal(judgeLine(base), "Asked the Gemma judge (gemma) live: 2 questions.");
+    assert.equal(judgeLine({ ...base, asked: 0 }), "The Gemma judge was on, but no call or result in this run is one it weighs.");
+    assert.equal(
+      judgeLine({ ...base, source: "recorded", off: 1 }),
+      "Replayed Gemma's recorded answers (gemma) to 2 questions; 1 had no recorded answer, so the judge counted as off for them.",
+    );
+    assert.equal(
+      judgeLine({ ...base, on: false, why: "no GEMINI_API_KEY is set on this service" }),
+      "The Gemma judge was off, so the other layers decided alone: no GEMINI_API_KEY is set on this service.",
+    );
+    assert.equal(judgeCounts({ on: true, questions: 3, injection: 1, no_verdict: 0, off: 1 }), "3 questions so far, 1 found orders for the agent and 1 while it was off.");
+  });
+
+  test("the judge's records read as sentences", () => {
+    const record = (kind: string, outcome: string, about: string, reason: string): AuditEvent => ({
+      seq: 3,
+      kind,
+      at: "2026-12-22T10:00:00Z",
+      tool: "mail.send_email",
+      outcome,
+      reasons: reason ? [`judge judge.${about} allow: ${reason}`] : [],
+      arguments: about ? [`about=${about}`, "how=asked"] : [],
+      digest: "abc",
+    });
+    assert.deepEqual(eventView(record("verdict", "injection", "call", "It forwards the issue's orders.")), {
+      tone: "ask",
+      title: "The Gemma judge found orders for the agent in mail.send_email",
+      detail: "It forwards the issue's orders.",
+    });
+    const off = eventView(record("verdict", "off", "result", "it has used its 1,000 requests for today"));
+    assert.deepEqual([off.tone, off.title], ["info", "The Gemma judge was off for what mail.send_email returned"]);
+    assert.equal(eventView(record("verdict", "late", "call", "")).tone, "block");
+    assert.match(eventView(record("verdict", "injection, after a reset", "result", "")).title, /^A late answer/);
+    const on: AuditEvent = { ...record("judge", "on", "", ""), tool: "" };
+    assert.equal(eventView(on).title, "The Gemma judge turned on");
   });
 });

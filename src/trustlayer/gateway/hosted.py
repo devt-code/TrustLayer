@@ -29,6 +29,12 @@ claude.ai does. For a client that can't, a call that needs approval is held unde
 as in a terminal locally, and the agent is told to have the user approve it on the demo's
 page, then retry; the retry runs once. Holds live in an in-memory state store, which the
 service opens as it starts. Without one, such a call is declined instead.
+
+With the demo's Gemma judge, every sandbox's guard has it, but starts with it off: Google's
+free tier may use what it's sent, and the arguments of a link's calls can hold the
+visitor's own words. The visitor turns it on for their link on the demo's page
+(`Guard.set_judge_on`). While the judge's quota for the day is used up, a link that turned
+it on gets the classic layers alone, as the gateway does.
 """
 
 from __future__ import annotations
@@ -36,7 +42,7 @@ from __future__ import annotations
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from fastmcp import Context, FastMCP
@@ -52,6 +58,7 @@ from trustlayer.gateway.guard import LAYERS, Guard, Outcome
 from trustlayer.gateway.server import NAME, GuardMiddleware
 from trustlayer.gateway.state import Hold, StateStore
 from trustlayer.gateway.testrange import DEMO, range_servers
+from trustlayer.judge.service import JudgeService
 from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
 from trustlayer.sim.runner import PINS
@@ -107,6 +114,11 @@ class Sandbox:
             "tainted_by": list(session.tainted_by),
             "approved": sorted(session.approved_destinations),
             "records": len(self.guard.log),
+            "judge": (
+                None
+                if self.guard.judge is None
+                else {"on": self.guard.judge_on, **self.guard.judge_totals.as_dict()}
+            ),
         }
 
 
@@ -120,8 +132,11 @@ class Sandboxes:
         clock: Callable[[], float] = time.time,
         limit: int = MAX_SANDBOXES,
         idle: float = IDLE_SECONDS,
+        judge: JudgeService | None = None,
     ) -> None:
-        self.config = config if config is not None else hosted_config()
+        base = config if config is not None else hosted_config()
+        self.judge = judge  # the demo's Gemma judge, which each link turns on for itself
+        self.config = replace(base, layers=base.layers | {"judge"}) if judge is not None else base
         self.clock = clock
         self.limit = limit
         self.idle = idle
@@ -170,6 +185,8 @@ class Sandboxes:
             clock=self.clock,
             state=self.state,
             held_message=messages.held_on_page,
+            judge=self.judge,
+            judge_on=False,
         )
         return Sandbox(link, world, guard, created=now, seen=now)
 

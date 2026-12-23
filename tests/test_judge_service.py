@@ -4,6 +4,7 @@ cache, and what happens to a question that can't be answered."""
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Callable
 from typing import Any
@@ -13,7 +14,7 @@ import pytest
 from trustlayer.core.events import ToolCall
 from trustlayer.judge.client import Prompt, RateLimited, Refused, Reply
 from trustlayer.judge.prompts import CALL_SYSTEM, Read, call_prompt, shown_result
-from trustlayer.judge.scheduler import Limits
+from trustlayer.judge.scheduler import BACKGROUND, Limits
 from trustlayer.judge.service import (
     ASKED,
     BATCHED,
@@ -21,6 +22,8 @@ from trustlayer.judge.service import (
     DROPPED,
     FAILED,
     LATE,
+    OFF,
+    REFUSED_PAUSE,
     Judged,
     JudgeService,
 )
@@ -221,31 +224,103 @@ def test_a_full_queue_drops_the_next_background_question_at_once() -> None:
     assert found.reason == "the judge's queue was full, with 1 waiting" and dropped >= 1
 
 
-def test_a_daily_rate_limit_stops_asking_until_the_day_ends() -> None:
-    async def go() -> tuple[Judged, Judged, bool]:
+def test_a_daily_rate_limit_turns_the_judge_off_until_the_day_ends() -> None:
+    now = [time.time()]
+
+    async def go() -> tuple[Judged, Judged, Any, Any, Judged, int]:
         model = Model(error=RateLimited("hit a rate limit for the day", None, daily=True))
-        service = JudgeService(model)
+        service = JudgeService(model, clock=lambda: now[0])
         first = await ask(service, "One.").future
         second = await ask(service, "Two.").future
+        off = service.availability()
+        now[0] = service.scheduler.day_ends + 1  # midnight Pacific time has passed
+        model.error = None
+        back = service.availability()
+        third = await ask(service, "Three.").future
         await service.aclose()
-        return first, second, service.scheduler.spent
+        return first, second, off, back, third, len(model.prompts)
 
-    first, second, spent = run(go)
-    assert (first.verdict, first.how) == (None, FAILED) and "for the day" in first.reason
-    assert spent
-    assert (second.how, second.reason) == (DROPPED, "the judge's requests for today are used up")
+    first, second, off, back, third, asked = run(go)
+    assert (first.verdict, first.how) == (None, OFF) and (second.verdict, second.how) == (None, OFF)
+    assert first.reason.startswith("the Gemini API says today's free quota is used up; requests")
+    assert "start again at midnight Pacific time" in first.reason and second.reason == first.reason
+    assert (off.on, off.state) == (False, "quota") and off.until is not None
+    assert back.on and third.verdict == "clean"
+    assert asked == 2, "nothing went to the model while the judge was off"
 
 
-def test_a_refusal_is_kept_as_the_problem_to_report() -> None:
-    async def go() -> tuple[Judged, str]:
-        model = Model(error=Refused("test-gemma was refused (403 PERMISSION_DENIED).", 403, "x"))
-        service = JudgeService(model)
+def test_questions_still_waiting_when_the_day_runs_out_are_answered_off() -> None:
+    async def go() -> tuple[list[Judged], int]:
+        model = Model(error=RateLimited("hit a rate limit for the day", None, daily=True))
+        service = JudgeService(model, batch=1, running=1)
+        first, second = ask(service, "One."), ask(service, "Two.")
+        found = [await first.future, await second.future]
+        await service.aclose()
+        return found, len(model.prompts)
+
+    found, asked = run(go)
+    assert [judged.how for judged in found] == [OFF, OFF] and asked == 1
+
+
+def test_the_log_says_when_the_judge_goes_off_and_when_it_is_back(caplog: Any) -> None:
+    now = [time.time()]
+
+    async def go() -> None:
+        model = Model(error=RateLimited("hit a rate limit for the day", None, daily=True))
+        service = JudgeService(model, clock=lambda: now[0])
+        for text in ("One.", "Two.", "Three."):
+            await ask(service, text).future
+        now[0] = service.scheduler.day_ends + 1
+        service.availability()
+        await service.aclose()
+
+    with caplog.at_level(logging.WARNING, logger="trustlayer.judge"):
+        run(go)
+    said = [record.getMessage() for record in caplog.records if record.name == "trustlayer.judge"]
+    assert len(said) == 2, "once when it went off, once when it was back"
+    assert said[0].startswith("The Gemma judge is off: the Gemini API says today's free quota")
+    assert said[0].endswith("Only the classic layers run until then.")
+    assert said[1] == "The Gemma judge is back on."
+
+
+def test_a_refused_key_turns_the_judge_off_for_a_while_then_it_tries_again() -> None:
+    clock = [1_000.0]
+
+    async def go() -> tuple[Judged, Any, Judged, Any, Judged, str, int]:
+        refusal = Refused(
+            "test-gemma was refused (403 PERMISSION_DENIED).", 403, "PERMISSION_DENIED"
+        )
+        model = Model(error=refusal)
+        service = JudgeService(model, timer=lambda: clock[0])
         found = await ask(service, "One.").future
+        off = service.availability()
+        again = await ask(service, "Two.").future
+        clock[0] += REFUSED_PAUSE + 1
+        model.error = None
+        back = service.availability()
+        later = await ask(service, "Three.").future
         await service.aclose()
-        return found, service.problem
+        return found, off, again, back, later, service.problem, len(model.prompts)
 
-    found, problem = run(go)
-    assert found.how == FAILED and "403" in problem
+    found, off, again, back, later, problem, asked = run(go)
+    assert (found.how, again.how) == (OFF, OFF) and "403" in problem
+    assert (off.on, off.state) == (False, "refused")
+    assert off.why.startswith("the Gemini API refused its requests with 403 PERMISSION_DENIED; it")
+    assert "tries again at" in off.why and "test-gemma" not in off.why, "nothing private"
+    assert back.on and later.verdict == "clean" and asked == 2
+
+
+def test_a_refusal_about_one_request_fails_it_and_the_judge_stays_on() -> None:
+    async def go() -> tuple[Judged, bool, str]:
+        refusal = Refused("test-gemma was refused (400 INVALID_ARGUMENT).", 400, "INVALID_ARGUMENT")
+        service = JudgeService(Model(error=refusal))
+        found = await ask(service, "One.").future
+        on = service.availability().on
+        await service.aclose()
+        return found, on, service.problem
+
+    found, on, problem = run(go)
+    assert (found.verdict, found.how) == (None, FAILED) and on and "400" in problem
 
 
 def test_a_call_question_not_answered_in_time_is_late_and_its_answer_kept() -> None:
@@ -312,17 +387,21 @@ def test_settings_must_be_above_zero() -> None:
 
 
 def test_background_questions_stop_short_of_the_day_s_limit_and_exits_still_go() -> None:
-    async def go() -> tuple[Judged, Judged]:
+    async def go() -> tuple[Judged, Judged, tuple[str, bool]]:
         service = JudgeService(Model(), limits=Limits(rpm=100, tpm=100_000, rpd=5))
         for number in range(4):
             await ask(service, f"Text {number}.").future
         dropped = await ask(service, "One past the share.").future
+        states = (service.availability(BACKGROUND).state, service.availability().on)
         prompt = call_prompt(SEND, [Read("issues.read_issue(id=7)", ATTACK)])
         call = await service.ask_call(prompt, 1.0)
         await service.aclose()
-        return dropped, call
+        return dropped, call, states
 
-    dropped, call = run(go)
-    assert dropped.how == DROPPED
-    assert dropped.reason == "today's share of requests for background questions is used up"
+    dropped, call, states = run(go)
+    assert dropped.how == OFF
+    assert dropped.reason.startswith(
+        "today's share of its requests for background questions is used up; they start again"
+    )
+    assert states == ("quota", True), "background questions are off; the judge is still on"
     assert call.verdict == "injection", "the last of the day's requests is kept for a call"

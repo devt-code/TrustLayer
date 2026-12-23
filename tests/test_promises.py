@@ -497,6 +497,7 @@ def test_p6_the_scorecard_can_only_add_a_prompt(
 
 
 verdicts = st.sampled_from([judge.INJECTION, judge.CLEAN])
+result_verdicts = st.sampled_from([judge.INJECTION, judge.CLEAN, judge.OFF])
 
 
 @given(
@@ -516,11 +517,21 @@ def test_p6_the_judge_can_only_add_a_prompt_to_a_call(
     assert set(decision.reasons) <= set(folded.reasons)
 
 
+@given(decided=any_reasons, said=st.text(max_size=40), tool=st.sampled_from(EVERY_TOOL))
+def test_p6_with_the_judge_off_a_call_keeps_the_other_layers_action(
+    decided: list[Reason], said: str, tool: str
+) -> None:
+    decision = _decision(decided)
+    folded = judge.fold(BASE, _call(tool, "c1", 1.0), decision, Ruling(judge.OFF, said))
+    assert folded.action == decision.action, "the step-down neither loosens nor tightens"
+    assert set(decision.reasons) <= set(folded.reasons)
+
+
 @given(
     reader=st.sampled_from(EVERY_TOOL),
     sender=st.sampled_from(SENDERS),
     before=plain_text,
-    verdict=verdicts,
+    verdict=result_verdicts,
     layers=st.sampled_from(WITH_TAINT),
 )
 def test_p6_after_any_verdict_on_a_result_a_send_is_never_looser(

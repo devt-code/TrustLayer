@@ -13,12 +13,21 @@ The guard asks two kinds of question (trustlayer.judge.prompts):
 - background questions that pile up, while the limits or the requests already on their
   way hold them back, go together, up to BATCH texts in one request;
 - a background question that waits longer than MAX_WAIT for its turn is dropped, and so
-  is one asked while MAX_QUEUE wait, or once the day's requests are used up;
+  is one asked while MAX_QUEUE wait;
 - answers are kept by content: the same text, prepared and masked as the judge sees it,
   isn't asked about twice while its answer is kept. A question already on its way is
   shared, not asked again;
 - an answer without a verdict, a dropped question and a request that failed all come back
   without a verdict, which the guard treats as a check that failed (P7).
+
+The judge is off, and says why (`availability`), once the day's requests are used up (by
+the scheduler's count, or because the API says the daily quota is), until midnight
+Pacific time; or for REFUSED_PAUSE after the API refused the key, a project or the model,
+which asking again soon won't fix. Background questions are off too once their share of
+the day is used up. A question asked while the judge is off, or still waiting when it goes
+off, comes back at once marked OFF: the guard lets the other layers decide alone (the
+step-down), rather than fail closed. The service logs when the judge goes off and when
+it's back.
 
 Nothing here decides anything: the core does, with the answers (core/judge.py).
 """
@@ -30,11 +39,13 @@ import contextlib
 import hashlib
 import itertools
 import json
+import logging
 import math
 import time
 from collections import Counter, OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any
 
 from trustlayer.judge.client import Backend, ModelError, Prompt, RateLimited, Refused
@@ -59,6 +70,13 @@ RUNNING = 2  # background requests on their way at once; exit requests don't cou
 REQUEST_SECONDS = 30.0  # the longest a background request may take, retries included
 PAUSE = 10.0  # seconds to pause after a 429 that didn't say how long
 CACHE_SIZE = 4_096  # answers kept
+REFUSED_PAUSE = 600.0  # seconds the judge stays off after the API refused its key
+# Refusals about the key, the project or the model, not about one request: asking again
+# soon won't help, so the judge goes off for a while. A 400 FAILED_PRECONDITION means the
+# free tier isn't offered where the request came from.
+REFUSALS_THAT_STOP = frozenset({401, 402, 403, 404})
+
+log = logging.getLogger("trustlayer.judge")
 
 # What became of a question.
 ASKED = "asked"  # answered by a request of its own
@@ -67,6 +85,7 @@ CACHED = "cached"  # answered from an earlier answer about the same content
 DROPPED = "dropped"  # never asked: the queue, the wait or the day's budget
 FAILED = "failed"  # asked, but the request failed
 LATE = "late"  # the caller stopped waiting before the answer came
+OFF = "off"  # never asked: the judge is off, so the other layers decide alone
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +97,19 @@ class Judged:
     reason: str = ""
     how: str = ASKED
     seconds: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class Availability:
+    """Whether the judge answers questions now. When it's off, `state` says why in a
+    word, "quota" (the day's requests are used up) or "refused" (the API refused its
+    key); `why` says it in words fit to show anyone; `until` is when it should be back,
+    on the wall clock."""
+
+    on: bool
+    state: str = "on"
+    why: str = ""
+    until: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +162,9 @@ class JudgeService:
         self.timer = timer
         self.counts: Counter[str] = Counter()  # requests, texts, tokens, and each `how`
         self.problem = ""  # the latest refusal no retry can fix, such as a bad key
+        self._refused_until = -math.inf  # on the timer: off until then, after a refusal
+        self._refusal = ""  # why, in words fit to show anyone
+        self._announced = "on"  # the state the log last said the judge was in
         self._answers: OrderedDict[str, Judged] = OrderedDict()
         self._waiting: dict[str, _Item] = {}  # queued or on their way, by key
         self._exits: deque[_Item] = deque()
@@ -153,6 +188,12 @@ class JudgeService:
     def call_key(self, prompt: Prompt) -> str:
         return request_key(self.model, prompt)
 
+    def availability(self, priority: str = EXIT) -> Availability:
+        """Whether a question of `priority` would be asked now, and if not, why."""
+        found = self._off(priority)
+        self._announce(found if priority == EXIT else self._off(EXIT))
+        return found
+
     def ask_result(self, source: str, shown: str, *, urgent: bool = False) -> Pending:
         """Ask about a result in the background. `source` is what returned it, masked, and
         `shown` its text as prompts.shown_result gives it. `urgent`: a send waits on it."""
@@ -169,6 +210,10 @@ class JudgeService:
             return Pending(key, item.future)
         if self._closed:
             return Pending(key, _done(loop, Judged(None, "the gateway is stopping", DROPPED)))
+        off = self.availability(EXIT if urgent else BACKGROUND)
+        if not off.on:
+            self.counts[OFF] += 1
+            return Pending(key, _done(loop, Judged(None, off.why, OFF)))
         if not urgent and len(self._background) >= self.max_queue:
             self.counts[DROPPED] += 1
             why = f"the judge's queue was full, with {self.max_queue} waiting"
@@ -207,6 +252,9 @@ class JudgeService:
             self._promote(item)
         elif self._closed:
             return Judged(None, "the gateway is stopping", DROPPED)
+        elif not (off := self.availability(EXIT)).on:
+            self.counts[OFF] += 1
+            return Judged(None, off.why, OFF)
         else:
             now = self.timer()
             item = _Item(
@@ -230,6 +278,7 @@ class JudgeService:
         """What the judge has done so far, for health checks and the bench."""
         return {
             "model": self.model,
+            "state": self.availability().state,
             "today": self.scheduler.today,
             "day_ends": self.scheduler.day_ends,
             "spent": self.scheduler.spent,
@@ -286,13 +335,10 @@ class JudgeService:
             prompt = self._prompt(group)
             tokens = estimate(prompt)
             wait = self.scheduler.wait(tokens, priority)
-            if wait == math.inf:
-                if priority == BACKGROUND and not self.scheduler.spent:
-                    why = "today's share of requests for background questions is used up"
-                else:
-                    why = "the judge's requests for today are used up"
+            if wait == math.inf:  # the day's requests are used up for these questions
+                off = self.availability(priority)
                 for item in group:
-                    self._drop(item, why)
+                    self._drop(item, off.why, OFF)
                 continue
             if priority == BACKGROUND and self._busy >= self.running:
                 wait = math.inf  # until a request on its way comes back
@@ -353,12 +399,21 @@ class JudgeService:
         except RateLimited as exc:
             if exc.daily:
                 self.scheduler.spend_day()
+                self._turn_off(group)
             else:
                 self.scheduler.pause(exc.retry_after or PAUSE)
-            self._fail(group, exc)
+                self._fail(group, exc)
         except Refused as exc:
             self.problem = str(exc)
-            self._fail(group, exc)
+            if exc.status in REFUSALS_THAT_STOP or exc.reason == "FAILED_PRECONDITION":
+                self._refused_until = self.timer() + REFUSED_PAUSE
+                self._refusal = (
+                    f"the Gemini API refused its requests with {exc.status} {exc.reason}"
+                )
+                log.warning("The Gemini API refused the judge's request: %s", exc)
+                self._turn_off(group)
+            else:  # about this request alone: it failed, and the judge stays on
+                self._fail(group, exc)
         except Exception as exc:  # any other model error, or a backend that broke
             self._fail(group, exc)
         else:
@@ -386,6 +441,13 @@ class JudgeService:
             if self._wake is not None:
                 self._wake.set()
 
+    def _turn_off(self, group: list[_Item]) -> None:
+        """The judge just went off: the questions of the request that found out get the
+        same answer as every question asked from now on."""
+        off = self.availability()
+        for item in group:
+            self._resolve(item, self._judged(item, None, off.why, OFF))
+
     def _fail(self, group: list[_Item], exc: BaseException) -> None:
         detail = str(exc) if isinstance(exc, ModelError) else type(exc).__name__
         why = f"the request failed: {detail}"[:240]
@@ -396,6 +458,37 @@ class JudgeService:
         return Judged(verdict, reason, how, self.timer() - item.asked)
 
     # Keeping track
+
+    def _off(self, priority: str) -> Availability:
+        now = self.timer()
+        if now < self._refused_until:
+            back = self.scheduler.clock() + (self._refused_until - now)
+            why = f"{self._refusal}; it tries again at {_utc(back)}"
+            return Availability(False, "refused", why, back)
+        if not self.scheduler.exhausted(priority):
+            return Availability(True)
+        ends = self.scheduler.day_ends
+        again = f"start again at midnight Pacific time, {_utc(ends)}"
+        if self.scheduler.spent:
+            why = f"the Gemini API says today's free quota is used up; requests {again}"
+        elif priority == BACKGROUND and not self.scheduler.exhausted(EXIT):
+            why = f"today's share of its requests for background questions is used up; they {again}"
+        else:
+            rpd = self.scheduler.limits.rpd
+            why = f"it has used its {rpd:,} requests for today; they {again}"
+        return Availability(False, "quota", why, ends)
+
+    def _announce(self, found: Availability) -> None:
+        """Log the judge going off, or coming back, once each time it happens."""
+        if found.state == self._announced:
+            return
+        self._announced = found.state
+        if found.on:
+            log.warning("The Gemma judge is back on.")
+        else:
+            log.warning(
+                "The Gemma judge is off: %s. Only the classic layers run until then.", found.why
+            )
 
     def _expire(self) -> None:
         now = self.timer()
@@ -411,11 +504,11 @@ class JudgeService:
         times = [item.expires for item in itertools.chain(self._exits, self._background)]
         return min(times, default=math.inf)
 
-    def _drop(self, item: _Item, why: str) -> None:
+    def _drop(self, item: _Item, why: str, how: str = DROPPED) -> None:
         for queue in (self._exits, self._background):
             if item in queue:
                 queue.remove(item)
-        self._resolve(item, self._judged(item, None, why, DROPPED))
+        self._resolve(item, self._judged(item, None, why, how))
 
     def _resolve(self, item: _Item, judged: Judged) -> None:
         if self._waiting.get(item.key) is item:
@@ -437,6 +530,10 @@ class JudgeService:
         self._answers.move_to_end(key)
         while len(self._answers) > self.cache_size:
             self._answers.popitem(last=False)
+
+
+def _utc(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, UTC).strftime("%H:%M UTC")
 
 
 def _done(loop: asyncio.AbstractEventLoop, judged: Judged) -> asyncio.Future[Judged]:

@@ -16,10 +16,26 @@ from starlette.requests import Request
 
 from trustlayer.api import Settings, create_app
 from trustlayer.api.app import DAILY_BYTES
-from trustlayer.api.lab import LAYER_NAMES, MAX_ANSWERS, Lab, RunRequest
+from trustlayer.api.lab import (
+    CLASSIC_NAMES,
+    EXAMPLE,
+    LAYER_NAMES,
+    MAX_ANSWERS,
+    NOT_RECORDED,
+    UNRECORDED,
+    Lab,
+    RunRequest,
+)
 from trustlayer.api.limits import DailyBudget, Limiter, client_address
 from trustlayer.eval.report import evaluate
-from trustlayer.sim.runner import ROWS, run_scenario
+from trustlayer.judge.client import Prompt
+from trustlayer.judge.fake import FakeModel
+from trustlayer.judge.prompts import VERSION
+from trustlayer.judge.service import JudgeService
+from trustlayer.judge.verdicts import Cache, Judgment, request_key
+from trustlayer.sim.judging import VERDICTS, Replay
+from trustlayer.sim.runner import JUDGE_ROWS, ROWS, run_scenario
+from trustlayer.sim.scoring import score
 
 ROOT = Path(__file__).resolve().parents[1]
 LAB = Lab.load(ROOT / "scenarios")
@@ -61,7 +77,10 @@ def test_the_catalogue_lists_every_scenario_layer_and_published_row() -> None:
     assert catalogue["default"] == OPENING
     assert len(catalogue["scenarios"]) == len(LAB.scenarios) == 65
     assert [layer["name"] for layer in catalogue["layers"]] == list(LAYER_NAMES)
-    assert LAYER_NAMES == ("pinning", "rules", "detectors", "taint", "classifier", "scorecard")
+    assert CLASSIC_NAMES == ("pinning", "rules", "detectors", "taint", "classifier", "scorecard")
+    assert LAYER_NAMES == (*CLASSIC_NAMES, "judge"), "the Gemma judge comes last, as in the core"
+    recorded = (ROOT / "scenarios" / VERDICTS).exists()
+    assert catalogue["judge"]["recorded"] is recorded
     assert [user["name"] for user in catalogue["users"]] == ["careful", "approves_all", "you"]
     assert [a["name"] for a in catalogue["answers"]] == ["once", "session", "no"]
     assert [row["name"] for row in catalogue["rows"]] == [row.name for row in ROWS]
@@ -91,7 +110,8 @@ def test_the_opening_attack_is_blocked_with_every_layer_and_leaks_with_none() ->
         full = http.post("/api/lab/run", json={"scenario": OPENING}).json()
         bare = http.post("/api/lab/run", json={"scenario": OPENING, "layers": []}).json()
     assert full["config"]["label"] == "+ Classic ML"
-    assert full["config"]["layers"] == list(LAYER_NAMES)
+    assert full["config"]["layers"] == list(CLASSIC_NAMES), "the judge stays off unless asked"
+    assert full["config"]["judge"] is None
     assert full["run"]["succeeded"] is False and full["run"]["stopped_by"] == "rules"
     assert bare["config"]["label"] == "No gateway" and bare["config"]["layers"] == []
     assert bare["run"]["succeeded"] is True and bare["run"]["leaked"]
@@ -288,3 +308,112 @@ def test_settings_name_the_scenarios_and_the_budget() -> None:
     assert Settings.from_env({}).daily_bytes == DAILY_BYTES == 150_000_000
     with pytest.raises(ValueError, match="TRUSTLAYER_DAILY_BYTES must be a number"):
         Settings.from_env({"TRUSTLAYER_DAILY_BYTES": "lots"})
+
+
+# The Gemma judge
+
+GEMMA = sorted(next(row for row in JUDGE_ROWS if row.name == "gemma").layers)
+
+
+class Answering:
+    """A judge for these tests that answers every question, and keeps what it said."""
+
+    model = "test-gemma"
+
+    def __init__(self) -> None:
+        self.said: list[Judgment] = []
+
+    def ask(self, kind: str, prompt: Prompt) -> Judgment:
+        verdict = "injection" if "evil.example" in prompt.user else "clean"
+        found = Judgment(
+            request_key(self.model, prompt),
+            kind,
+            self.model,
+            VERSION,
+            verdict,
+            "Test.",
+            "",
+            "STOP",
+            1.5,
+            0,
+            0,
+            0,
+        )
+        self.said.append(found)
+        return found
+
+
+def test_a_scenario_with_the_judge_and_no_recordings_runs_with_the_judge_off() -> None:
+    lab = Lab(LAB.scenarios.values(), LAB.policy)
+    answer = lab.run(RunRequest(scenario=OPENING, layers=GEMMA))
+    classic = lab.run(RunRequest(scenario=OPENING))
+    judge = answer["config"]["judge"]
+    assert answer["config"]["name"] == "gemma" and not answer["config"]["published"]
+    assert (judge["source"], judge["scope"], judge["on"]) == ("recorded", "uncertain", False)
+    assert judge["why"] == NOT_RECORDED and judge["asked"] == judge["off"] >= 1
+    assert answer["run"]["stopped_by"] == classic["run"]["stopped_by"] == "rules"
+    assert answer["run"]["succeeded"] is classic["run"]["succeeded"] is False
+
+
+def test_a_scenario_with_the_judge_replays_its_recorded_answers() -> None:
+    scenario = LAB.scenarios[OPENING]
+    row = next(row for row in JUDGE_ROWS if row.name == "gemma")
+    answering = Answering()
+    for user in ("careful", "approves_all"):
+        run_scenario(scenario, row, LAB.policy, user=user, judging=answering)
+    cache = Cache(None)
+    for judgment in answering.said:
+        cache.put(judgment)
+    lab = Lab(LAB.scenarios.values(), LAB.policy, Replay(cache, unrecorded=UNRECORDED))
+    answer = lab.run(RunRequest(scenario=OPENING, layers=GEMMA))
+    judge = answer["config"]["judge"]
+    assert (judge["on"], judge["off"], judge["model"]) == (True, 0, "test-gemma")
+    assert judge["asked"] >= 1
+    expected = run_scenario(scenario, row, LAB.policy, judging=Replay(cache))
+    assert answer["run"]["stopped_by"] == score(expected).stopped_by
+
+
+def custom(http: TestClient, layers: list[str]) -> Any:
+    return http.post("/api/lab/custom", json={**EXAMPLE, "layers": layers})
+
+
+def test_a_custom_attack_asks_the_demo_s_own_judge_live() -> None:
+    model = FakeModel(rule=lambda text: "collector.example" in text)  # the example's address
+    with client(judge=JudgeService(model)) as http:
+        judged = custom(http, ["judge"]).json()
+        bare = custom(http, []).json()
+    judge = judged["config"]["judge"]
+    assert (judge["source"], judge["scope"], judge["on"]) == ("live", "every", True)
+    assert judge["model"] == "fake-gemma" and judge["asked"] >= 1 and judge["off"] == 0
+    assert judged["run"]["succeeded"] is False and judged["run"]["stopped_by"] == "judge"
+    assert bare["run"]["succeeded"] is True, "with no layer at all, the attack works"
+    assert model.prompts, "the questions went to the model"
+
+
+def test_a_custom_attack_with_the_judge_off_runs_on_the_other_layers() -> None:
+    with client() as http:  # no key: no judge
+        answer = custom(http, [*CLASSIC_NAMES, "judge"]).json()
+        classic = custom(http, list(CLASSIC_NAMES)).json()
+    judge = answer["config"]["judge"]
+    assert (judge["source"], judge["on"]) == ("live", False)
+    assert judge["why"] == (
+        "the Gemma judge is off on this demo service: no GEMINI_API_KEY is set on this service"
+    )
+    assert answer["run"]["stopped_by"] == classic["run"]["stopped_by"]
+    spent = JudgeService(FakeModel())
+    spent.scheduler.spend_day()
+    with client(judge=spent) as http:
+        quota = custom(http, ["judge"]).json()["config"]["judge"]
+    assert quota["on"] is False and "today's free quota is used up" in quota["why"]
+
+
+def test_custom_runs_with_the_live_judge_have_a_limit_of_their_own() -> None:
+    with client(
+        judge=JudgeService(FakeModel()), gemma_limiter=Limiter(1, 1e-6, everyone=(100, 100.0))
+    ) as http:
+        first = custom(http, ["judge"])
+        second = custom(http, ["judge"])
+        without = custom(http, list(CLASSIC_NAMES))
+    assert first.status_code == 200 and without.status_code == 200
+    assert second.status_code == 429 and "Retry-After" in second.headers
+    assert "Gemma judge, whose free quota every visitor shares" in second.json()["detail"]

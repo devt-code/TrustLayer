@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import tomllib
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,9 @@ from trustlayer.api.app import DAILY_BYTES, MAX_BODY, SITE, SITE_ORIGIN
 from trustlayer.api.lab import Lab
 from trustlayer.api.links import Links
 from trustlayer.cli import main
+from trustlayer.judge.fake import FakeModel
+from trustlayer.judge.scheduler import Limits
+from trustlayer.judge.service import JudgeService
 
 ROOT = Path(__file__).resolve().parents[1]
 OTHER = "https://other-site.example"
@@ -72,6 +76,15 @@ def test_healthz_says_what_runs_and_since_when() -> None:
         "scenarios": 65,
         "sandboxes": 0,
         "traffic_today": {"used": 0, "limit": DAILY_BYTES},
+        "judge": {
+            "on": False,
+            "state": "no_key",
+            "why": "no GEMINI_API_KEY is set on this service",
+            "until": None,
+            "model": None,
+            "requests_today": None,
+            "requests_limit": None,
+        },
     }
 
 
@@ -222,11 +235,12 @@ def test_the_log_has_one_line_per_request_and_no_addresses_or_tokens(
         http.get("/c/k3j9x2m4p7q8r5t6/mcp")
         http.get("/", headers={"X-Forwarded-For": "203.0.113.9"})
     lines = [record.getMessage() for record in caplog.records if record.name == "trustlayer.api"]
-    assert lines[0].startswith("TrustLayer demo ")  # the start-up line
+    assert lines[0].startswith("TrustLayer demo ")  # the start-up lines
     assert "commit 0123456789ab" in lines[0]
-    assert re.fullmatch(r"GET /c/k3j9…/mcp 404 \d+\.\dms", lines[1])
-    assert re.fullmatch(r"GET / 200 \d+\.\dms", lines[2])
-    assert len(lines) == 3
+    assert lines[1] == "The Gemma judge is off: no GEMINI_API_KEY is set on this service."
+    assert re.fullmatch(r"GET /c/k3j9…/mcp 404 \d+\.\dms", lines[2])
+    assert re.fullmatch(r"GET / 200 \d+\.\dms", lines[3])
+    assert len(lines) == 4
     text = "\n".join(lines)
     assert "x2m4p7q8r5t6" not in text and "203.0.113.9" not in text and "testclient" not in text
 
@@ -314,6 +328,10 @@ def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_comm
         out = capsys.readouterr().out
         assert "The demo service works" in out and "feedface" in out
         assert "ok: skipped the published replays: no --published" in out
+        assert "ok: /healthz says the Gemma judge is off (no_key), and why: no GEMINI" in out
+        assert "ok: it offers 65 scenarios and 7 layers, the Gemma judge last" in out
+        assert "ok: with the Gemma judge off, the example with it switched on runs on" in out
+        assert "ok: the link can't turn on a judge the service doesn't have" in out
         assert "ok: the real link with one character changed gets a 404" in out
         assert "Server time per answer (median): /healthz " in out
         assert ", a tool call through a link " in out
@@ -516,6 +534,11 @@ def test_the_blueprint_gives_the_service_its_origin_and_a_secret_nobody_sees() -
     assert secret == {"key": "TRUSTLAYER_LINK_SECRET", "generateValue": True}
 
 
+def test_the_blueprint_leaves_the_judge_s_key_to_render_s_dashboard() -> None:
+    variables = {item["key"]: item for item in _blueprint()["envVars"]}
+    assert variables["GEMINI_API_KEY"] == {"key": "GEMINI_API_KEY", "sync": False}
+
+
 def test_the_image_uses_the_python_and_uv_that_ci_uses() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     python = (ROOT / ".python-version").read_text(encoding="utf-8").strip()
@@ -583,3 +606,85 @@ def test_ci_deploys_main_after_its_checks_then_smoke_tests_the_live_service() ->
     assert '--published "$PUBLISHED_RESULTS"' in smoke["run"]
     image = " ".join(step.get("run", "") for step in ci["jobs"]["image"]["steps"])
     assert "docker build" in image and "smoke_demo.py --url http://localhost:10000" in image
+
+
+# The Gemma judge
+
+
+def test_the_judge_s_settings_come_from_the_environment() -> None:
+    settings = Settings.from_env(
+        {
+            "GEMINI_API_KEY": "test-key-not-real",
+            "TRUSTLAYER_JUDGE_MODEL": "gemma-4-31b-it",
+            "TRUSTLAYER_JUDGE_RPM": "30",
+            "TRUSTLAYER_JUDGE_RPD": "14400",
+        }
+    )
+    assert settings.judge and settings.gemini_key == "test-key-not-real"
+    assert settings.judge_model == "gemma-4-31b-it"
+    assert settings.judge_limits == Limits(rpm=30, tpm=15_000, rpd=14_400)
+    assert "test-key-not-real" not in repr(settings)
+    assert not Settings.from_env({"TRUSTLAYER_JUDGE": "off"}).judge
+    for wrong in ({"TRUSTLAYER_JUDGE": "maybe"}, {"TRUSTLAYER_JUDGE_TPM": "lots"}):
+        with pytest.raises(ValueError):
+            Settings.from_env(wrong)
+    with pytest.raises(ValueError, match="TRUSTLAYER_JUDGE_RPD must be a whole number above zero"):
+        Settings.from_env({"TRUSTLAYER_JUDGE_RPD": "0"})
+
+
+def judge_health(settings: Settings, judge: JudgeService | None = None) -> dict[str, Any]:
+    app = create_app(settings, clock=Clock(), lab=LAB, judge=judge)
+    with TestClient(app) as http:
+        return http.get("/healthz").json()["judge"]
+
+
+def test_healthz_says_whether_the_judge_is_on_and_if_not_why() -> None:
+    keyed = Settings(link_secret=SECRET, gemini_key="test-key-not-real")
+    on = judge_health(keyed, JudgeService(FakeModel()))
+    assert on == {
+        "on": True,
+        "state": "on",
+        "why": None,
+        "until": None,
+        "model": "fake-gemma",
+        "requests_today": 0,
+        "requests_limit": 1_000,
+    }
+    off = judge_health(replace(keyed, judge=False), JudgeService(FakeModel()))
+    assert (off["on"], off["state"], off["model"]) == (False, "switched_off", None)
+    assert off["why"] == "TRUSTLAYER_JUDGE switches it off on this service"
+    spent = JudgeService(FakeModel())
+    spent.scheduler.spend_day()
+    quota = judge_health(keyed, spent)
+    assert (quota["on"], quota["state"]) == (False, "quota") and quota["until"].endswith(":00Z")
+    assert quota["why"].startswith("the Gemini API says today's free quota is used up")
+
+
+def test_the_smoke_test_checks_the_judge_without_spending_its_quota(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    smoke = _smoke_script()
+    assert smoke._judge_state_ok({"on": True, "state": "on", "model": "gemma-4-26b-a4b-it"})
+    assert smoke._judge_state_ok({"on": False, "state": "quota", "why": "used up", "model": "g"})
+    for wrong in (None, {"on": False, "state": "quota", "why": ""}, {"on": True, "state": "x"}):
+        assert not smoke._judge_state_ok(wrong)
+    model = FakeModel()
+    port = _free_port()
+    settings = Settings(commit="feedface", scenarios=str(ROOT / "scenarios"), gemini_key="k")
+    app = create_app(settings, judge=JudgeService(model))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert smoke.main(["--url", f"http://127.0.0.1:{port}", "--wait", "10"]) == 0
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+    out = capsys.readouterr().out
+    assert "ok: the Gemma judge is on, with fake-gemma" in out
+    assert "ok: skipped a custom run with the Gemma judge: it would spend the judge's quota" in out
+    assert "ok: the link turns the Gemma judge on for itself, and off again" in out
+    assert model.prompts == [], "the smoke test asked the judge nothing"

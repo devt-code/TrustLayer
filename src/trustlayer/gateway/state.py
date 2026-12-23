@@ -504,6 +504,9 @@ def format_judge(totals: Mapping[str, Any]) -> str:
         f"{int(totals.get('injection', 0))} injection",
         f"{int(totals.get('no_verdict', 0))} without a verdict in time",
     ]
+    off = int(totals.get("off", 0))
+    if off:
+        parts.append(f"{off} while the judge was off")
     sends, waited = int(totals.get("sends", 0)), int(totals.get("sends_waited", 0))
     line = f"{', '.join(parts)}; {waited} of {sends} send{'' if sends == 1 else 's'} waited"
     if waited:

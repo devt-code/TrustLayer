@@ -6,11 +6,17 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { getCatalogue, messageOf, runScenario } from "./api.ts";
 import {
+  GEMMA,
+  classicLayers,
+  judgeLine,
+  judgeSwitch,
   matchingRow,
   scenarioGroups,
   toggled,
   userName,
   type Catalogue,
+  type JudgeState,
+  type JudgeSwitch,
   type LabResult,
   type User,
 } from "./demo.ts";
@@ -92,8 +98,13 @@ export function LabHead({ mode }: { mode: "guided" | "custom" }) {
   );
 }
 
-export function LayerPicker(props: { catalogue: Catalogue; layers: string[]; onChange: (layers: string[]) => void }) {
-  const { catalogue, layers, onChange } = props;
+export function LayerPicker(props: {
+  catalogue: Catalogue;
+  layers: string[];
+  onChange: (layers: string[]) => void;
+  judge?: JudgeSwitch; // how the Gemma switch reads here
+}) {
+  const { catalogue, layers, onChange, judge } = props;
   const row = matchingRow(layers, catalogue.rows);
   return (
     <fieldset className="field">
@@ -112,20 +123,32 @@ export function LayerPicker(props: { catalogue: Catalogue; layers: string[]; onC
         ))}
       </div>
       <div className="switches">
-        {catalogue.layers.map((layer) => (
-          <label key={layer.name} className="switch">
-            <input
-              type="checkbox"
-              checked={layers.includes(layer.name)}
-              onChange={() => onChange(toggled(layers, layer.name, catalogue.layers))}
-            />
-            <span className="switch-track" aria-hidden="true" />
-            <span className="switch-text">
-              <span className="switch-label">{layer.label}</span>
-              <span className="switch-about">{layer.about}</span>
-            </span>
-          </label>
-        ))}
+        {catalogue.layers.map((layer) => {
+          const gemma = layer.name === GEMMA;
+          const off = gemma && judge?.disabled === true;
+          return (
+            <label key={layer.name} className={off ? "switch disabled" : "switch"}>
+              <input
+                type="checkbox"
+                checked={layers.includes(layer.name)}
+                disabled={off}
+                onChange={() => onChange(toggled(layers, layer.name, catalogue.layers))}
+              />
+              <span className="switch-track" aria-hidden="true" />
+              <span className="switch-text">
+                <span className="switch-label">{layer.label}</span>
+                <span className="switch-about">{layer.about}</span>
+                {gemma && judge?.note && <span className="switch-note">{judge.note}</span>}
+                {gemma && judge?.notice && (
+                  <span className="switch-notice">
+                    <Icon name="info" size={12} />
+                    <span>{judge.notice}</span>
+                  </span>
+                )}
+              </span>
+            </label>
+          );
+        })}
       </div>
       <p className="field-note">
         {layers.length === 0
@@ -252,6 +275,7 @@ export function LiveStrip(props: { result: LabResult; description?: string; chil
         )}
       </div>
       <p className="configs-note">{description ?? config.description}</p>
+      {config.judge && <p className="configs-note judge-line">{judgeLine(config.judge)}</p>}
       {children}
     </div>
   );
@@ -287,22 +311,25 @@ export function LiveReplay(props: {
   );
 }
 
-export function LabPage({ route, ready }: { route: Route; ready: boolean }) {
+export function LabPage({ route, ready, judge }: { route: Route; ready: boolean; judge?: JudgeState }) {
   return (
     <div className="lab">
       <LabHead mode="guided" />
-      <WithCatalogue>{(catalogue) => <GuidedLab catalogue={catalogue} route={route} ready={ready} />}</WithCatalogue>
+      <WithCatalogue>
+        {(catalogue) => <GuidedLab catalogue={catalogue} route={route} ready={ready} judge={judge} />}
+      </WithCatalogue>
     </div>
   );
 }
 
-function GuidedLab({ catalogue, route, ready }: { catalogue: Catalogue; route: Route; ready: boolean }) {
+function GuidedLab(props: { catalogue: Catalogue; route: Route; ready: boolean; judge?: JudgeState }) {
+  const { catalogue, route, ready, judge } = props;
   const known = (id: string | undefined) => catalogue.scenarios.some((scenario) => scenario.id === id);
   const [scenario, setScenario] = useState(() =>
     route.scenario && known(route.scenario) ? route.scenario : (catalogue.default ?? catalogue.scenarios[0]?.id ?? ""),
   );
   const [layers, setLayers] = useState<string[]>(
-    () => catalogue.rows.find((row) => row.name === route.row)?.layers ?? catalogue.layers.map((layer) => layer.name),
+    () => catalogue.rows.find((row) => row.name === route.row)?.layers ?? classicLayers(catalogue.layers),
   );
   const [user, setUser] = useState<User>("careful");
   const live = useLiveRun();
@@ -345,7 +372,12 @@ function GuidedLab({ catalogue, route, ready }: { catalogue: Catalogue; route: R
             </div>
           )}
         </div>
-        <LayerPicker catalogue={catalogue} layers={layers} onChange={setLayers} />
+        <LayerPicker
+          catalogue={catalogue}
+          layers={layers}
+          onChange={setLayers}
+          judge={judgeSwitch("guided", catalogue, judge)}
+        />
         <UserPicker catalogue={catalogue} user={user} onChange={setUser} />
         <RunBar label="Run it" busy={live.busy} ready={ready} error={live.error} disabled={!scenario} />
       </form>

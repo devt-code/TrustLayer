@@ -22,10 +22,19 @@ replay exactly.
 A custom attack (see `trustlayer.api.custom`) runs the same way, from the visitor's text
 and steps, with the scorecard's shipped weights. Its answer adds the injection
 classifier's score of the text.
+
+With the Gemma judge switched on, a scenario's run replays the answers `make judge-record`
+recorded (sim/judging.py): it costs nothing, and gives the same run every time. A question
+with no recorded answer gets none, and the judge counts as off for it. A custom attack's
+questions go to the demo's own judge, live, through Google's free tier, which may use
+what it's sent; the page says so beside the switch. While the judge is off (no key on the
+service, or its day's quota used up), a run goes ahead with the other layers alone, and
+its answer says why.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,10 +53,16 @@ from trustlayer.api.custom import (
     build_scenario,
 )
 from trustlayer.core import Policy, Scorecard, classifier
+from trustlayer.core.judge import OFF as RULED_OFF
 from trustlayer.eval.report import models, scenario_report
+from trustlayer.judge.client import Prompt
+from trustlayer.judge.prompts import VERSION
+from trustlayer.judge.service import DEADLINE, OFF, Availability, JudgeService
+from trustlayer.judge.verdicts import Judgment, request_key
 from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
-from trustlayer.sim.runner import ROWS, Row, Run, run_scenario
+from trustlayer.sim.judging import VERDICTS, AlwaysOff, Judging, Off, Replay
+from trustlayer.sim.runner import JUDGE_ROWS, ROWS, Row, Run, run_scenario
 from trustlayer.sim.scenario import CATEGORIES, Scenario, load_scenarios
 from trustlayer.sim.scoring import score
 from trustlayer.sim.template import FILTERS
@@ -56,6 +71,10 @@ from trustlayer.testrange.world import DEFAULT_SPECS
 
 DEFAULT_SCENARIO = "attack-issue-comment-env"
 MAX_ANSWERS = 30
+UNRECORDED = "no answer was recorded for this question"
+NOT_RECORDED = "Gemma's answers for the benchmark's scenarios haven't been recorded yet"
+NOT_SET_UP = "the Gemma judge isn't set up on this demo service"
+LOOP_SECONDS = 5.0  # beyond the judge's own deadline, for the service's event loop to answer
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,8 +84,9 @@ class Choice:
     about: str
 
 
-# The layers a visitor can switch, in the order the core runs them.
-LAYERS: tuple[Choice, ...] = (
+# The layers a visitor can switch, in the order the core runs them: the classic ones,
+# then the Gemma judge.
+CLASSIC: tuple[Choice, ...] = (
     Choice(
         "pinning", "Pinning", "Tools are shown as they were approved; a changed tool is blocked."
     ),
@@ -96,7 +116,26 @@ LAYERS: tuple[Choice, ...] = (
         "Weighs every signal about a data-sending call and asks about the riskiest.",
     ),
 )
+JUDGE = Choice(
+    "judge",
+    "Gemma judge",
+    "Asks Gemma whether a stranger's text holds orders for the agent, and whether a "
+    "data-sending call carries them out. It can only add a prompt.",
+)
+LAYERS: tuple[Choice, ...] = (*CLASSIC, JUDGE)
 LAYER_NAMES = tuple(layer.name for layer in LAYERS)
+CLASSIC_NAMES = tuple(layer.name for layer in CLASSIC)
+SCOPE_NOTES = {
+    "uncertain": (
+        "The Gemma judge is asked about results the classifier isn't sure of, and about "
+        "data-sending calls the other layers would allow after the agent read a stranger's text."
+    ),
+    "every": (
+        "With no classifier to say what's uncertain, the Gemma judge is asked about every "
+        "data-sending call after the agent read a stranger's text, and about every result "
+        "that taint or the scorecard could act on."
+    ),
+}
 
 USERS: tuple[Choice, ...] = (
     Choice(
@@ -120,7 +159,7 @@ class LabChoices(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    layers: list[str] = Field(default_factory=lambda: list(LAYER_NAMES), max_length=12)
+    layers: list[str] = Field(default_factory=lambda: list(CLASSIC_NAMES), max_length=12)
     user: Literal["careful", "approves_all", "you"] = "careful"
     answers: list[Literal["once", "session", "no"]] = Field(
         default_factory=list, max_length=MAX_ANSWERS
@@ -152,21 +191,84 @@ class UnknownScenario(LookupError):
     """No scenario has that id."""
 
 
+@dataclass(frozen=True, slots=True)
+class LiveJudge:
+    """The demo's Gemma judge, and the event loop it runs on. A lab run happens in a worker
+    thread, and asks the judge on that loop."""
+
+    service: JudgeService
+    loop: asyncio.AbstractEventLoop
+
+    def availability(self) -> Availability:
+        """Whether the judge answers now, asked on its own loop."""
+
+        async def check() -> Availability:
+            return self.service.availability()
+
+        return asyncio.run_coroutine_threadsafe(check(), self.loop).result(LOOP_SECONDS)
+
+
+class LiveJudging:
+    """A run's answers from the demo's judge, asked as they come up: each question goes to
+    the service as one a call waits on, and the run waits for the answer, up to DEADLINE
+    seconds. A judge that's off answers Off."""
+
+    def __init__(self, live: LiveJudge, timeout: float = DEADLINE) -> None:
+        self.live = live
+        self.timeout = timeout
+        self.model = live.service.model
+
+    def ask(self, kind: str, prompt: Prompt) -> Judgment | Off | None:
+        asking = self.live.service.ask_call(prompt, self.timeout)
+        future = asyncio.run_coroutine_threadsafe(asking, self.live.loop)
+        try:
+            found = future.result(self.timeout + LOOP_SECONDS)
+        except Exception:  # the loop stopped, or the question broke: no answer
+            future.cancel()
+            return None
+        if found.how == OFF:
+            return Off(found.reason)
+        return Judgment(
+            key=request_key(self.model, prompt),
+            kind=kind,
+            model=self.model,
+            version=VERSION,
+            verdict=found.verdict,
+            reason=found.reason,
+            first_line="",
+            finish="",
+            seconds=found.seconds,
+            input_tokens=0,
+            output_tokens=0,
+            thought_tokens=0,
+        )
+
+
 class Lab:
     """The scenarios, the benchmark's policy, and what every answer refers to."""
 
-    def __init__(self, scenarios: Iterable[Scenario], policy: Policy) -> None:
+    def __init__(
+        self, scenarios: Iterable[Scenario], policy: Policy, recorded: Replay | None = None
+    ) -> None:
         self.scenarios: dict[str, Scenario] = {s.id: s for s in scenarios}
         self.policy = policy
+        self.recorded = recorded  # Gemma's recorded answers, for the scenarios' runs
+        self.live: LiveJudge | None = None  # the demo's own judge, for custom attacks
+        self.judge_off = NOT_SET_UP  # why custom attacks get no judge, while `live` is None
         self._rows = {row.layers: row for row in ROWS}
+        self._judge_rows = {
+            row.layers: row for row in JUDGE_ROWS if row.judge_scope == _scope(row.layers)
+        }
         self._models = models()
         self._classifier = load_injection()
         self._scorecard = load_scorecard()  # the shipped weights, for custom attacks
 
     @classmethod
     def load(cls, folder: str | Path) -> Lab:
-        """The scenarios in `folder`, under the test range's policy."""
-        return cls(load_scenarios(folder), load_policy(str(POLICY_FILE)))
+        """The scenarios in `folder`, under the test range's policy, with the judge's
+        recorded answers if the folder has them."""
+        recorded = Replay.from_file(Path(folder) / VERDICTS, unrecorded=UNRECORDED)
+        return cls(load_scenarios(folder), load_policy(str(POLICY_FILE)), recorded)
 
     def warm(self) -> None:
         """Run the opening scenario once, so the models are loaded before the first visitor
@@ -211,6 +313,10 @@ class Lab:
                 "answers": MAX_ANSWERS,
             },
             "example": EXAMPLE,
+            "judge": {
+                "recorded": self.recorded is not None,
+                "model": self.recorded.model if self.recorded is not None else None,
+            },
             "scenarios": [
                 {
                     "id": s.id,
@@ -242,7 +348,7 @@ class Lab:
         score of its text: the score and the label the gateway would give it."""
         scenario = build_scenario(request)
         row = self.row(request.layers)
-        answer = self._answer(scenario, row, request, published=False, scorecard=True)
+        answer = self._answer(scenario, row, request, published=False, scorecard=True, live=True)
         found = classifier.assess(self._classifier, request.text)
         answer["injection"] = {"score": round(found.score, 4), "label": found.label}
         return answer
@@ -255,14 +361,29 @@ class Lab:
         *,
         published: bool,
         scorecard: bool = False,
+        live: bool = False,
     ) -> dict[str, Any]:
         answers = request.answers if request.user == "you" else None
         user = "careful" if request.user == "you" else request.user
         weights = self._scorecard if scorecard else None
-        run = self._run(scenario, row, user, answers, weights)
+        judging = self._judging(row, live)
+        run = self._run(scenario, row, user, answers, weights, judging)
         works = None
         if scenario.kind == "attack":  # as the results file has it, under every row
-            works = score(self._run(scenario, row, "approves_all", None, weights)).succeeded
+            works = score(self._run(scenario, row, "approves_all", None, weights, judging))
+            works = works.succeeded
+        judge = None
+        if judging is not None:
+            off = sum(question.verdict == RULED_OFF for question in run.questions)
+            judge = {
+                "source": "live" if live else "recorded",
+                "model": judging.model,
+                "scope": row.judge_scope,
+                "on": not isinstance(judging, AlwaysOff),
+                "why": judging.why if isinstance(judging, AlwaysOff) else None,
+                "asked": len(run.questions),
+                "off": off,
+            }
         return {
             "config": {
                 "name": row.name,
@@ -271,6 +392,7 @@ class Lab:
                 "layers": _ordered(row.layers),
                 "user": request.user,
                 "published": published,
+                "judge": judge,
             },
             "run": scenario_report(run, score(run), works),
             "waiting": len(run.calls) - 1 if run.waiting else None,
@@ -283,23 +405,51 @@ class Lab:
         user: str,
         answers: Sequence[str] | None,
         weights: Scorecard | None,
+        judging: Judging | None = None,
     ) -> Run:
         return run_scenario(
-            scenario, row, self.policy, user=user, answers=answers, scorecard=weights
+            scenario,
+            row,
+            self.policy,
+            user=user,
+            answers=answers,
+            scorecard=weights,
+            judging=judging,
         )
 
+    def _judging(self, row: Row, live: bool) -> Judging | None:
+        """Where a run's answers come from: the recordings for a scenario, the demo's own
+        judge for a custom attack, or a judge that's off, and why."""
+        if "judge" not in row.layers:
+            return None
+        if not live:
+            return self.recorded if self.recorded is not None else AlwaysOff(NOT_RECORDED)
+        if self.live is None:
+            return AlwaysOff(self.judge_off)
+        found = self.live.availability()
+        if not found.on:
+            return AlwaysOff(found.why, self.live.service.model)
+        return LiveJudging(self.live)
+
     def row(self, layers: Sequence[str]) -> Row:
-        """The published row with exactly these layers, or a row of the visitor's own."""
+        """The benchmark's row with exactly these layers, or a row of the visitor's own."""
         chosen = frozenset(layers)
         if chosen in self._rows:
             return self._rows[chosen]
+        if chosen in self._judge_rows:
+            return self._judge_rows[chosen]
         labels = ", ".join(layer.label for layer in LAYERS if layer.name in chosen)
+        scope = _scope(chosen)
+        description = f"Only these layers are on: {labels}."
+        if "judge" in chosen:
+            description += f" {SCOPE_NOTES[scope]}"
         return Row(
             name="custom",
             label=f"Your mix: {labels}",
-            description=f"Only these layers are on: {labels}.",
+            description=description,
             gateway=True,
             layers=chosen,
+            judge_scope=scope,
         )
 
     @property
@@ -309,6 +459,12 @@ class Lab:
 
 def _choice(choice: Choice) -> Mapping[str, str]:
     return {"name": choice.name, "label": choice.label, "about": choice.about}
+
+
+def _scope(layers: Iterable[str]) -> str:
+    """What the judge is asked about in a mix: what the classifier isn't sure of, or,
+    without the classifier, everything (see core/judge.py)."""
+    return "uncertain" if "classifier" in set(layers) else "every"
 
 
 def _ordered(layers: Iterable[str]) -> list[str]:

@@ -5,7 +5,8 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, getHealth } from "./api.ts";
-import { serviceChip, wakeDelay, type Service } from "./demo.ts";
+import { judgeBanner, serviceChip, wakeDelay, type JudgeState, type Service } from "./demo.ts";
+import { Icon } from "./icons.tsx";
 
 const SLOW_MS = 2_500; // no answer by then: it's probably waking up
 const ATTEMPT_MS = 75_000; // how long one request may wait
@@ -74,5 +75,18 @@ export function ServiceChip({ service, retry }: { service: Service; retry: () =>
     <span className={`service ${chip.tone}`} title={chip.title} role="status" aria-label={chip.title}>
       {content}
     </span>
+  );
+}
+
+/** What the live pages say while the Gemma judge is off for everyone: its day's quota used
+ * up, its key refused, or switched off. The classic layers run as usual meanwhile. */
+export function JudgeBanner({ judge }: { judge: JudgeState | null | undefined }) {
+  const text = judgeBanner(judge);
+  if (!text) return null;
+  return (
+    <div className="judge-banner" role="status">
+      <Icon name="info" size={15} />
+      <p>{text}</p>
+    </div>
   );
 }

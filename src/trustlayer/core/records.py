@@ -3,8 +3,9 @@
 Every decision gets a record: the call, what was decided and why, and the call's arguments
 with every secret masked (a short preview and a hash, never the value). So does every
 answer the user gives to a prompt, every call held until the user answers, every check of
-a tool list, and every answer the Gemma judge gives, or doesn't give in time. When the
-gateway closes a session, an end record closes its chain.
+a tool list, every answer the Gemma judge gives, or doesn't give in time, and every time
+the judge is turned on or off for a session. When the gateway closes a session, an end
+record closes its chain.
 
 Each record holds the digest of the record before it, and its own digest covers everything
 in it, that link included. Change any field of any record and its digest stops matching.
@@ -37,7 +38,7 @@ MAX_TEXT = 4096  # characters kept per argument or reason
 @dataclass(frozen=True, slots=True)
 class Record:
     seq: int  # 0 for the first record of a log, then 1, 2, ...
-    kind: str  # decision, answer, held, verdict, tools, reset or end
+    kind: str  # decision, answer, held, verdict, judge, tools, reset or end
     session_id: str
     call_id: str
     tool: str
@@ -139,6 +140,25 @@ def log_verdict(
         outcome=outcome,
         reasons=_reasons((reason,), canaries) if reason else (),
         arguments=tuple(_clip(redact(detail, canaries)) for detail in details),
+    )
+
+
+def log_judge(
+    previous: Record | None, session_id: str, *, on: bool, note: str, at: float
+) -> Record:
+    """The record of the Gemma judge being turned on or off for a session, from its next
+    call on, as a visitor does for their link in the demo. `note` says who turned it."""
+    reason = Reason("judge", "judge.switch", note) if note else None
+    return _seal(
+        previous,
+        kind="judge",
+        session_id=session_id,
+        call_id="",
+        tool="",
+        at=at,
+        outcome="on" if on else "off",
+        reasons=_reasons((reason,), ()) if reason else (),
+        arguments=(),
     )
 
 

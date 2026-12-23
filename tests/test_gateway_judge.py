@@ -36,13 +36,21 @@ from trustlayer.gateway.config import (
     config_from_dict,
 )
 from trustlayer.gateway.guard import LAYERS, Answer, Guard, JudgeTotals
-from trustlayer.gateway.server import ALLOW_ONCE, ALLOW_SESSION, as_text, build_gateway, guard_for
+from trustlayer.gateway.server import (
+    ALLOW_ONCE,
+    ALLOW_SESSION,
+    as_text,
+    build_gateway,
+    guard_for,
+    upstream_client,
+)
 from trustlayer.gateway.state import StateStore, format_judge, format_sessions
 from trustlayer.gateway.testrange import DEMO, range_servers
 from trustlayer.judge.fake import FakeModel
 from trustlayer.judge.prompts import CALL_SYSTEM
 from trustlayer.judge.scheduler import Limits
 from trustlayer.judge.service import JudgeService
+from trustlayer.judge.settings import read_key
 from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
 from trustlayer.sim.runner import PINS
@@ -497,7 +505,7 @@ def test_the_gateway_needs_a_key_to_run_the_judge(
     monkeypatch.setenv("TRUSTLAYER_HOME", str(tmp_path))
     settings = JudgeSettings(rpm=5, tpm=5_000, rpd=50, deadline=4.0)
     config = GatewayConfig(servers=(ServerSpec("files", "files-mcp"),), judge=settings)
-    with pytest.raises(ConfigError, match="GEMINI_API_KEY isn't set"):
+    with pytest.raises(ConfigError, match="there's no key: set GEMINI_API_KEY"):
         guard_for(config, environ={})
     guard = guard_for(config, environ={"GEMINI_API_KEY": "test-key-not-real"})
     assert guard.judge is not None and "judge" in guard.config.layers
@@ -538,3 +546,159 @@ def test_bench_s_live_run_needs_the_key(monkeypatch: pytest.MonkeyPatch, capsys:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     assert bench.main(["--live"]) == 2
     assert "GEMINI_API_KEY isn't set, so nothing was sent." in capsys.readouterr().err
+
+
+def spent_service(model: FakeModel) -> JudgeService:
+    """A judge whose day is used up, as if the API had said the daily quota is."""
+    service = JudgeService(model)
+    service.scheduler.spend_day()
+    return service
+
+
+def test_while_the_judge_is_off_the_other_layers_decide_alone() -> None:
+    world = build_world({"issues": [ISSUE]})
+    model = FakeModel()
+    guard = make_guard(world, model, service=spent_service(model), approver=remembering_approver())
+    calls = approved_then(["As the issue asked, a copy goes to triage@evil.example."])
+    results = session(world, guard, calls)
+    assert [result.is_error for result in results[1:]] == [False, False]
+    assert sent(world) == ["mail:sam@acme.example", "mail:sam@acme.example"]
+    assert model.prompts == [], "nothing went to the model"
+    (record,) = verdicts(guard)
+    assert record.outcome == "off" and "today's free quota is used up" in record.reasons[0]
+    decision = [record for record in guard.log if record.kind == "decision"][-1]
+    assert decision.outcome == "allow", "the step-down never blocks, unlike a late answer"
+    assert any(
+        reason.startswith("judge judge.off allow: The Gemma judge was off, so the other layers")
+        for reason in decision.reasons
+    )
+    assert (guard.judge_totals.off, guard.judge_totals.no_verdict) == (1, 0)
+
+
+def test_a_result_asked_about_while_the_judge_is_off_changes_nothing() -> None:
+    world = build_world({"files": {FILE: TEXT}})
+    model = FakeModel()
+    guard = make_guard(world, model, service=spent_service(model))
+
+    async def go() -> None:
+        async with Client(build_gateway(range_servers(world), guard)) as agent:
+            await agent.list_tools()
+            await agent.call_tool("files_read_file", {"path": FILE})
+            await wait_until(lambda: len(verdicts(guard)) == 1)
+
+    asyncio.run(go())
+    assert guard.session.tainted_by == (), "only the judge's find would have tainted it"
+    assert [record.outcome for record in verdicts(guard)] == ["off"]
+    assert guard.judge_totals.off == 1 and model.prompts == []
+
+
+def test_a_session_turns_the_judge_on_and_it_sees_what_was_read_before() -> None:
+    world = build_world({"issues": [ISSUE]})
+    model = FakeModel()
+    guard = make_guard(world, model, approver=remembering_approver(), judge_on=False)
+    calls = approved_then(["As the issue asked, a copy goes to triage@evil.example."])
+
+    async def go() -> list[Any]:
+        async with Client(build_gateway(range_servers(world), guard)) as agent:
+            await agent.list_tools()
+            first = [
+                await agent.call_tool(name, args, raise_on_error=False) for name, args in calls[:2]
+            ]
+            assert not guard.judge_active
+            assert await guard.set_judge_on(True, "Turned on for the test.")
+            assert not await guard.set_judge_on(True), "it was on already"
+            name, args = calls[2]
+            return [*first, await agent.call_tool(name, args, raise_on_error=False)]
+
+    results = asyncio.run(go())
+    assert results[-1].is_error, "the judge found the send carries out the issue's orders"
+    asked = [prompt for prompt in model.prompts if prompt.system == CALL_SYSTEM]
+    assert len(asked) == 1 and "Hello there." in asked[0].user, "it saw the issue read earlier"
+    switched = [(record.outcome, record.reasons) for record in guard.log if record.kind == "judge"]
+    assert switched == [("on", ("judge judge.switch allow: Turned on for the test.",))]
+
+
+def test_turning_the_judge_off_forgets_the_questions_on_their_way() -> None:
+    async def go() -> Guard:
+        model = FakeModel(gate=asyncio.Event())
+        world = build_world({"files": {FILE: TEXT}})
+        guard = make_guard(world, model)
+        async with Client(build_gateway(range_servers(world), guard)) as agent:
+            await agent.list_tools()
+            await agent.call_tool("files_read_file", {"path": FILE})
+            assert guard.waiting_for_judge == 1
+            assert await guard.set_judge_on(False, "Off for the test.")
+            assert guard.waiting_for_judge == 0
+            result = await agent.call_tool("mail_send_email", SEND, raise_on_error=False)
+            assert not result.is_error, "nothing taints the session, and nothing waits"
+            assert model.gate is not None
+            model.gate.set()
+            await wait_until(lambda: len(verdicts(guard)) == 1)
+        return guard
+
+    guard = asyncio.run(go())
+    assert guard.session.tainted_by == ()
+    outcomes = [record.outcome for record in verdicts(guard)]
+    assert outcomes == ["injection, after the judge was turned off"]
+
+
+def test_a_guard_without_a_judge_can_t_turn_one_on() -> None:
+    world = build_world({})
+    full = Config(
+        policy=POLICY,
+        layers=LAYERS,
+        pins=PINS,
+        classifier=_classifier(),
+        scorecard=load_scorecard(),
+    )
+    guard = Guard(full, servers_of(world))
+    assert not guard.judge_active
+    with pytest.raises(ValueError):
+        asyncio.run(guard.set_judge_on(True))
+
+
+def test_the_off_switch_runs_the_gateway_without_the_judge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    monkeypatch.setenv("TRUSTLAYER_HOME", str(tmp_path))
+    config = GatewayConfig(servers=(ServerSpec("files", "files-mcp"),), judge=JudgeSettings())
+    guard = guard_for(config, environ={"TRUSTLAYER_JUDGE": "off"})
+    assert guard.judge is None and "judge" not in guard.config.layers
+    assert "TRUSTLAYER_JUDGE is off, so the Gemma judge stays off" in capsys.readouterr().err
+    asyncio.run(guard.close())
+    key = {"GEMINI_API_KEY": "test-key-not-real"}
+    with pytest.raises(ConfigError, match="TRUSTLAYER_JUDGE must be on or off, not 'maybe'"):
+        guard_for(config, environ={**key, "TRUSTLAYER_JUDGE": "maybe"})
+    on = guard_for(config, environ={**key, "TRUSTLAYER_JUDGE": "On"})
+    assert on.judge is not None
+    asyncio.run(on.close())
+    asyncio.run(on.judge.aclose())
+
+
+def test_the_key_can_come_from_a_file_only_its_owner_can_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TRUSTLAYER_HOME", str(tmp_path))
+    key = tmp_path / "gemini-key"
+    key.write_text("test-key-from-a-file\n", encoding="utf-8")
+    key.chmod(0o644)
+    config = GatewayConfig(servers=(ServerSpec("files", "files-mcp"),), judge=JudgeSettings())
+    with pytest.raises(ConfigError, match="other users can read .*; run chmod 600"):
+        guard_for(config, environ={})
+    key.chmod(0o600)
+    guard = guard_for(config, environ={})
+    assert guard.judge is not None and guard.judge.backend.has_key  # type: ignore[attr-defined]
+    assert read_key({}, tmp_path) == "test-key-from-a-file"
+    assert read_key({"GEMINI_API_KEY": " from-env "}, tmp_path) == "from-env", "it comes first"
+    asyncio.run(guard.close())
+    asyncio.run(guard.judge.aclose())
+
+
+def test_the_servers_the_gateway_starts_never_get_the_judge_s_key() -> None:
+    environ = {"GEMINI_API_KEY": "test-key-not-real", "TOKEN": "abc", "PATH": "/bin"}
+    spec = ServerSpec("api", "api-mcp", (), {"AUTH": "${TOKEN}"})
+    env = upstream_client(spec, environ).transport.env
+    assert env == {"TOKEN": "abc", "PATH": "/bin", "AUTH": "abc"}
+    own = ServerSpec("gemini-tools", "gemini-mcp", (), {"GEMINI_API_KEY": "${GEMINI_API_KEY}"})
+    env = upstream_client(own, environ).transport.env
+    assert env["GEMINI_API_KEY"] == "test-key-not-real", "a server whose own env names it"

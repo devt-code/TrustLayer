@@ -31,6 +31,7 @@ from trustlayer import __version__
 from trustlayer.api import Settings, create_app, default_port, mask_path
 from trustlayer.api.app import DAILY_BYTES, MAX_BODY, SITE, SITE_ORIGIN
 from trustlayer.api.lab import Lab
+from trustlayer.api.limits import Limiter
 from trustlayer.api.links import Links
 from trustlayer.cli import main
 from trustlayer.judge.fake import FakeModel
@@ -332,6 +333,9 @@ def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_comm
         assert "ok: it offers 65 scenarios and 7 layers, the Gemma judge last" in out
         assert "ok: with the Gemma judge off, the example with it switched on runs on" in out
         assert "ok: the link can't turn on a judge the service doesn't have" in out
+        assert "ok: the sse stream check sends every event, marked for proxies" in out
+        assert "ok: the ndjson stream check sends every event" in out
+        assert "sent 1.5 s apart: as they were sent (uncompressed" in out
         assert "ok: the real link with one character changed gets a 404" in out
         assert "Server time per answer (median): /healthz " in out
         assert ", a tool call through a link " in out
@@ -688,3 +692,50 @@ def test_the_smoke_test_checks_the_judge_without_spending_its_quota(
     assert "ok: skipped a custom run with the Gemma judge: it would spend the judge's quota" in out
     assert "ok: the link turns the Gemma judge on for itself, and off again" in out
     assert model.prompts == [], "the smoke test asked the judge nothing"
+
+
+# The stream check
+
+
+def stream_of(http: TestClient, query: str) -> tuple[Any, list[str]]:
+    with http.stream(
+        "GET", f"/api/stream/check?{query}", headers={"Accept-Encoding": "gzip"}
+    ) as answer:
+        return answer, list(answer.iter_lines())
+
+
+def test_the_stream_check_sends_its_events_apart_uncompressed_in_either_format() -> None:
+    with client() as http:
+        sse, sse_lines = stream_of(http, "ticks=3&gap=0.1")
+        nd, nd_lines = stream_of(http, "format=ndjson&ticks=2&gap=0.1")
+    assert sse.status_code == 200 and sse.headers["content-type"].startswith("text/event-stream")
+    assert sse.headers["cache-control"] == "no-cache, no-transform"
+    assert sse.headers["x-accel-buffering"] == "no" and "content-encoding" not in sse.headers
+    events = [line for line in sse_lines if line.startswith("event: ")]
+    data = [json.loads(line[6:]) for line in sse_lines if line.startswith("data: ")]
+    assert events == ["event: tick"] * 3 + ["event: done"]
+    assert [item.get("tick") for item in data] == [1, 2, 3, None]
+    assert data[1]["sent_ms"] >= 90 and data[2]["sent_ms"] >= data[1]["sent_ms"] + 90
+    assert nd.headers["content-type"] == "application/x-ndjson"
+    assert "content-encoding" not in nd.headers, "the service's gzip leaves streams alone"
+    lines = [json.loads(line) for line in nd_lines if line]
+    assert [line["event"] for line in lines] == ["tick", "tick", "done"]
+
+
+def test_the_stream_check_has_bounds_and_a_limit() -> None:
+    app = create_app(
+        Settings(link_secret=SECRET),
+        clock=Clock(),
+        lab=LAB,
+        stream_limiter=Limiter(1, 1e-6, everyone=(9, 9.0)),
+    )
+    with TestClient(app) as http:
+        wrong = [
+            http.get(f"/api/stream/check?{query}").status_code
+            for query in ("ticks=0", "ticks=11", "gap=0.05", "gap=1.5", "format=xml")
+        ]
+        first = http.get("/api/stream/check?ticks=1&gap=0.1")
+        second = http.get("/api/stream/check?ticks=1&gap=0.1")
+    assert wrong == [422] * 5
+    assert first.status_code == 200 and second.status_code == 429
+    assert "Retry-After" in second.headers

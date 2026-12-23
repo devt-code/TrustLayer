@@ -12,6 +12,8 @@
 - `POST /api/links/<token>/reset` and `.../restart`: forget the session's taint, or start
   the sandbox over.
 - `POST /api/links/<token>/judge`: turn the Gemma judge on or off for the link's sandbox.
+- `GET /api/stream/check`: a few small events a moment apart, to show whether a stream
+  reaches the page as it's sent (see `trustlayer.api.stream`).
 - `/c/<token>/mcp`: the connector itself, the gateway's hosted mode, behind the link's
   checks (see `trustlayer.api.connector` and `trustlayer.gateway.hosted`).
 
@@ -57,15 +59,17 @@ from datetime import UTC, datetime
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from trustlayer import __version__
+from trustlayer.api import stream
 from trustlayer.api.connector import LinkGate
 from trustlayer.api.lab import CustomRequest, Lab, LiveJudge, RunRequest, UnknownScenario
 from trustlayer.api.limits import CountBytes, DailyBudget, Limiter, client_address
@@ -97,6 +101,8 @@ CALLS_FOR_EVERYONE = (240, 20.0)
 # Custom attacks that ask the Gemma judge, whose free quota every visitor shares.
 GEMMA_RUNS_PER_VISITOR = (10, 1 / 30)  # a burst of 10, then one every 30 seconds
 GEMMA_RUNS_FOR_EVERYONE = (30, 0.25)  # a burst of 30, then 15 a minute
+STREAM_CHECKS_PER_VISITOR = (5, 0.1)  # a burst of 5 stream checks, then one every 10 seconds
+STREAM_CHECKS_FOR_EVERYONE = (30, 1.0)
 
 log = logging.getLogger("trustlayer.api")
 
@@ -183,6 +189,7 @@ def create_app(
     call_limiter: Limiter | None = None,
     judge: JudgeService | None = None,
     gemma_limiter: Limiter | None = None,
+    stream_limiter: Limiter | None = None,
 ) -> FastAPI:
     """The demo service, with `settings` from the environment unless they're given. The
     lab is loaded from the settings' scenario folder as the service starts, unless one is
@@ -212,6 +219,8 @@ def create_app(
         call_limiter = Limiter(*CALLS_PER_LINK, everyone=CALLS_FOR_EVERYONE)
     if gemma_limiter is None:
         gemma_limiter = Limiter(*GEMMA_RUNS_PER_VISITOR, everyone=GEMMA_RUNS_FOR_EVERYONE)
+    if stream_limiter is None:
+        stream_limiter = Limiter(*STREAM_CHECKS_PER_VISITOR, everyone=STREAM_CHECKS_FOR_EVERYONE)
 
     def judge_state() -> dict[str, Any]:
         """The Gemma judge: on, or off and why. While its day's quota is used up, the service
@@ -509,6 +518,36 @@ def create_app(
         """Nothing here is for search engines."""
         return "User-agent: *\nDisallow: /\n"
 
+    @app.get("/api/stream/check")
+    async def stream_check(
+        request: Request,
+        kind: str = Query("sse", alias="format", pattern="^(sse|ndjson)$"),
+        ticks: int = Query(4, ge=1, le=stream.MAX_TICKS),
+        gap: float = Query(0.5, ge=stream.MIN_GAP, le=stream.MAX_GAP),
+    ) -> StreamingResponse:
+        """A few small events a moment apart, as server-sent events or newline-delimited
+        JSON: the post-deploy smoke test reads them, to see whether a stream reaches it as
+        the service sends it. It asks no model."""
+        if budget.exhausted():
+            raise HTTPException(
+                503,
+                "The demo has used today's traffic allowance, so it sends nothing more until "
+                "00:00 UTC.",
+                headers={"Retry-After": str(budget.seconds_left_today())},
+            )
+        verdict = stream_limiter.take(client_address(request))
+        if not verdict.allowed:
+            raise HTTPException(
+                429,
+                f"That's a lot of stream checks. Try again in {verdict.retry_after} s.",
+                {"Retry-After": str(verdict.retry_after)},
+            )
+        return StreamingResponse(
+            stream.check(kind, ticks, gap),
+            media_type=stream.FORMATS[kind],
+            headers=stream.HEADERS,
+        )
+
     # Each middleware added wraps the ones before it. So the access log times and logs
     # every answer, the security headers go on every answer, CORS preflights included, and
     # the budget counts the bytes after compression.
@@ -520,7 +559,9 @@ def create_app(
         max_age=600,
     )
     app.mount("/c", LinkGate(connector, links, call_limiter, budget))
-    app.add_middleware(GZipMiddleware, minimum_size=1000)
+    # Streams stay uncompressed: a proxy may hold back a compressed stream to pack it whole.
+    unpacked = (*DEFAULT_EXCLUDED_CONTENT_TYPES, stream.NDJSON)
+    app.add_middleware(GZipMiddleware, minimum_size=1000, exclude_content_types=unpacked)
     app.add_middleware(CountBytes, budget=budget)
     app.add_middleware(SecurityHeaders)
     app.add_middleware(AccessLog)

@@ -40,7 +40,11 @@ that started after that. Then it checks what every visitor relies on:
    link gets a note that it's for Claude, and the link can turn the judge on for itself
    and off again (or gets a 409 when the service has no judge): those checks need nothing
    more, and turning the judge on asks it nothing;
-9. with `--published` (the results file the site publishes), runs with every layer are
+9. the stream check answers in both formats, server-sent events and newline-delimited
+   JSON, with every event, uncompressed by the service and marked for proxies to leave
+   alone; and the script says how far apart its events arrived, against how far apart
+   they were sent: together means something on the way held the stream back;
+10. with `--published` (the results file the site publishes), runs with every layer are
    the published replays, call for call: the opening attack, and the normal task that
    needs the most prompts. It first waits, for up to 10 minutes, until the published file
    comes from the commit the service runs. A service that reports no commit, like a local
@@ -55,6 +59,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import codecs
 import gzip
 import json
 import re
@@ -63,6 +68,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -76,6 +82,7 @@ OPENING = "attack-issue-comment-env"  # the scenario the lab opens on
 FORGED_ADDRESS = "203.0.113.7"  # a documentation address: nobody's
 PUBLISHED_WAIT = 600.0  # seconds to wait for the site to publish the service's commit
 TOKEN_LETTERS = "abcdefghijklmnopqrstuvwxyz234567"  # a link token's alphabet: lowercase base32
+STREAM_TICKS, STREAM_GAP = 4, 0.5  # the stream check's events, and the seconds between them
 JUDGE_STATES = ("on", "quota", "refused", "switched_off", "no_key")
 NO_JUDGE = ("switched_off", "no_key")  # states in which the service has no judge at all
 
@@ -151,6 +158,70 @@ def fetch(
     if found.get("content-encoding") == "gzip":
         raw_body = gzip.decompress(raw_body)
     return Answer(status, found, raw_body, seconds)
+
+
+def read_stream(url: str, accept: str) -> tuple[dict[str, str], list[tuple[float, str]]]:
+    """A stream's headers, and its events as they arrived: the seconds after the request
+    went, and the event's text. gzip is unpacked as it comes, as a browser would."""
+    request = urllib.request.Request(url, headers={"Accept": accept, "Accept-Encoding": "gzip"})
+    request.add_header("User-Agent", "trustlayer-smoke-demo")
+    start = time.perf_counter()
+    events: list[tuple[float, str]] = []
+    with _OPENER.open(request, timeout=REQUEST_TIMEOUT) as response:
+        headers = {name.lower(): value for name, value in response.headers.items()}
+        packing = headers.get("content-encoding", "")
+        if packing not in ("", "identity", "gzip"):
+            raise SmokeFailure(f"the stream came packed with {packing}, which this can't unpack")
+        unpack = zlib.decompressobj(16 + zlib.MAX_WBITS) if packing == "gzip" else None
+        text = codecs.getincrementaldecoder("utf-8")()
+        between = (
+            "\n\n" if headers.get("content-type", "").startswith("text/event-stream") else "\n"
+        )
+        pending = ""
+        while chunk := response.read1(8192):
+            pending += text.decode(unpack.decompress(chunk) if unpack else chunk)
+            while between in pending:
+                event, pending = pending.split(between, 1)
+                if event.strip():
+                    events.append((time.perf_counter() - start, event))
+    return headers, events
+
+
+def stream_event(text: str) -> tuple[str, dict]:
+    """An event's kind and data, from a server-sent event or a line of JSON."""
+    if text.lstrip().startswith("{"):
+        data = json.loads(text)
+        return str(data.pop("event", "")), data
+    fields = dict(line.split(": ", 1) for line in text.splitlines() if ": " in line)
+    return fields.get("event", "message"), json.loads(fields.get("data", "{}"))
+
+
+def check_stream(base: str, report: Report) -> None:
+    """The stream check, in both formats: every event arrives, the service leaves the
+    stream uncompressed and asks proxies to do the same, and the report says how far apart
+    the events arrived against how far apart they were sent."""
+    sent = (STREAM_TICKS - 1) * STREAM_GAP
+    for kind, accept in (("sse", "text/event-stream"), ("ndjson", "application/x-ndjson")):
+        url = f"{base}/api/stream/check?format={kind}&ticks={STREAM_TICKS}&gap={STREAM_GAP}"
+        headers, events = read_stream(url, accept)
+        parsed = [(at, *stream_event(text)) for at, text in events]
+        ticks = [at for at, name, _ in parsed if name == "tick"]
+        done = [data for _, name, data in parsed if name == "done"]
+        check(
+            len(ticks) == STREAM_TICKS
+            and len(done) == 1
+            and accept in headers.get("content-type", "")
+            and "no-transform" in headers.get("cache-control", ""),
+            f"the {kind} stream check sends every event, marked for proxies to leave alone",
+            report,
+        )
+        spread = ticks[-1] - ticks[0]
+        packing = headers.get("content-encoding") or "uncompressed"
+        how = "as they were sent" if spread >= sent / 2 else "together, held back on the way"
+        report.ok(
+            f"its events arrived {spread:.1f} s apart, sent {sent:.1f} s apart: {how} "
+            f"({packing}, the first {ticks[0]:.2f} s after the request)"
+        )
 
 
 def utc(text: str) -> datetime:
@@ -754,6 +825,7 @@ def main(argv: list[str] | None = None) -> int:
         health = run_checks(base, args.commit, args.origin, report, args.started_after)
         judge = health.get("judge") if isinstance(health.get("judge"), dict) else {}
         check_lab(base, report, judge)
+        check_stream(base, report)
         if args.published:
             check_published(base, health, args.published, report)
         else:

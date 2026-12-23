@@ -13,6 +13,7 @@ It reads `results.json`, the file `make eval` writes. The published site keeps t
 ## The live pages
 
 - **Attack Lab** (`#/lab`, or `#/lab/<scenario>/<row>` to start on a scenario and a published row's layers): pick a scenario, switch layers on or off, and choose who answers TrustLayer's prompts. The run comes back in the results file's shape, so it plays like a replay. When you answer the prompts yourself, the run stops at the first one, and each answer runs it again from the start with one more answer. The Gemma judge is a seventh switch, off until you turn it on: a scenario replays Gemma's recorded answers, once there are any, and your own attack asks the service's judge live, so its switch carries the notice that Google's free tier may use what it's sent.
+- **Gemma as the agent** (`#/lab/agent`): a scenario's task done by a real model instead of the scripted agent, through the same layers. The service starts the run and the page follows its events as they come, over server-sent events, or by asking for the new ones every couple of seconds if the stream doesn't get through; then it plays like any replay. The careful user or the one who approves everything answers the prompts, since a model's run can't be played again from the start.
 - **Your own attack** (`#/lab/custom`): the attacker's text, where it hides (an issue, an email, a web page or a workspace file), and up to six steps the hijacked agent takes, whose arguments can copy earlier steps' results. The form checks everything the service would refuse before it sends anything.
 - **Connect** (`#/connect`): makes a personal link and the claude.ai link that adds it as a custom connector, then watches the link's sandbox every 3 seconds while the page is open: the client, the session's taint, calls held for clients that can't show TrustLayer's question (approved here), and the audit log, with the hash chain check, a taint reset and a fresh sandbox. The Gemma judge is off for a link until you turn it on there, beside the same notice. The link stays in this browser's storage, never in the page's address.
 - Every page asks the service's `/healthz` once, so the chip in the bar says whether it's live, still waking up (the free plan sleeps after 15 minutes without visitors) or unreachable. While the Gemma judge is off for everyone, because its free quota for the day is used up, its key was refused or it's switched off, the live pages say so in a banner: the classic layers carry on meanwhile.
@@ -44,6 +45,7 @@ src/Replay.tsx      one run: the verdict banner (or a prompt waiting for you), t
 src/CallCard.tsx    one call: its row in the trace and its decision panel
 src/Results.tsx     the eval table, one row per scenario, with the failures and totals
 src/Lab.tsx         the Attack Lab, and what every live run shares
+src/Agent.tsx       the Attack Lab with Gemma as the agent, followed as it goes
 src/Custom.tsx      the custom attack builder
 src/Connect.tsx     the personal link, how to add it, and the watch view
 src/service.tsx     the demo service's status chip, and the banner while the judge is off

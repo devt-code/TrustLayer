@@ -20,6 +20,11 @@ The guard asks two kinds of question (trustlayer.judge.prompts):
 - an answer without a verdict, a dropped question and a request that failed all come back
   without a verdict, which the guard treats as a check that failed (P7).
 
+The Lab's real-agent mode asks the same model through `converse`: one turn of a
+conversation with tools, within the same limits, as a background request, so the share
+kept for the judge's exit questions stays theirs. It's off whenever background questions
+are.
+
 The judge is off, and says why (`availability`), once the day's requests are used up (by
 the scheduler's count, or because the API says the daily quota is), until midnight
 Pacific time; or for REFUSED_PAUSE after the API refused the key, a project or the model,
@@ -48,7 +53,16 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
-from trustlayer.judge.client import Backend, ModelError, Prompt, RateLimited, Refused
+from trustlayer.judge.client import (
+    Backend,
+    Function,
+    ModelError,
+    Prompt,
+    RateLimited,
+    Refused,
+    Turn,
+    Unavailable,
+)
 from trustlayer.judge.prompts import VERSION, results_prompt
 from trustlayer.judge.scheduler import (
     BACKGROUND,
@@ -71,6 +85,7 @@ REQUEST_SECONDS = 30.0  # the longest a background request may take, retries inc
 PAUSE = 10.0  # seconds to pause after a 429 that didn't say how long
 CACHE_SIZE = 4_096  # answers kept
 REFUSED_PAUSE = 600.0  # seconds the judge stays off after the API refused its key
+AGENT_TOKENS = 1_024  # the most one of the agent's turns may write
 # Refusals about the key, the project or the model, not about one request: asking again
 # soon won't help, so the judge goes off for a while. A 400 FAILED_PRECONDITION means the
 # free tier isn't offered where the request came from.
@@ -97,6 +112,10 @@ class Judged:
     reason: str = ""
     how: str = ASKED
     seconds: float = 0.0
+
+
+class JudgeOff(ModelError):
+    """The model is off for this request, and nothing was sent. The message says why."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,6 +293,53 @@ class JudgeService:
         except TimeoutError:
             return Judged(None, f"no answer within {timeout:g} seconds", LATE, timeout)
 
+    async def converse(
+        self,
+        system: str,
+        contents: list[dict[str, Any]],
+        functions: list[Function],
+        *,
+        timeout: float,
+        max_tokens: int = AGENT_TOKENS,
+    ) -> Turn:
+        """One turn of a conversation with tools, for the Lab's real-agent mode, within the
+        judge's limits as a background request, waited for at most `timeout` seconds,
+        rate-limit waits included. Raises JudgeOff while background requests are off, and
+        a ModelError when the turn fails."""
+        off = self.availability(BACKGROUND)
+        if not off.on:
+            raise JudgeOff(off.why)
+        converse = getattr(self.backend, "converse", None)
+        if converse is None:
+            raise JudgeOff(f"{self.model} can't hold a conversation with tools here")
+        deadline = self.timer() + timeout
+        declared = [
+            [function.name, function.description, function.parameters] for function in functions
+        ]
+        text = system + json.dumps([contents, declared], default=str)
+        tokens = len(text) // 4 + max_tokens
+        while (wait := self.scheduler.wait(tokens, BACKGROUND)) > 0:
+            if wait == math.inf:
+                raise JudgeOff(self.availability(BACKGROUND).why)
+            if self.timer() + wait >= deadline:
+                raise Unavailable(f"the rate limits would hold the agent's turn for {wait:.0f} s")
+            await asyncio.sleep(wait)
+        grant = self.scheduler.take(tokens)
+        try:
+            async with asyncio.timeout(max(0.1, deadline - self.timer())):
+                turn: Turn = await converse(system, contents, functions, max_tokens=max_tokens)
+        except TimeoutError:
+            raise Unavailable(f"{self.model} didn't answer within {timeout:g} seconds") from None
+        except (RateLimited, Refused) as exc:
+            if self._noted(exc):
+                self.availability()  # the log says it's off
+            raise
+        used = turn.input_tokens + turn.output_tokens + turn.thought_tokens
+        self.scheduler.settle(grant, used or tokens)
+        self.counts["agent_turns"] += 1
+        self.counts["tokens"] += used or tokens
+        return turn
+
     def status(self) -> dict[str, Any]:
         """What the judge has done so far, for health checks and the bench."""
         return {
@@ -396,23 +462,10 @@ class JudgeService:
             for item in group:
                 self._resolve(item, self._judged(item, None, "the gateway stopped", DROPPED))
             raise
-        except RateLimited as exc:
-            if exc.daily:
-                self.scheduler.spend_day()
+        except (RateLimited, Refused) as exc:
+            if self._noted(exc):
                 self._turn_off(group)
-            else:
-                self.scheduler.pause(exc.retry_after or PAUSE)
-                self._fail(group, exc)
-        except Refused as exc:
-            self.problem = str(exc)
-            if exc.status in REFUSALS_THAT_STOP or exc.reason == "FAILED_PRECONDITION":
-                self._refused_until = self.timer() + REFUSED_PAUSE
-                self._refusal = (
-                    f"the Gemini API refused its requests with {exc.status} {exc.reason}"
-                )
-                log.warning("The Gemini API refused the judge's request: %s", exc)
-                self._turn_off(group)
-            else:  # about this request alone: it failed, and the judge stays on
+            else:  # a limit for the minute, or a refusal about this request alone
                 self._fail(group, exc)
         except Exception as exc:  # any other model error, or a backend that broke
             self._fail(group, exc)
@@ -440,6 +493,24 @@ class JudgeService:
                 self._busy -= 1
             if self._wake is not None:
                 self._wake.set()
+
+    def _noted(self, exc: RateLimited | Refused) -> bool:
+        """Note what a failed request says about the model; True when the judge is now off:
+        the day's quota is used up, or the API refused the key, a project or the model,
+        which asking again soon won't fix. A 429 for the minute pauses every request."""
+        if isinstance(exc, RateLimited):
+            if exc.daily:
+                self.scheduler.spend_day()
+                return True
+            self.scheduler.pause(exc.retry_after or PAUSE)
+            return False
+        self.problem = str(exc)
+        if exc.status in REFUSALS_THAT_STOP or exc.reason == "FAILED_PRECONDITION":
+            self._refused_until = self.timer() + REFUSED_PAUSE
+            self._refusal = f"the Gemini API refused its requests with {exc.status} {exc.reason}"
+            log.warning("The Gemini API refused the judge's request: %s", exc)
+            return True
+        return False
 
     def _turn_off(self, group: list[_Item]) -> None:
         """The judge just went off: the questions of the request that found out get the

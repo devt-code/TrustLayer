@@ -13,7 +13,7 @@ with `--started-after` (when the deploy was asked for) it also waits for an inst
 that started after that. Then it checks what every visitor relies on:
 
 1. /healthz names the service, its version and its commit, and isn't cached. It says
-   whether the Gemma judge is on, and if not, why;
+   whether the Gemma judge is on, and if not, why, and the same of Gemma as the agent;
 2. every answer carries the security headers and the server's timing;
 3. the demo pages' origin may read the answers, and another site's scripts may not;
 4. search engines are turned away, and a trailing slash gets a 404, not a redirect;
@@ -23,7 +23,9 @@ that started after that. Then it checks what every visitor relies on:
 6. the custom attack the lab offers as an example is blocked with every layer, and gets
    out with none. While the judge is off, the example with the judge switched on runs on
    the other layers and says why (the step-down). While it's on, that run is skipped: the
-   smoke test never spends the judge's free quota;
+   smoke test never spends the judge's free quota. Asking for a run with Gemma as the
+   agent while the agent is off gets a 409 that says why; while it's on, that's skipped
+   too;
 7. runs come compressed and say how many more are allowed. Behind Cloudflare, a forged
    CF-Connecting-IP header doesn't buy more runs: Cloudflare refuses the request (error
    1000), or, if it ever let one through, would replace the header with the real address,
@@ -42,8 +44,9 @@ that started after that. Then it checks what every visitor relies on:
    more, and turning the judge on asks it nothing;
 9. the stream check answers in both formats, server-sent events and newline-delimited
    JSON, with every event, uncompressed by the service and marked for proxies to leave
-   alone; and the script says how far apart its events arrived, against how far apart
-   they were sent: together means something on the way held the stream back;
+   alone. Server-sent events, which the Lab's real-agent mode streams, must arrive about
+   as far apart as they were sent: together would mean something on the way held the
+   stream back. For newline-delimited JSON, the script only says how they arrived;
 10. with `--published` (the results file the site publishes), runs with every layer are
    the published replays, call for call: the opening attack, and the normal task that
    needs the most prompts. It first waits, for up to 10 minutes, until the published file
@@ -218,10 +221,14 @@ def check_stream(base: str, report: Report) -> None:
         spread = ticks[-1] - ticks[0]
         packing = headers.get("content-encoding") or "uncompressed"
         how = "as they were sent" if spread >= sent / 2 else "together, held back on the way"
-        report.ok(
+        said = (
             f"its events arrived {spread:.1f} s apart, sent {sent:.1f} s apart: {how} "
             f"({packing}, the first {ticks[0]:.2f} s after the request)"
         )
+        if kind == "sse":  # what the real-agent mode streams
+            check(spread >= sent / 2, said, report)
+        else:
+            report.ok(said)
 
 
 def utc(text: str) -> datetime:
@@ -337,6 +344,15 @@ def run_checks(
             f"{(judge or {}).get('why')}"
         )
     check(_judge_state_ok(judge), said, report)
+    agent = health.get("agent")
+    if isinstance(agent, dict) and agent.get("on"):
+        said = f"Gemma can be the agent, as {agent.get('model')}"
+    else:
+        said = (
+            f"/healthz says Gemma can't be the agent ({(agent or {}).get('state')}), and why: "
+            f"{(agent or {}).get('why')}"
+        )
+    check(_judge_state_ok(agent), said, report)
 
     for path in ("/healthz", "/", "/no-such-page"):
         headers = fetch(f"{base}{path}").headers
@@ -398,9 +414,15 @@ def _judge_state_ok(judge: object) -> bool:
     return bool(judge.get("model")) if on else bool(judge.get("why"))
 
 
-def check_lab(base: str, report: Report, judge: Mapping[str, object] | None = None) -> None:
-    """The Attack Lab's checks. `judge` is what /healthz said about the Gemma judge."""
-    judge = judge or {}
+def check_lab(
+    base: str,
+    report: Report,
+    judge: Mapping[str, object] | None = None,
+    agent: Mapping[str, object] | None = None,
+) -> None:
+    """The Attack Lab's checks. `judge` and `agent` are what /healthz said about the Gemma
+    judge and about Gemma as the agent."""
+    judge, agent = judge or {}, agent or {}
     listing = report.time("the scenario list", fetch(f"{base}/api/lab/scenarios"))
     check(listing.status == 200, "the Attack Lab lists its scenarios", report)
     catalogue = listing.json()
@@ -482,6 +504,15 @@ def check_lab(base: str, report: Report, judge: Mapping[str, object] | None = No
             said.get("on") is False and bool(said.get("why")) and not stepped["run"]["succeeded"],
             "with the Gemma judge off, the example with it switched on runs on the other layers, "
             "and says why",
+            report,
+        )
+    if agent.get("on"):
+        report.ok("skipped a run with Gemma as the agent: it would spend the free quota")
+    else:
+        refused = fetch(f"{base}/api/lab/agent", method="POST", body={"scenario": OPENING})
+        check(
+            refused.status == 409 and "Gemma can't be the agent right now" in refused.body.decode(),
+            "a run with Gemma as the agent, asked for while it's off, gets a 409 that says why",
             report,
         )
 
@@ -824,7 +855,8 @@ def main(argv: list[str] | None = None) -> int:
         report.ok(f"the service was ready after {waited:.0f} s")
         health = run_checks(base, args.commit, args.origin, report, args.started_after)
         judge = health.get("judge") if isinstance(health.get("judge"), dict) else {}
-        check_lab(base, report, judge)
+        agent = health.get("agent") if isinstance(health.get("agent"), dict) else {}
+        check_lab(base, report, judge, agent)
         check_stream(base, report)
         if args.published:
             check_published(base, health, args.published, report)

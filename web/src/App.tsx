@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { AgentPage } from "./Agent.tsx";
 import { serviceHost } from "./api.ts";
 import { ConnectPage } from "./Connect.tsx";
 import { CustomPage } from "./Custom.tsx";
@@ -39,6 +40,7 @@ export function App() {
   const { service, retry } = useService();
   const ready = service.state === "live";
   const judge = service.state === "live" ? service.health.judge : undefined;
+  const agent = service.state === "live" ? service.health.agent : undefined;
   const shell = { view: route.view, service, retry };
 
   if (isLive(route.view)) {
@@ -48,6 +50,7 @@ export function App() {
           <JudgeBanner judge={judge} />
           {route.view === "lab" && <LabPage key={hash} route={route} ready={ready} judge={judge} />}
           {route.view === "custom" && <CustomPage ready={ready} judge={judge} />}
+          {route.view === "agent" && <AgentPage ready={ready} agent={agent} judge={judge} />}
           {route.view === "connect" && <ConnectPage ready={ready} />}
           <LiveFooter />
         </main>
@@ -165,7 +168,7 @@ function Shell({ view, rowName, service, retry, children }: ShellProps & { rowNa
           <a href={resultsRoute(rowName)} aria-current={view === "results" ? "page" : undefined}>
             Results
           </a>
-          <a href={labRoute()} aria-current={view === "lab" || view === "custom" ? "page" : undefined}>
+          <a href={labRoute()} aria-current={view === "lab" || view === "custom" || view === "agent" ? "page" : undefined}>
             Lab
           </a>
           <a href={CONNECT_ROUTE} aria-current={view === "connect" ? "page" : undefined}>

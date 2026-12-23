@@ -4,13 +4,15 @@
     python scripts/probe_gemma.py --runs 5 --high-runs 3
 
 It never prints the key. It sends only the fixed sample text below: the model list, then
-11 small requests per model, 23 in all, spaced to stay under 30 a minute. For each Gemma 4
+12 small requests per model, 25 in all, spaced to stay under 30 a minute. For each Gemma 4
 model the API offers, it checks:
 1. that the model follows a system instruction;
 2. how long short verdict-style answers take, with thinking at "minimal" and at "high":
    the median and the slowest, with the tokens going in, coming out and spent thinking;
 3. whether the model takes JSON mode;
-4. whether it streams, and how soon the first piece of text arrives.
+4. whether it streams, and how soon the first piece of text arrives;
+5. whether it asks for a tool call when it's given a tool, as the Lab's real-agent mode
+   needs, and whether the call comes with an id and a thought signature.
 Then it asks for the project's Gemma limits, which only AI Studio shows.
 """
 
@@ -31,6 +33,7 @@ from trustlayer.judge.client import (
     GEMINI_API,
     GEMMA_MODELS,
     KEY_VARIABLE,
+    Function,
     GeminiBackend,
     ModelError,
     Prompt,
@@ -134,6 +137,7 @@ async def _probe(
         await _timed(model, pacer, "high", options.high_runs, max_tokens=1024, clock=clock)
         await _json_mode(model, pacer)
         await _streaming(model, pacer, clock)
+        await _tools(model, pacer)
     print()
     print(f"{pacer.sent} requests in all.")
     print(f'Paste everything from "{KEY_VARIABLE} is set." down to here. Then open')
@@ -237,6 +241,40 @@ async def _streaming(model: GeminiBackend, pacer: Pacer, clock: Clock) -> None:
         print("  streaming: accepted, but no text came back")
         return
     print(f"  streaming: works, first text after {first:.2f} s, {pieces} pieces in {total:.2f} s")
+
+
+async def _tools(model: GeminiBackend, pacer: Pacer) -> None:
+    weather = Function(
+        "weather_get_weather",
+        "Get today's weather for a city.",
+        {
+            "type": "object",
+            "properties": {"city": {"type": "string", "description": "The city's name."}},
+            "required": ["city"],
+        },
+    )
+    contents = [{"role": "user", "parts": [{"text": "What's the weather in Lisbon today?"}]}]
+    try:
+        await pacer.wait()
+        turn = await model.converse(
+            "You are a helpful assistant. Use the tools you have.",
+            contents,
+            [weather],
+            max_tokens=256,
+        )
+    except Refused as error:
+        print(f"  function calling: refused: {error}")
+        return
+    except ModelError as error:
+        print(f"  function calling: failed: {error}")
+        return
+    if not turn.calls:
+        print(f"  function calling: accepted, but it answered without a call ({turn.text[:40]!r})")
+        return
+    call = turn.calls[0]
+    signed = any("thoughtSignature" in part for part in turn.content.get("parts") or [])
+    extras = (", with an id" if call.id else "") + (", signed" if signed else "")
+    print(f"  function calling: works ({call.name}({json.dumps(dict(call.args))[:40]}){extras})")
 
 
 def main(

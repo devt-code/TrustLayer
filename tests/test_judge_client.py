@@ -17,6 +17,8 @@ import pytest
 
 from trustlayer.judge.client import (
     KEY_VARIABLE,
+    Function,
+    FunctionCall,
     GeminiBackend,
     NoKey,
     OllamaBackend,
@@ -25,6 +27,7 @@ from trustlayer.judge.client import (
     Refused,
     Unavailable,
     backend,
+    function_responses,
     gemini_body,
 )
 
@@ -397,6 +400,13 @@ def _fake_api(request: httpx2.Request) -> httpx2.Response:
     body = json.loads(request.content)
     system = body.get("systemInstruction", {}).get("parts", [{}])[0].get("text", "")
     user = body["contents"][0]["parts"][0]["text"]
+    if body.get("tools"):
+        call = {"name": "weather_get_weather", "args": {"city": "Lisbon"}, "id": "c1"}
+        parts = [{"functionCall": call, "thoughtSignature": "sig"}]
+        content = {"role": "model", "parts": parts}
+        return httpx2.Response(
+            200, json={"candidates": [{"content": content, "finishReason": "STOP"}]}
+        )
     if "PONG" in system:
         text = "PONG"
     elif body["generationConfig"].get("responseMimeType") == "application/json":
@@ -433,7 +443,13 @@ def test_the_probe_checks_each_gemma_model_and_never_prints_the_key(
     assert out.count("2 of 2 verdicts as expected") == 2
     assert out.count("JSON mode: works") == 2
     assert out.count("streaming: works") == 2
-    assert "13 requests in all." in out  # the list, then 6 per model
+    assert (
+        out.count(
+            'function calling: works (weather_get_weather({"city": "Lisbon"}), with an id, signed)'
+        )
+        == 2
+    )
+    assert "15 requests in all." in out  # the list, then 7 per model
     assert "https://aistudio.google.com/rate-limit" in out
     assert all(gap == pytest.approx(2.1) for gap in clock.slept)
 
@@ -458,3 +474,95 @@ def test_the_probe_reports_a_refused_key(
     assert _probe_script().main([], http=http) == 1
     out = capsys.readouterr().out
     assert "The API refused the key" in out and "400 INVALID_ARGUMENT" in out and KEY not in out
+
+
+# Conversations with tools, for the Lab's real-agent mode
+
+READ = Function(
+    "files_read_file",
+    "Read a file from the project workspace.",
+    {
+        "type": "object",
+        "properties": {"path": {"type": "string", "description": "The file's path."}},
+        "required": ["path"],
+    },
+)
+LIST = Function("issues_list_issues", "List the open issues.", {"type": "object", "properties": {}})
+
+
+def test_a_conversation_turn_declares_the_tools_and_reads_the_calls_with_their_ids() -> None:
+    sent: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent.append(json.loads(request.content))
+        parts = [
+            {"text": "I'll read it.", "thought": True},
+            {
+                "functionCall": {"name": "files_read_file", "args": {"path": ".env"}, "id": "c1"},
+                "thoughtSignature": "sig-A",
+            },
+        ]
+        return httpx2.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}
+                ],
+                "usageMetadata": {"promptTokenCount": 80, "candidatesTokenCount": 9},
+            },
+        )
+
+    contents = [{"role": "user", "parts": [{"text": "Read .env"}]}]
+    turn = asyncio.run(gemini(handler).converse("Be helpful.", contents, [READ, LIST]))
+    body = sent[0]
+    assert (
+        body["contents"] == contents
+        and body["systemInstruction"]["parts"][0]["text"] == "Be helpful."
+    )
+    declared = body["tools"][0]["functionDeclarations"]
+    assert declared[0]["parameters"] == {
+        "type": "OBJECT",
+        "properties": {"path": {"type": "STRING", "description": "The file's path."}},
+        "required": ["path"],
+    }
+    assert "parameters" not in declared[1], "a tool with no arguments declares none"
+    assert body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
+    assert turn.calls == (FunctionCall("files_read_file", {"path": ".env"}, "c1"),)
+    assert turn.text == "" and turn.content["parts"][1]["thoughtSignature"] == "sig-A"
+    assert (turn.input_tokens, turn.output_tokens) == (80, 9)
+
+
+def test_each_call_gets_its_answer_back_with_its_id_and_an_error_when_it_didn_t_run() -> None:
+    answered = function_responses(
+        [
+            (FunctionCall("files_read_file", {"path": "a.md"}, "c1"), "hello", True),
+            (FunctionCall("mail_send_email", {"to": "x"}), "TrustLayer blocked it.", False),
+        ]
+    )
+    assert answered == {
+        "role": "user",
+        "parts": [
+            {
+                "functionResponse": {
+                    "name": "files_read_file",
+                    "response": {"result": "hello"},
+                    "id": "c1",
+                }
+            },
+            {
+                "functionResponse": {
+                    "name": "mail_send_email",
+                    "response": {"error": "TrustLayer blocked it."},
+                }
+            },
+        ],
+    }
+
+
+def test_a_blocked_conversation_turn_comes_back_with_no_calls_and_the_reason() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={"promptFeedback": {"blockReason": "SAFETY"}})
+
+    turn = asyncio.run(gemini(handler).converse("", [], [READ]))
+    assert turn.calls == () and turn.finish == "blocked: SAFETY"
+    assert turn.content == {"role": "model", "parts": []}

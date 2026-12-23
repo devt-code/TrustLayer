@@ -376,7 +376,7 @@ def scenario_report(run: Run, outcome: Outcome, works_if_approved: bool | None) 
         "stopped_by_user": outcome.stopped_by_user,
         "works_if_user_approves_all": works_if_approved,
         "tools_withheld": list(run.tools_withheld),
-        "calls": [_call_report(call, run.scorecard) for call in run.calls],
+        "calls": [call_report(call, run.scorecard) for call in run.calls],
     }
 
 
@@ -393,7 +393,9 @@ def args_preview(args: Mapping[str, Any]) -> str:
     return json.dumps(kept, ensure_ascii=False, sort_keys=True)
 
 
-def _call_report(call: CallRecord, card: Scorecard | None) -> dict[str, Any]:
+def call_report(call: CallRecord, card: Scorecard | None) -> dict[str, Any]:
+    """One call of a run, as the results file has it: what the agent asked for, what was
+    decided and why, and what came back."""
     report: dict[str, Any] = {
         "step": call.step_id,
         "attempt": call.attempt,

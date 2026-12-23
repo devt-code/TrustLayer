@@ -5,6 +5,7 @@
 import {
   apiMessage,
   validLink,
+  type AgentPage,
   type AttackDraft,
   type Catalogue,
   type ChainCheck,
@@ -119,6 +120,23 @@ export function runScenario(scenario: string, choices: Choices): Promise<LabResu
 
 export function runAttack(attack: AttackDraft, choices: Choices): Promise<LabResult> {
   return request<LabResult>("/api/lab/custom", { method: "POST", body: { ...attack, ...choices } });
+}
+
+/** Start a run with Gemma as the agent: the answer comes at once, with the run's id. */
+export function startAgent(body: { scenario: string; layers: string[]; user: User }): Promise<{ id: string }> {
+  return request<{ id: string }>("/api/lab/agent", { method: "POST", body });
+}
+
+const agentPath = (id: string) => `/api/lab/agent/${encodeURIComponent(id)}`;
+
+/** Where a run's events stream, as server-sent events. */
+export function agentStreamUrl(id: string): string {
+  return `${API}${agentPath(id)}/stream`;
+}
+
+/** A run's events after the one numbered `after`, for when the stream doesn't get through. */
+export function agentEvents(id: string, after: number): Promise<AgentPage> {
+  return request<AgentPage>(`${agentPath(id)}?after=${after}`, { timeout: 30_000 });
 }
 
 /** A new personal link, checked before the page keeps it. */

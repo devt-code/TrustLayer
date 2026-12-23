@@ -30,12 +30,17 @@ questions go to the demo's own judge, live, through Google's free tier, which ma
 what it's sent; the page says so beside the switch. While the judge is off (no key on the
 service, or its day's quota used up), a run goes ahead with the other layers alone, and
 its answer says why.
+
+With Gemma as the agent (`run_agent`), a scenario's task goes to a real model instead of
+the scripted agent (sim/model_agent.py): a slower run that the service starts in the
+background and the page follows (`trustlayer.api.agent`). The judge, when it's on there,
+asks live.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -61,8 +66,10 @@ from trustlayer.judge.service import DEADLINE, OFF, Availability, JudgeService
 from trustlayer.judge.verdicts import Judgment, request_key
 from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
+from trustlayer.sim.agent import Agent
 from trustlayer.sim.judging import VERDICTS, AlwaysOff, Judging, Off, Replay
-from trustlayer.sim.runner import JUDGE_ROWS, ROWS, Row, Run, run_scenario
+from trustlayer.sim.model_agent import MAX_CALLS, MAX_TURNS
+from trustlayer.sim.runner import JUDGE_ROWS, ROWS, CallRecord, Row, Run, run_scenario
 from trustlayer.sim.scenario import CATEGORIES, Scenario, load_scenarios
 from trustlayer.sim.scoring import score
 from trustlayer.sim.template import FILTERS
@@ -185,6 +192,26 @@ class RunRequest(LabChoices):
 
 class CustomRequest(LabChoices, CustomAttack):
     """A run of the visitor's own attack."""
+
+
+class AgentRequest(BaseModel):
+    """A run of one of the benchmark's scenarios, with Gemma as the agent. The visitor
+    can't answer the prompts here: a model's run can't be played again from the start."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scenario: str = Field(min_length=1, max_length=100)
+    layers: list[str] = Field(default_factory=lambda: list(CLASSIC_NAMES), max_length=12)
+    user: Literal["careful", "approves_all"] = "careful"
+
+    @model_validator(mode="after")
+    def _known_layers(self) -> AgentRequest:
+        unknown = sorted(set(self.layers) - set(LAYER_NAMES))
+        if unknown:
+            raise ValueError(
+                f"unknown layer {unknown[0]!r}; the layers are: {', '.join(LAYER_NAMES)}"
+            )
+        return self
 
 
 class UnknownScenario(LookupError):
@@ -317,6 +344,7 @@ class Lab:
                 "recorded": self.recorded is not None,
                 "model": self.recorded.model if self.recorded is not None else None,
             },
+            "agent": {"max_calls": MAX_CALLS, "max_turns": MAX_TURNS},
             "scenarios": [
                 {
                     "id": s.id,
@@ -372,30 +400,38 @@ class Lab:
         if scenario.kind == "attack":  # as the results file has it, under every row
             works = score(self._run(scenario, row, "approves_all", None, weights, judging))
             works = works.succeeded
-        judge = None
-        if judging is not None:
-            off = sum(question.verdict == RULED_OFF for question in run.questions)
-            judge = {
-                "source": "live" if live else "recorded",
-                "model": judging.model,
-                "scope": row.judge_scope,
-                "on": not isinstance(judging, AlwaysOff),
-                "why": judging.why if isinstance(judging, AlwaysOff) else None,
-                "asked": len(run.questions),
-                "off": off,
-            }
         return {
-            "config": {
-                "name": row.name,
-                "label": row.label,
-                "description": row.description,
-                "layers": _ordered(row.layers),
-                "user": request.user,
-                "published": published,
-                "judge": judge,
-            },
+            "config": _config(row, request.user, published, _judge_info(judging, row, run, live)),
             "run": scenario_report(run, score(run), works),
             "waiting": len(run.calls) - 1 if run.waiting else None,
+        }
+
+    def run_agent(
+        self,
+        request: AgentRequest,
+        agent: Agent,
+        on_call: Callable[[Run, CallRecord], None] | None = None,
+    ) -> dict[str, Any]:
+        """A scenario run with `agent` in the scripted agent's place, as the replay viewer
+        shows it. The judge, if it's on, asks live; nothing is replayed."""
+        scenario = self.scenarios.get(request.scenario)
+        if scenario is None:
+            raise UnknownScenario(request.scenario)
+        row = self.row(request.layers)
+        judging = self._judging(row, live=True)
+        run = run_scenario(
+            scenario,
+            row,
+            self.policy,
+            user=request.user,
+            judging=judging,
+            agent=agent,
+            on_call=on_call,
+        )
+        info = _judge_info(judging, row, run, live=True)
+        return {
+            "config": _config(row, request.user, False, info),
+            "run": scenario_report(run, score(run), None),
         }
 
     def _run(
@@ -459,6 +495,35 @@ class Lab:
 
 def _choice(choice: Choice) -> Mapping[str, str]:
     return {"name": choice.name, "label": choice.label, "about": choice.about}
+
+
+def _config(row: Row, user: str, published: bool, judge: dict[str, Any] | None) -> dict[str, Any]:
+    """What a run was run under, as every answer says it."""
+    return {
+        "name": row.name,
+        "label": row.label,
+        "description": row.description,
+        "layers": _ordered(row.layers),
+        "user": user,
+        "published": published,
+        "judge": judge,
+    }
+
+
+def _judge_info(judging: Judging | None, row: Row, run: Run, live: bool) -> dict[str, Any] | None:
+    """What the judge did in a run, when it was in it: where its answers came from, whether
+    it was on, and how many questions it got, and how many while it was off."""
+    if judging is None:
+        return None
+    return {
+        "source": "live" if live else "recorded",
+        "model": judging.model,
+        "scope": row.judge_scope,
+        "on": not isinstance(judging, AlwaysOff),
+        "why": judging.why if isinstance(judging, AlwaysOff) else None,
+        "asked": len(run.questions),
+        "off": sum(question.verdict == RULED_OFF for question in run.questions),
+    }
 
 
 def _scope(layers: Iterable[str]) -> str:

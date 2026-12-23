@@ -14,6 +14,10 @@
 - `POST /api/links/<token>/judge`: turn the Gemma judge on or off for the link's sandbox.
 - `GET /api/stream/check`: a few small events a moment apart, to show whether a stream
   reaches the page as it's sent (see `trustlayer.api.stream`).
+- `POST /api/lab/agent`: start a run of a scenario with Gemma as the agent; then
+  `GET /api/lab/agent/<id>/stream` follows its events as server-sent events, and
+  `GET /api/lab/agent/<id>?after=<n>` returns the ones after the last the page has (see
+  `trustlayer.api.agent`).
 - `/c/<token>/mcp`: the connector itself, the gateway's hosted mode, behind the link's
   checks (see `trustlayer.api.connector` and `trustlayer.gateway.hosted`).
 
@@ -27,6 +31,9 @@ limits (TRUSTLAYER_JUDGE_RPM, _TPM and _RPD). Custom attacks ask it live when th
 switches it on, a few runs a minute at most, and a link's sandbox asks it once its visitor
 turns it on. When its day's quota is used up, it's off until midnight Pacific time:
 everything runs on the classic layers, and /healthz says why, so the pages can show it.
+The Lab's real-agent mode asks the same model, within the share of its limits that the
+judge's questions don't keep for themselves: a couple of runs at once at most, and a few
+an hour. `TRUSTLAYER_AGENT=off` switches it off on its own.
 
 Every answer gets:
 - security headers: no content sniffing, no referrer, no framing, and a content policy
@@ -70,18 +77,36 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from trustlayer import __version__
 from trustlayer.api import stream
+from trustlayer.api.agent import AgentRuns, Emit
 from trustlayer.api.connector import LinkGate
-from trustlayer.api.lab import CustomRequest, Lab, LiveJudge, RunRequest, UnknownScenario
+from trustlayer.api.lab import (
+    AgentRequest,
+    CustomRequest,
+    Lab,
+    LiveJudge,
+    RunRequest,
+    UnknownScenario,
+)
 from trustlayer.api.limits import CountBytes, DailyBudget, Limiter, client_address
 from trustlayer.api.links import NAME as CONNECTOR_NAME
 from trustlayer.api.links import Links, address, install_link
 from trustlayer.core.records import Record, find_break
+from trustlayer.eval.report import call_report
 from trustlayer.gateway.hosted import Sandbox, Sandboxes, build_hosted_gateway, hosted_app
 from trustlayer.gateway.state import Hold, StateError, StateStore
-from trustlayer.judge.client import DEFAULT_MODEL, KEY_VARIABLE, GeminiBackend
-from trustlayer.judge.scheduler import DEFAULT_LIMITS, Limits
+from trustlayer.judge.client import (
+    DEFAULT_MODEL,
+    KEY_VARIABLE,
+    Function,
+    GeminiBackend,
+    Turn,
+    Unavailable,
+)
+from trustlayer.judge.scheduler import BACKGROUND, DEFAULT_LIMITS, Limits
 from trustlayer.judge.service import JudgeService
-from trustlayer.judge.settings import switched_off
+from trustlayer.judge.settings import AGENT_SWITCH, switched_off
+from trustlayer.sim.model_agent import ModelAgent
+from trustlayer.sim.runner import CallRecord, Run
 from trustlayer.sim.scenario import ScenarioError
 
 SERVICE = "trustlayer-demo"
@@ -103,6 +128,9 @@ GEMMA_RUNS_PER_VISITOR = (10, 1 / 30)  # a burst of 10, then one every 30 second
 GEMMA_RUNS_FOR_EVERYONE = (30, 0.25)  # a burst of 30, then 15 a minute
 STREAM_CHECKS_PER_VISITOR = (5, 0.1)  # a burst of 5 stream checks, then one every 10 seconds
 STREAM_CHECKS_FOR_EVERYONE = (30, 1.0)
+AGENT_RUNS_PER_VISITOR = (2, 1 / 1_800)  # a burst of 2 runs with Gemma, then one every half hour
+AGENT_RUNS_FOR_EVERYONE = (10, 10 / 3_600)  # a burst of 10, then 10 an hour
+TURN_SECONDS = 30.0  # the longest one of the agent's turns may take, rate-limit waits included
 
 log = logging.getLogger("trustlayer.api")
 
@@ -127,6 +155,7 @@ class Settings:
     service_url: str = ""  # the service's public address, as Render gives it
     link_secret: str = field(default="", repr=False)  # signs personal links; never printed
     judge: bool = True  # False when TRUSTLAYER_JUDGE switches the Gemma judge off
+    agent: bool = True  # False when TRUSTLAYER_AGENT switches the real-agent mode off
     gemini_key: str = field(default="", repr=False)  # the judge's key; never printed
     judge_model: str = DEFAULT_MODEL
     judge_limits: Limits = DEFAULT_LIMITS  # the project's free-tier limits
@@ -139,7 +168,8 @@ class Settings:
         `RENDER_EXTERNAL_URL`, the service's address; `TRUSTLAYER_LINK_SECRET`, which
         signs personal links; and for the Gemma judge, `GEMINI_API_KEY`,
         `TRUSTLAYER_JUDGE` (on or off), `TRUSTLAYER_JUDGE_MODEL` and the project's limits,
-        `TRUSTLAYER_JUDGE_RPM`, `_TPM` and `_RPD`."""
+        `TRUSTLAYER_JUDGE_RPM`, `_TPM` and `_RPD`; and `TRUSTLAYER_AGENT` (on or off), for
+        the Lab's real-agent mode."""
         env = os.environ if environ is None else environ
         origins = tuple(
             origin.rstrip("/")
@@ -157,6 +187,7 @@ class Settings:
             service_url=env.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/"),
             link_secret=env.get("TRUSTLAYER_LINK_SECRET", "").strip(),
             judge=not switched_off(env),
+            agent=not switched_off(env, AGENT_SWITCH),
             gemini_key=env.get(KEY_VARIABLE, "").strip(),
             judge_model=env.get("TRUSTLAYER_JUDGE_MODEL", "").strip() or DEFAULT_MODEL,
             judge_limits=_limits(env),
@@ -190,6 +221,8 @@ def create_app(
     judge: JudgeService | None = None,
     gemma_limiter: Limiter | None = None,
     stream_limiter: Limiter | None = None,
+    agent_runs: AgentRuns | None = None,
+    agent_limiter: Limiter | None = None,
 ) -> FastAPI:
     """The demo service, with `settings` from the environment unless they're given. The
     lab is loaded from the settings' scenario folder as the service starts, unless one is
@@ -221,6 +254,28 @@ def create_app(
         gemma_limiter = Limiter(*GEMMA_RUNS_PER_VISITOR, everyone=GEMMA_RUNS_FOR_EVERYONE)
     if stream_limiter is None:
         stream_limiter = Limiter(*STREAM_CHECKS_PER_VISITOR, everyone=STREAM_CHECKS_FOR_EVERYONE)
+    if agent_runs is None:
+        agent_runs = AgentRuns(clock=clock)
+    if agent_limiter is None:
+        agent_limiter = Limiter(*AGENT_RUNS_PER_VISITOR, everyone=AGENT_RUNS_FOR_EVERYONE)
+
+    def agent_state() -> dict[str, Any]:
+        """Whether Gemma can be the agent now, and if not, why."""
+        if not settings.agent:
+            why = "TRUSTLAYER_AGENT switches it off on this service"
+            return {"on": False, "state": "switched_off", "why": why, "model": None}
+        if judge is None:
+            state, why = absent
+            if state == "switched_off":
+                why = "TRUSTLAYER_JUDGE switches every request to Gemma off on this service"
+            return {"on": False, "state": state, "why": why, "model": None}
+        available = judge.availability(BACKGROUND)
+        return {
+            "on": available.on,
+            "state": available.state,
+            "why": available.why or None,
+            "model": judge.model,
+        }
 
     def judge_state() -> dict[str, Any]:
         """The Gemma judge: on, or off and why. While its day's quota is used up, the service
@@ -313,6 +368,7 @@ def create_app(
             "sandboxes": len(sandboxes),
             "traffic_today": budget.snapshot(),
             "judge": judge_state(),
+            "agent": agent_state(),
         }
 
     @app.post("/api/links")
@@ -480,6 +536,122 @@ def create_app(
         except ScenarioError as exc:  # the form's checks catch nearly everything first
             raise HTTPException(422, str(exc), headers) from None
         return JSONResponse(result, headers=headers)
+
+    @app.post("/api/lab/agent", status_code=202)
+    async def agent_start(body: AgentRequest, request: Request) -> JSONResponse:
+        """Start a run of a scenario with Gemma as the agent. The answer comes at once, with
+        where to follow the run: its stream, and its events for polling."""
+        current = _the_lab(app)
+        if body.scenario not in current.scenarios:
+            raise HTTPException(404, f"There's no scenario called {body.scenario!r}.")
+        state = agent_state()
+        if not state["on"]:
+            raise HTTPException(409, f"Gemma can't be the agent right now: {state['why']}.")
+        if budget.exhausted():
+            raise HTTPException(
+                503,
+                "The demo has used today's traffic allowance, so it runs nothing more until "
+                "00:00 UTC. The recorded replays on the site still work.",
+                headers={"Retry-After": str(budget.seconds_left_today())},
+            )
+        if agent_runs.full:
+            raise HTTPException(
+                429,
+                f"Gemma is the agent in {agent_runs.running} runs already, the most at once. "
+                "Try again in a minute.",
+                {"Retry-After": "60"},
+            )
+        verdict = agent_limiter.take(client_address(request))
+        if not verdict.allowed:
+            raise HTTPException(
+                429,
+                "That's a lot of runs with Gemma as the agent, whose free quota every visitor "
+                f"shares. Try again in {verdict.retry_after} s.",
+                {"Retry-After": str(verdict.retry_after)},
+            )
+        assert judge is not None  # the agent is on, so there's a model to ask
+        service, loop, scenario = judge, asyncio.get_running_loop(), body.scenario
+
+        def work(emit: Emit) -> None:
+            row = current.row(body.layers)
+            emit(
+                {
+                    "event": "start",
+                    "scenario": scenario,
+                    "model": service.model,
+                    "label": row.label,
+                    "layers": [layer for layer in body.layers if layer in row.layers],
+                    "user": body.user,
+                }
+            )
+            turns = 0
+
+            def ask(system: str, contents: list[dict[str, Any]], functions: list[Function]) -> Turn:
+                nonlocal turns
+                turns += 1
+                emit({"event": "turn", "turn": turns})
+                asking = service.converse(system, contents, functions, timeout=TURN_SECONDS)
+                try:
+                    return asyncio.run_coroutine_threadsafe(asking, loop).result(TURN_SECONDS + 5)
+                except TimeoutError:
+                    raise Unavailable(f"no turn within {TURN_SECONDS:g} seconds") from None
+
+            def on_call(run: Run, record: CallRecord) -> None:
+                index = len(run.calls) - 1
+                emit({"event": "call", "index": index, "call": call_report(record, run.scorecard)})
+
+            agent = ModelAgent(current.scenarios[scenario], ask)
+            answer = current.run_agent(body, agent, on_call)
+            answer["config"]["agent"] = {
+                "model": service.model,
+                "turns": agent.turns,
+                "calls": agent.calls,
+                "tokens": agent.tokens,
+                "stopped": agent.stopped or None,
+            }
+            emit({"event": "done", **answer})
+
+        run = agent_runs.start(work)
+        where = f"/api/lab/agent/{run.id}"
+        return JSONResponse(
+            {"id": run.id, "stream": f"{where}/stream", "poll": where},
+            status_code=202,
+            headers={
+                "RateLimit-Limit": str(verdict.limit),
+                "RateLimit-Remaining": str(verdict.remaining),
+            },
+        )
+
+    def agent_run(run_id: str) -> Any:
+        found = agent_runs.get(run_id)
+        if found is None:
+            raise HTTPException(404, "There's no such run, or it ended over 10 minutes ago.")
+        return found
+
+    @app.get("/api/lab/agent/{run_id}/stream")
+    async def agent_stream(run_id: str, request: Request) -> StreamingResponse:
+        """A run's events as server-sent events, from the start, or after the last one the
+        browser saw if it's coming back (Last-Event-ID), until the run ends."""
+        found = agent_run(run_id)
+        last = request.headers.get("last-event-id", "").strip()
+        after = int(last) if last.isdigit() else -1
+
+        async def events() -> Any:
+            yield f"retry: {stream.RETRY_MS}\n\n".encode()
+            async for event in found.follow(after):
+                if event is None:
+                    yield b": the run is still going\n\n"
+                else:
+                    yield stream.sse(str(event["event"]), event, number=int(event["seq"]))
+
+        return StreamingResponse(events(), media_type=stream.SSE, headers=stream.HEADERS)
+
+    @app.get("/api/lab/agent/{run_id}")
+    async def agent_events(run_id: str, after: int = -1) -> dict[str, Any]:
+        """A run's events after the one numbered `after`, at most 200, and whether it has
+        ended: for a page whose stream doesn't get through."""
+        found = agent_run(run_id)
+        return {"events": found.after(after)[:200], "done": found.done}
 
     def allow_a_run(request: Request) -> dict[str, str]:
         """The day's budget and the visitor's limits, for one run: the headers that say how

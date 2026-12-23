@@ -86,6 +86,12 @@ def test_healthz_says_what_runs_and_since_when() -> None:
             "requests_today": None,
             "requests_limit": None,
         },
+        "agent": {
+            "on": False,
+            "state": "no_key",
+            "why": "no GEMINI_API_KEY is set on this service",
+            "model": None,
+        },
     }
 
 
@@ -333,6 +339,8 @@ def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_comm
         assert "ok: it offers 65 scenarios and 7 layers, the Gemma judge last" in out
         assert "ok: with the Gemma judge off, the example with it switched on runs on" in out
         assert "ok: the link can't turn on a judge the service doesn't have" in out
+        assert "ok: /healthz says Gemma can't be the agent (no_key), and why: no GEMINI" in out
+        assert "ok: a run with Gemma as the agent, asked for while it's off, gets a 409" in out
         assert "ok: the sse stream check sends every event, marked for proxies" in out
         assert "ok: the ndjson stream check sends every event" in out
         assert "sent 1.5 s apart: as they were sent (uncompressed" in out
@@ -689,7 +697,9 @@ def test_the_smoke_test_checks_the_judge_without_spending_its_quota(
         thread.join(timeout=10)
     out = capsys.readouterr().out
     assert "ok: the Gemma judge is on, with fake-gemma" in out
+    assert "ok: Gemma can be the agent, as fake-gemma" in out
     assert "ok: skipped a custom run with the Gemma judge: it would spend the judge's quota" in out
+    assert "ok: skipped a run with Gemma as the agent: it would spend the free quota" in out
     assert "ok: the link turns the Gemma judge on for itself, and off again" in out
     assert model.prompts == [], "the smoke test asked the judge nothing"
 

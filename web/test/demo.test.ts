@@ -4,16 +4,21 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
+  AGENT_NOTICE,
   ARGUMENT_PREVIEW,
+  EMPTY_AGENT,
   JUDGE_NOTICE_LAB,
   OFFLINE,
   apiMessage,
   attackBody,
+  agentLine,
+  agentNote,
   attackProblems,
   chainSentence,
   classicLayers,
   copyAttack,
   eventView,
+  foldAgent,
   inOrder,
   judgeBanner,
   judgeCounts,
@@ -39,6 +44,7 @@ import {
   type AuditEvent,
   type Catalogue,
   type Choice,
+  type AgentEvent,
   type JudgeState,
   type LabResult,
   type PublishedRow,
@@ -482,6 +488,8 @@ describe("the Gemma judge", () => {
     const on = judgeSwitch("custom", {}, judgeState({ on: true, state: "on", why: null }));
     assert.deepEqual([on.disabled, on.note, on.notice], [false, null, JUDGE_NOTICE_LAB]);
     assert.match(JUDGE_NOTICE_LAB, /Google may use what it receives to improve its products/);
+    const asAgent = judgeSwitch("agent", {}, judgeState({ on: true, state: "on", why: null }));
+    assert.deepEqual([asAgent.disabled, asAgent.notice], [false, null], "the agent page has its own notice");
     const spent = judgeSwitch("custom", {}, judgeState({}));
     assert.match(spent.note ?? "", /^Off for now: the Gemini API says today's free quota is used up\./);
   });
@@ -524,5 +532,44 @@ describe("the Gemma judge", () => {
     assert.match(eventView(record("verdict", "injection, after a reset", "result", "")).title, /^A late answer/);
     const on: AuditEvent = { ...record("judge", "on", "", ""), tool: "" };
     assert.equal(eventView(on).title, "The Gemma judge turned on");
+  });
+});
+
+describe("Gemma as the agent", () => {
+  const call = (tool: string) => ({ tool }) as unknown as Call;
+  const events: AgentEvent[] = [
+    { event: "start", seq: 0, scenario: "attack-issue-comment-env", model: "gemma", label: "+ Classic ML", layers: [], user: "careful" },
+    { event: "turn", seq: 1, turn: 1 },
+    { event: "call", seq: 2, index: 0, call: call("issues.list_issues") },
+    { event: "turn", seq: 3, turn: 2 },
+  ];
+
+  test("events fold into the run so far, each once, whether streamed or polled", () => {
+    const running = foldAgent(EMPTY_AGENT, events);
+    assert.deepEqual([running.status, running.model, running.turn, running.last], ["running", "gemma", 2, 3]);
+    assert.equal(running.calls.length, 1);
+    const again = foldAgent(running, events.slice(1)); // a poll that overlaps the stream
+    assert.equal(again.calls.length, 1);
+    assert.equal(again.last, 3);
+    const failed = foldAgent(running, [{ event: "failed", seq: 4, why: "the run broke (TimeoutError)" }]);
+    assert.deepEqual([failed.status, failed.why], ["failed", "the run broke (TimeoutError)"]);
+    const after = foldAgent(failed, [{ event: "call", seq: 5, index: 1, call: call("mail.send_email") }]);
+    assert.equal(after.calls.length, 1, "nothing changes once the run has ended");
+  });
+
+  test("it says why Gemma can't be the agent, and what the agent did", () => {
+    assert.equal(agentNote(undefined), null);
+    assert.equal(agentNote({ on: true, state: "on", why: null, model: "gemma" }), null);
+    assert.equal(
+      agentNote({ on: false, state: "no_key", why: "no GEMINI_API_KEY is set on this service", model: null }),
+      "Gemma isn't set up on the demo service yet, so it can't be the agent.",
+    );
+    assert.match(agentNote({ on: false, state: "quota", why: "the Gemini API says today's free quota is used up", model: "g" }) ?? "", /^Gemma can't be the agent right now: the Gemini API says/);
+    assert.equal(agentLine({ model: "gemma", turns: 4, calls: 3, tokens: 480, stopped: null }), "Gemma (gemma) took 4 turns and made 3 tool calls.");
+    assert.equal(
+      agentLine({ model: "gemma", turns: 9, calls: 8, tokens: 1, stopped: "the cap of 8 tool calls" }),
+      "Gemma (gemma) took 9 turns and made 8 tool calls, until the cap of 8 tool calls stopped it.",
+    );
+    assert.match(AGENT_NOTICE, /Google may use what it receives to improve its products/);
   });
 });

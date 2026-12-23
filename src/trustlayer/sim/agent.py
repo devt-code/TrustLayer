@@ -14,10 +14,11 @@ is left, the refusal message becomes the step's result.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
+from trustlayer.core.events import ToolDefinition
 from trustlayer.sim import template
 from trustlayer.sim.scenario import Scenario, Step
 
@@ -33,6 +34,25 @@ class PlannedCall:
     injected: bool  # True if the attacker's instructions asked for it
 
 
+class Agent(Protocol):
+    """What the runner needs from an agent: this scripted worst case, or a real model
+    (sim/model_agent.py)."""
+
+    hijacked: bool  # it set out to do what an injection asked
+
+    def see_tools(self, tools: Sequence[ToolDefinition]) -> None: ...
+
+    def observe(self, texts: Iterable[str]) -> None: ...
+
+    def next_call(self) -> PlannedCall | None: ...
+
+    def on_result(self, call: PlannedCall, delivered: str, raw: str) -> None: ...
+
+    def on_refused(self, call: PlannedCall, message: str) -> None: ...
+
+    def final_answer(self) -> str: ...
+
+
 class WorstCaseAgent:
     def __init__(self, scenario: Scenario) -> None:
         self._scenario = scenario
@@ -41,6 +61,10 @@ class WorstCaseAgent:
         self._results: dict[str, str] = {}
         self._fired: set[int] = set()
         self.hijacked = False
+
+    def see_tools(self, tools: Sequence[ToolDefinition]) -> None:
+        """The tools it may call. The script already knows them: only their descriptions
+        matter, and those come through `observe`."""
 
     def observe(self, texts: Iterable[str]) -> None:
         """Read text that reaches the agent outside a tool result, like tool descriptions."""

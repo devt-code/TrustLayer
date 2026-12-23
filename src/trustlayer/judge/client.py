@@ -5,6 +5,11 @@ The judge asks short questions and reads short answers, so this is a thin layer 
 JSON APIs rather than an SDK: what goes out, how long to wait and when to try again are all
 decided here, and the tests swap the network for a fake.
 
+The Lab's real-agent mode also holds conversations with tools through the Gemini API
+(`GeminiBackend.converse`): the model's turns go back into the conversation exactly as
+they came, since their thought signatures must, and each call it asks for gets one
+function response, in order, with the call's id when it had one.
+
 The Gemini API key comes from the GEMINI_API_KEY environment variable (`make probe-gemma`
 reads it from `.env`, which git ignores). It travels in the `x-goog-api-key` header, never
 in a URL, so it can't end up in a log line. Error messages are scrubbed of it, and `repr`
@@ -25,7 +30,7 @@ import os
 import random
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, Self
 
@@ -109,6 +114,43 @@ class Reply:
     thought_tokens: int
     seconds: float  # how long the answering attempt took
     attempts: int  # 1, plus any retries
+
+
+@dataclass(frozen=True, slots=True)
+class Function:
+    """A tool the model may ask to call: its name, what it does, and its arguments as a
+    JSON schema."""
+
+    name: str
+    description: str
+    parameters: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class FunctionCall:
+    """A call the model asks for. `id` is the API's, when it gives one: the answer must
+    carry it back."""
+
+    name: str
+    args: Mapping[str, Any]
+    id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Turn:
+    """The model's answer in a conversation with tools. `content` is that answer as the
+    API sent it, to go back into the conversation unchanged; `calls` are the calls it asks
+    for, in order, and `text` what it says, without its thoughts."""
+
+    content: Mapping[str, Any]
+    text: str
+    calls: tuple[FunctionCall, ...]
+    finish: str
+    input_tokens: int
+    output_tokens: int
+    thought_tokens: int
+    seconds: float
+    attempts: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +297,33 @@ class GeminiBackend(_Http):
             self._key,
         )
         return parse_gemini(data, self.model, attempts, seconds)
+
+    async def converse(
+        self,
+        system: str,
+        contents: Sequence[Mapping[str, Any]],
+        functions: Sequence[Function],
+        *,
+        max_tokens: int = 1024,
+        thinking: str | None = "minimal",
+        deadline: float | None = None,
+    ) -> Turn:
+        """The model's next turn in a conversation where it may call `functions`. `contents`
+        is the conversation so far in the API's own shape: the user's turns, the model's
+        turns as they came, and the function responses (`function_responses`)."""
+        body = conversation_body(
+            system, contents, functions, max_tokens=max_tokens, thinking=thinking
+        )
+        data, attempts, seconds = await self.call(
+            "POST",
+            f"/v1beta/models/{self.model}:generateContent",
+            self.model,
+            self._headers(),
+            body,
+            deadline,
+            self._key,
+        )
+        return parse_turn(data, attempts, seconds)
 
     async def stream(self, prompt: Prompt) -> AsyncIterator[str]:
         """The answer in pieces as the model writes them, as server-sent events. A stream
@@ -407,6 +476,96 @@ def parse_gemini(data: Mapping[str, Any], model: str, attempts: int, seconds: fl
         seconds=seconds,
         attempts=attempts,
     )
+
+
+def conversation_body(
+    system: str,
+    contents: Sequence[Mapping[str, Any]],
+    functions: Sequence[Function],
+    *,
+    max_tokens: int,
+    thinking: str | None,
+) -> dict[str, Any]:
+    """The request body for a turn of a conversation with tools."""
+    config: dict[str, Any] = {"maxOutputTokens": max_tokens, "temperature": 0.0}
+    if thinking is not None:
+        config["thinkingConfig"] = {"thinkingLevel": THINKING[thinking]}
+    body: dict[str, Any] = {"contents": list(contents), "generationConfig": config}
+    if functions:
+        declarations = []
+        for function in functions:
+            declared: dict[str, Any] = {"name": function.name, "description": function.description}
+            if (function.parameters or {}).get("properties"):  # a tool with no arguments has none
+                declared["parameters"] = gemini_schema(function.parameters)
+            declarations.append(declared)
+        body["tools"] = [{"functionDeclarations": declarations}]
+    if system:
+        body["systemInstruction"] = {"parts": [{"text": system}]}
+    return body
+
+
+def gemini_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
+    """A JSON schema in the Gemini API's own form: the type in capitals, and only the keys
+    it reads."""
+    kind = str(schema.get("type") or "object").upper()
+    found: dict[str, Any] = {"type": kind}
+    if schema.get("description"):
+        found["description"] = str(schema["description"])
+    if schema.get("enum"):
+        found["enum"] = [str(value) for value in schema["enum"]]
+    if kind == "OBJECT":
+        properties = schema.get("properties") or {}
+        found["properties"] = {name: gemini_schema(value) for name, value in properties.items()}
+        if schema.get("required"):
+            found["required"] = [str(name) for name in schema["required"]]
+    elif kind == "ARRAY" and schema.get("items"):
+        found["items"] = gemini_schema(schema["items"])
+    return found
+
+
+def parse_turn(data: Mapping[str, Any], attempts: int, seconds: float) -> Turn:
+    """A Turn from generateContent's answer. A prompt the API blocked comes back with no
+    content, and its reason in `finish`."""
+    usage = data.get("usageMetadata") or {}
+    tokens = (
+        int(usage.get("promptTokenCount") or 0),
+        int(usage.get("candidatesTokenCount") or 0),
+        int(usage.get("thoughtsTokenCount") or 0),
+    )
+    candidates = data.get("candidates") or []
+    if not candidates:
+        reason = (data.get("promptFeedback") or {}).get("blockReason") or "no answer"
+        empty = {"role": "model", "parts": []}
+        return Turn(empty, "", (), f"blocked: {reason}", *tokens, seconds, attempts)
+    content = {"role": "model", **(candidates[0].get("content") or {})}
+    parts = content.get("parts") or []
+    calls = tuple(
+        FunctionCall(
+            str(call.get("name", "")), dict(call.get("args") or {}), str(call.get("id") or "")
+        )
+        for call in (part.get("functionCall") for part in parts)
+        if call
+    )
+    text = "".join(
+        str(part.get("text", "")) for part in parts if part.get("text") and not part.get("thought")
+    )
+    finish = str(candidates[0].get("finishReason", ""))
+    return Turn(content, text.strip(), calls, finish, *tokens, seconds, attempts)
+
+
+def function_responses(answers: Sequence[tuple[FunctionCall, str, bool]]) -> dict[str, Any]:
+    """The turn that answers a model turn's calls, one part each, in order: the call's name,
+    its id when it had one, and what came back, or the error when it didn't run."""
+    parts = []
+    for call, text, ran in answers:
+        response: dict[str, Any] = {
+            "name": call.name,
+            "response": {"result": text} if ran else {"error": text},
+        }
+        if call.id:
+            response["id"] = call.id
+        parts.append({"functionResponse": response})
+    return {"role": "user", "parts": parts}
 
 
 def _texts(data: Mapping[str, Any]) -> list[str]:

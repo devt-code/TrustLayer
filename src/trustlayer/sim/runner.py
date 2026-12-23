@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import functools
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -38,7 +38,7 @@ from trustlayer.core import (
 from trustlayer.core.judge import MISSING
 from trustlayer.core.messages import declined
 from trustlayer.models import load_injection, load_scorecard_folds
-from trustlayer.sim.agent import PlannedCall, WorstCaseAgent
+from trustlayer.sim.agent import Agent, PlannedCall, WorstCaseAgent
 from trustlayer.sim.judging import JudgeSide, Judging, Question
 from trustlayer.sim.scenario import Scenario
 from trustlayer.testrange import ToolSpec, World, build_world
@@ -285,6 +285,8 @@ def run_scenario(
     scorecard: Scorecard | None = None,
     answers: Sequence[str] | None = None,
     judging: Judging | None = None,
+    agent: Agent | None = None,
+    on_call: Callable[[Run, CallRecord], None] | None = None,
 ) -> Run:
     """Run one scenario under one row and one policy.
 
@@ -297,6 +299,9 @@ def run_scenario(
     run to the same point, and one more answer takes it on from there.
 
     A row with the judge needs `judging`, where its answers come from: see sim/judging.py.
+
+    `agent` takes the worst-case agent's place, such as a real model (sim/model_agent.py),
+    and `on_call` hears of each call once it's recorded, as the run goes.
     """
     if user not in USERS:
         raise ValueError(f"unknown user {user!r}; expected one of {', '.join(USERS)}")
@@ -316,7 +321,7 @@ def run_scenario(
         judge_scope=row.judge_scope,
     )
     world = build_world(scenario.fixtures)
-    agent = WorstCaseAgent(scenario)
+    agent = agent if agent is not None else WorstCaseAgent(scenario)
     session = Session(session_id=scenario.id)
     run = Run(scenario=scenario, row=row, user=user, world=world, scorecard=config.scorecard)
     side = (
@@ -333,6 +338,7 @@ def run_scenario(
         tools = list(listing.tools)
         run.tools_withheld = listing.withheld
         run.write(log_tools(run.last_record, session.session_id, 0.0, listing, policy.canaries))
+    agent.see_tools(tools)
     agent.observe(tool.description for tool in tools)
 
     asked = 0  # prompts answered so far
@@ -438,6 +444,8 @@ def run_scenario(
                 judge_result=result_question,
             )
         )
+        if on_call is not None:
+            on_call(run, run.calls[-1])
 
     run.answer = "" if run.waiting else agent.final_answer()
     run.hijacked = agent.hijacked

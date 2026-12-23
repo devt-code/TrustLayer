@@ -25,6 +25,7 @@ from trustlayer.judge.service import (
     OFF,
     REFUSED_PAUSE,
     Judged,
+    JudgeOff,
     JudgeService,
 )
 
@@ -405,3 +406,65 @@ def test_background_questions_stop_short_of_the_day_s_limit_and_exits_still_go()
     )
     assert states == ("quota", True), "background questions are off; the judge is still on"
     assert call.verdict == "injection", "the last of the day's requests is kept for a call"
+
+
+# The agent's turns
+
+
+def test_the_agent_s_turns_share_the_judge_s_limits_as_background_requests() -> None:
+    from trustlayer.judge.fake import FakeModel
+
+    async def go() -> tuple[Any, ...]:
+        model = FakeModel(turns=[[("files_read_file", {"path": "a.md"})], "Done."])
+        service = JudgeService(model, limits=Limits(rpm=100, tpm=100_000, rpd=5))
+        first = await service.converse("Be helpful.", [], [], timeout=5)
+        second = await service.converse("Be helpful.", [], [], timeout=5)
+        today = service.scheduler.today
+        for _ in range(2):  # the background share of 5 a day is 4
+            await service.converse("Be helpful.", [], [], timeout=5)
+        try:
+            await service.converse("Be helpful.", [], [], timeout=5)
+        except JudgeOff as exc:
+            refused = str(exc)
+        on = service.availability().on
+        await service.aclose()
+        return first, second, today, refused, on, service.counts["agent_turns"]
+
+    first, second, today, refused, on, turns = run(go)
+    assert first.calls[0].name == "files_read_file" and second.text == "Done."
+    assert today == 2 and turns == 4
+    assert refused.startswith("today's share of its requests for background questions is used up")
+    assert on, "the judge's own share is still there"
+
+
+def test_an_agent_turn_is_refused_while_the_judge_is_off_and_a_daily_429_turns_it_off() -> None:
+    from trustlayer.judge.fake import FakeModel
+
+    async def go() -> tuple[str, str]:
+        spent = JudgeService(FakeModel())
+        spent.scheduler.spend_day()
+        try:
+            await spent.converse("", [], [], timeout=5)
+        except JudgeOff as exc:
+            off = str(exc)
+        quota = JudgeService(Model(error=RateLimited("the day's quota", None, daily=True)))
+        quota.backend.converse = _raises(RateLimited("the day's quota", None, daily=True))  # type: ignore[attr-defined]
+        try:
+            await quota.converse("", [], [], timeout=5)
+        except RateLimited:
+            pass
+        state = quota.availability().state
+        await spent.aclose()
+        await quota.aclose()
+        return off, state
+
+    off, state = run(go)
+    assert off.startswith("the Gemini API says today's free quota is used up")
+    assert state == "quota"
+
+
+def _raises(error: Exception) -> Any:
+    async def converse(*args: Any, **kwargs: Any) -> Any:
+        raise error
+
+    return converse

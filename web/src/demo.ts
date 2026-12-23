@@ -83,6 +83,7 @@ export interface Catalogue {
   scenarios: ScenarioInfo[];
   models: Models;
   judge?: { recorded: boolean; model: string | null }; // Gemma's recorded answers, for scenarios
+  agent?: { max_calls: number; max_turns: number }; // the caps on a run with Gemma as the agent
 }
 
 export type User = "careful" | "approves_all" | "you";
@@ -200,6 +201,14 @@ export interface Health {
   sandboxes: number;
   traffic_today: { used: number; limit: number };
   judge?: JudgeState;
+  agent?: AgentState;
+}
+
+export interface AgentState {
+  on: boolean; // whether Gemma can be the agent now
+  state: string; // "on", "quota", "refused", "switched_off" or "no_key"
+  why: string | null;
+  model: string | null;
 }
 
 export interface JudgeState {
@@ -764,7 +773,7 @@ export interface JudgeSwitch {
 /** How the Lab's Gemma switch reads: a scenario replays Gemma's recorded answers, and a
  * custom attack asks the service's own judge, live. */
 export function judgeSwitch(
-  mode: "guided" | "custom",
+  mode: "guided" | "custom" | "agent",
   catalogue: Pick<Catalogue, "judge">,
   judge: JudgeState | null | undefined,
 ): JudgeSwitch {
@@ -782,7 +791,8 @@ export function judgeSwitch(
     return { disabled: true, note: `The Gemma judge ${why}.`, notice: null };
   }
   const note = judge && !judge.on && judge.why ? `Off for now: ${judge.why}. A run with it on uses the other layers alone.` : null;
-  return { disabled: false, note, notice: JUDGE_NOTICE_LAB };
+  // With Gemma as the agent, the page's own notice already says what goes to Google.
+  return { disabled: false, note, notice: mode === "agent" ? null : JUDGE_NOTICE_LAB };
 }
 
 /** What the judge did in a live run, for the strip above its replay. */
@@ -806,6 +816,94 @@ export function judgeCounts(judge: SandboxJudge): string {
   if (judge.off) parts.push(`${judge.off} while it was off`);
   if (judge.no_verdict) parts.push(`${judge.no_verdict} without an answer in time`);
   return `${capitalize(listOf(parts, "and"))}.`;
+}
+
+// Gemma as the agent
+
+export const AGENT_NOTICE =
+  "Gemma runs on Google's Gemini API free tier, and Google may use what it receives to improve its products. Here that's the benchmark's own scenario and what TrustLayer lets through: nothing you typed.";
+
+export interface AgentInfo {
+  model: string;
+  turns: number;
+  calls: number;
+  tokens: number;
+  stopped: string | null; // the cap that stopped it, or a turn that failed
+}
+
+export type AgentEvent =
+  | { event: "start"; seq: number; scenario: string; model: string; label: string; layers: string[]; user: User }
+  | { event: "turn"; seq: number; turn: number }
+  | { event: "call"; seq: number; index: number; call: Call }
+  | { event: "done"; seq: number; config: LiveConfig & { agent?: AgentInfo }; run: ScenarioRun }
+  | { event: "failed"; seq: number; why: string };
+
+export const AGENT_EVENTS = ["start", "turn", "call", "done", "failed"] as const;
+
+export interface AgentPage {
+  events: AgentEvent[];
+  done: boolean;
+}
+
+export interface AgentView {
+  status: "starting" | "running" | "done" | "failed";
+  model: string | null;
+  turn: number; // the turn being waited on, or the last one
+  calls: Call[];
+  result: (LabResult & { config: LiveConfig & { agent?: AgentInfo } }) | null;
+  why: string | null; // why it failed
+  last: number; // the newest event's number, -1 before any
+}
+
+export const EMPTY_AGENT: AgentView = {
+  status: "starting",
+  model: null,
+  turn: 0,
+  calls: [],
+  result: null,
+  why: null,
+  last: -1,
+};
+
+/** A run's view after some more events: each one counts once, in order, whether it came
+ * from the stream or from polling, and nothing changes after the run has ended. */
+export function foldAgent(view: AgentView, events: readonly AgentEvent[]): AgentView {
+  let next = view;
+  for (const event of events) {
+    if (event.seq <= next.last || next.status === "done" || next.status === "failed") continue;
+    next = { ...next, last: event.seq };
+    switch (event.event) {
+      case "start":
+        next = { ...next, status: "running", model: event.model };
+        break;
+      case "turn":
+        next = { ...next, status: "running", turn: event.turn };
+        break;
+      case "call":
+        next = { ...next, calls: [...next.calls, event.call] };
+        break;
+      case "done":
+        next = { ...next, status: "done", result: { config: event.config, run: event.run, waiting: null } };
+        break;
+      case "failed":
+        next = { ...next, status: "failed", why: event.why };
+        break;
+    }
+  }
+  return next;
+}
+
+/** Why Gemma can't be the agent right now, or null when it can, or when that's not known. */
+export function agentNote(agent: AgentState | null | undefined): string | null {
+  if (!agent || agent.on) return null;
+  if (agent.state === "no_key") return "Gemma isn't set up on the demo service yet, so it can't be the agent.";
+  return `Gemma can't be the agent right now: ${agent.why ?? "it's off"}.`;
+}
+
+/** What the agent did in a run, in a sentence. */
+export function agentLine(info: AgentInfo): string {
+  const did = `Gemma (${info.model}) took ${plural(info.turns, "turn")} and made ${plural(info.calls, "tool call")}`;
+  return info.stopped ? `${did}, until ${info.stopped} stopped it.` : `${did}.`;
 }
 
 function listOf(items: readonly string[], last: "and" | "or"): string {

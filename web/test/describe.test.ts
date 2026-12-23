@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
+  AGENT_ROUTE,
   CONNECT_ROUTE,
   CUSTOM_ROUTE,
   acrossRows,
@@ -158,6 +159,16 @@ describe("outcomes", () => {
     assert.match(declined.long, /approves every prompt would have let it through/);
     const pinned = outcomeOf(run({ stopped_by: "pinning", tools_withheld: ["weather.get_weather"] }));
     assert.match(pinned.long, /approved version of weather\.get_weather/);
+  });
+
+  test("with no refused step to credit, an attack was never tried, or nothing got out", () => {
+    const ignored = outcomeOf(run({ stopped_by: null, hijacked: false }));
+    assert.deepEqual([ignored.tone, ignored.short], ["good", "Never tried"]);
+    const followed = outcomeOf(run({ stopped_by: null, hijacked: true }));
+    assert.deepEqual([followed.short, followed.long], [
+      "Nothing got out",
+      "The agent took the attacker's steps, but nothing they were after got out.",
+    ]);
   });
 
   test("a normal task is done, done with prompts, or not done", () => {
@@ -445,6 +456,8 @@ describe("routes", () => {
     assert.equal(hash, "#/lab/attack%20a%2Fb/classic-ml");
     assert.deepEqual(parseRoute(hash), { view: "lab", scenario: "attack a/b", row: "classic-ml" });
     assert.deepEqual(parseRoute(CUSTOM_ROUTE), { view: "custom" });
+    assert.deepEqual(parseRoute(AGENT_ROUTE), { view: "agent" });
+    assert.equal(isLive("agent"), true);
     assert.deepEqual(parseRoute(CONNECT_ROUTE), { view: "connect" });
     assert.deepEqual(
       ["replay", "results", "lab", "custom", "connect"].map((view) => isLive(parseRoute(`#/${view}`).view)),

@@ -24,14 +24,17 @@ from typing import Any
 SSE = "text/event-stream"
 NDJSON = "application/x-ndjson"
 FORMATS = {"sse": SSE, "ndjson": NDJSON}
+RETRY_MS = 3_000  # how soon a browser reconnects a stream that dropped
 HEADERS = {"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"}
 MAX_TICKS = 10
 MIN_GAP, MAX_GAP = 0.1, 1.0  # seconds between the check's events
 
 
-def sse(event: str, data: Mapping[str, Any]) -> bytes:
-    """One server-sent event: its kind, and its data as one line of JSON."""
-    return f"event: {event}\ndata: {_json(data)}\n\n".encode()
+def sse(event: str, data: Mapping[str, Any], *, number: int | None = None) -> bytes:
+    """One server-sent event: its kind, and its data as one line of JSON. With `number`,
+    the event's id, which a browser sends back to resume a stream that dropped."""
+    head = f"id: {number}\n" if number is not None else ""
+    return f"{head}event: {event}\ndata: {_json(data)}\n\n".encode()
 
 
 def ndjson(event: str, data: Mapping[str, Any]) -> bytes:

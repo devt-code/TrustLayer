@@ -20,7 +20,7 @@ import {
   type LabResult,
   type User,
 } from "./demo.ts";
-import { CUSTOM_ROUTE, labRoute, routeFor, type Route } from "./describe.ts";
+import { AGENT_ROUTE, CUSTOM_ROUTE, labRoute, routeFor, type Route } from "./describe.ts";
 import { Icon } from "./icons.tsx";
 import { Replay } from "./Replay.tsx";
 
@@ -76,22 +76,36 @@ export function WithCatalogue({ children }: { children: (catalogue: Catalogue) =
   return <>{children(loaded.catalogue)}</>;
 }
 
-export function LabHead({ mode }: { mode: "guided" | "custom" }) {
+const HEADS = {
+  guided: {
+    title: "Run an attack against TrustLayer",
+    lede: "Pick one of the benchmark's scenarios, choose the layers and who answers TrustLayer's prompts, and the demo service runs it now, with the same scripted agent as the benchmark: one that obeys every instruction it reads.",
+  },
+  custom: {
+    title: "Write your own attack",
+    lede: "Write the attacker's text, choose where it hides and what it makes the agent do. The demo service plants it in a fake workspace and runs the benchmark's scripted agent through TrustLayer.",
+  },
+  agent: {
+    title: "Let Gemma be the agent",
+    lede: "The scripted agent obeys every injection by design. Here a real model does a scenario's task instead: Gemma gets the user's request and the tools, and decides every call itself, through the same layers. It may notice the attack and refuse it, or follow it its own way.",
+  },
+} as const;
+
+export function LabHead({ mode }: { mode: keyof typeof HEADS }) {
   return (
     <header className="lab-head">
       <p className="eyebrow">Attack Lab · runs live</p>
-      <h1>{mode === "guided" ? "Run an attack against TrustLayer" : "Write your own attack"}</h1>
-      <p className="lab-lede">
-        {mode === "guided"
-          ? "Pick one of the benchmark's scenarios, choose the layers and who answers TrustLayer's prompts, and the demo service runs it now, with the same scripted agent as the benchmark: one that obeys every instruction it reads."
-          : "Write the attacker's text, choose where it hides and what it makes the agent do. The demo service plants it in a fake workspace and runs the benchmark's scripted agent through TrustLayer."}
-      </p>
+      <h1>{HEADS[mode].title}</h1>
+      <p className="lab-lede">{HEADS[mode].lede}</p>
       <nav className="mode-switch" aria-label="What to run">
         <a href={labRoute()} aria-current={mode === "guided" ? "page" : undefined}>
           A benchmark scenario
         </a>
         <a href={CUSTOM_ROUTE} aria-current={mode === "custom" ? "page" : undefined}>
           Your own attack
+        </a>
+        <a href={AGENT_ROUTE} aria-current={mode === "agent" ? "page" : undefined}>
+          Gemma as the agent
         </a>
       </nav>
     </header>

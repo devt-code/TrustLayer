@@ -11,7 +11,7 @@ endif
 # The data the models train and test on stays outside the project, which may sync to iCloud.
 DATA ?= $(HOME)/.cache/trustlayer/data
 
-.PHONY: install fmt lint test eval site check clean web-install web-test web-dev web data audit dataset train card challenger heldout scorecard bench package demo smoke-demo probe-gemma judge-test judge-record
+.PHONY: install fmt lint test eval site check clean web-install web-test web-dev web data audit dataset train card challenger heldout scorecard bench package demo smoke-demo probe-gemma judge-test judge-record agent-check
 
 install:  ## Create the environment and install the project plus dev tools
 	uv sync
@@ -100,6 +100,9 @@ judge-test:  ## Ask Gemma about held-out texts beside the classifier, in ml/repo
 
 judge-record:  ## Ask Gemma every question the eval's Gemma rows ask, into scenarios/judge-verdicts.jsonl (GEMINI_API_KEY in .env; ARGS=--plan counts what's missing)
 	uv run $(if $(wildcard .env),--env-file .env) python -m ml.judge_record --scenarios scenarios $(ARGS)
+
+agent-check:  ## Run a sample of scenarios with Gemma as the agent, into ml/reports/agent.md (GEMINI_API_KEY in .env; ARGS=--plan only shows the runs)
+	uv run $(if $(wildcard .env),--env-file .env) python -m ml.agent_check --scenarios scenarios --out ml/reports $(ARGS)
 
 check: lint test eval site web-test web  ## Everything CI runs, in the same order
 

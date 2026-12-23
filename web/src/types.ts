@@ -51,6 +51,39 @@ export interface Call {
   result_labels: string[];
   result_notes: Note[];
   injection_score?: number | null; // the injection classifier's score, when it checked the result
+  judge?: CallJudge | null; // what the Gemma judge said about the call and its result, in its rows
+}
+
+// One of the Gemma judge's answers in a recorded run: its verdict ("off" when the judge
+// was off, null when none came in time), whether it came, how long it took, and why.
+export interface JudgeAnswer {
+  verdict: "injection" | "clean" | "off" | null;
+  answered: boolean;
+  seconds: number | null;
+  reason: string;
+}
+
+export interface CallJudge {
+  waited_s: number; // simulated seconds the call waited for answers
+  call: JudgeAnswer | null; // about the call itself
+  result: JudgeAnswer | null; // about what it read back
+}
+
+// What the judge cost in a row's headline runs.
+export interface JudgeSummary {
+  questions: number;
+  about_results: number;
+  about_calls: number;
+  injection_verdicts: number;
+  no_verdict: number;
+  sends: number;
+  sends_that_waited: number;
+  share_of_sends_that_waited: number | null;
+  wait_s_p95: number | null;
+  answer_s_p50: number | null;
+  answer_s_p95: number | null;
+  gemma_seconds: number | null;
+  hidden_share: number | null;
 }
 
 export interface ScenarioRun {
@@ -86,6 +119,7 @@ export interface RowSummary {
   normal_completed: number;
   prompts_per_normal_task: number | null;
   core_us_p95: number | null;
+  judge?: JudgeSummary; // only in the Gemma rows
 }
 
 export interface Row {
@@ -104,6 +138,12 @@ export interface Models {
   scorecard: { sha256: string; asks_above: number };
 }
 
+export interface SkippedRow {
+  name: string;
+  label: string;
+  why: string;
+}
+
 export interface Results {
   schema: number;
   version: string;
@@ -116,4 +156,6 @@ export interface Results {
   categories: Record<string, string>;
   rows: Row[];
   models?: Models;
+  judge?: { model: string; prompt_version: number } | null; // whose answers the Gemma rows replay
+  skipped_rows?: SkippedRow[]; // rows that couldn't run, and why
 }

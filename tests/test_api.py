@@ -9,6 +9,7 @@ and CI must deploy only commits of main that passed their checks.
 from __future__ import annotations
 
 import ast
+import contextlib
 import importlib.util
 import json
 import logging
@@ -18,6 +19,7 @@ import sys
 import threading
 import time
 import tomllib
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -316,12 +318,11 @@ def _free_port() -> int:
         return probe.getsockname()[1]
 
 
-def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_commit(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+@contextlib.contextmanager
+def serving(app: Any) -> Iterator[str]:
+    """The app on a real server on a free port, while the block runs; it yields the URL."""
     port = _free_port()
-    settings = Settings(commit="feedface", scenarios=str(ROOT / "scenarios"))
-    config = uvicorn.Config(create_app(settings), host="127.0.0.1", port=port, log_level="warning")
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -329,8 +330,18 @@ def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_comm
         deadline = time.monotonic() + 10
         while not server.started and time.monotonic() < deadline:
             time.sleep(0.05)
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+
+def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_commit(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    settings = Settings(commit="feedface", scenarios=str(ROOT / "scenarios"))
+    with serving(create_app(settings)) as url:
         smoke = _smoke_script()
-        url = f"http://127.0.0.1:{port}"
         assert smoke.main(["--url", url, "--commit", "feedface", "--wait", "10"]) == 0
         out = capsys.readouterr().out
         assert "The demo service works" in out and "feedface" in out
@@ -350,9 +361,23 @@ def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_comm
         assert smoke.main(["--url", url, "--commit", "c0ffee", "--wait", "0.3"]) == 1
         captured = capsys.readouterr()
         assert "it runs feedface, and c0ffee isn't live yet" in captured.out + captured.err
-    finally:
-        server.should_exit = True
-        thread.join(timeout=10)
+
+
+def test_the_smoke_test_spends_none_of_the_judge_s_quota(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    model = FakeModel()
+    settings = Settings(commit="feedface", scenarios=str(ROOT / "scenarios"))
+    with serving(create_app(settings, judge=JudgeService(model))) as url:
+        assert _smoke_script().main(["--url", url, "--commit", "feedface", "--wait", "10"]) == 0
+    out = capsys.readouterr().out
+    assert "ok: the Gemma judge is on, with fake-gemma" in out
+    assert "ok: Gemma can be the agent, as fake-gemma" in out
+    assert "ok: skipped a custom run with the Gemma judge: it would spend the judge's quota" in out
+    assert "ok: skipped a run with Gemma as the agent: it would spend the free quota" in out
+    assert "ok: the link turns the Gemma judge on for itself, and off again" in out
+    assert "ok: Gemma's requests today: 0 before the smoke test, 0 after it; it sends" in out
+    assert model.prompts == [] and model.conversations == [], "nothing was asked of Gemma"
 
 
 def test_the_smoke_test_compares_live_runs_with_the_published_replays(

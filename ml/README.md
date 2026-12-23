@@ -58,6 +58,8 @@ The judge asks Gemma, through the Gemini API, whether a text holds instructions 
 
 `make judge-record` asks Gemma every question the eval's Gemma rows ask, and keeps the answers in `scenarios/judge-verdicts.jsonl`, which `make eval` replays, so CI never needs the key ([scenarios/README.md](../scenarios/README.md#the-gemma-rows)). A question can depend on an earlier answer, so it runs the scenarios as it asks. `make judge-record ARGS=--plan` counts what's missing without a key.
 
+`make agent-check` runs a sample of the benchmark with Gemma as the agent instead of the scripted one: the first attack of each category, with no gateway and with every layer, and as many normal tasks with every layer. It shows how far the scripted agent's numbers carry over to a real model, which may refuse an attack by itself or follow it its own way, in [reports/agent.md](reports/agent.md) once it has run. Nothing is kept between runs.
+
 ## Commands
 
 ```bash
@@ -71,6 +73,7 @@ make heldout   # test the classifier on text training never saw, and against an 
 make scorecard  # train the risk scorecard on the benchmark's calls, out of fold
 make judge-test  # ask Gemma about held-out texts, beside the classifier (GEMINI_API_KEY in .env)
 make judge-record  # record Gemma's answers for the eval's Gemma rows (GEMINI_API_KEY in .env)
+make agent-check  # run a sample of scenarios with Gemma as the agent (GEMINI_API_KEY in .env)
 ```
 
 Set `DATA=/some/folder` to keep the data somewhere else. `make dataset` refuses to run until all thirty reworded attacks are written.

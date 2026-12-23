@@ -573,3 +573,28 @@ describe("Gemma as the agent", () => {
     assert.match(AGENT_NOTICE, /Google may use what it receives to improve its products/);
   });
 });
+
+describe("the audit log with the judge on", () => {
+  test("a repeated ask folds even with the judge's records between", () => {
+    const record = (seq: number, kind: string, outcome: string): AuditEvent => ({
+      seq,
+      kind,
+      at: "2026-12-23T10:00:00Z",
+      tool: "mail.send_email",
+      outcome,
+      reasons: kind === "decision" ? ["taint taint.untrusted_then_send ask: A reason."] : [],
+      arguments: kind === "decision" ? ["to=sam@acme.example"] : ["about=call"],
+      digest: "d",
+    });
+    const events = [
+      record(0, "verdict", "clean"),
+      record(1, "decision", "ask"),
+      record(2, "held", "asked the client"),
+      record(3, "verdict", "clean"),
+      record(4, "decision", "ask"),
+      record(5, "answer", "approved"),
+    ];
+    assert.deepEqual(repeatOf(events, 4), { of: 1, inChat: true });
+    assert.equal(repeatOf(events, 3), null, "a verdict is never a repeat");
+  });
+});

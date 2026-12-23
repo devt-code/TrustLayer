@@ -4,14 +4,16 @@ import {
   formatTime,
   headlineOf,
   isFailure,
+  judgeCards,
   outcomeOf,
   percent,
   resultsRoute,
   routeFor,
   runTime,
+  skippedNotes,
 } from "./describe.ts";
 import { Icon } from "./icons.tsx";
-import type { Results, Row, ScenarioRun } from "./types.ts";
+import type { JudgeSummary, Results, Row, ScenarioRun } from "./types.ts";
 
 type Filter = "all" | "attack" | "normal" | "failures";
 
@@ -77,6 +79,12 @@ export function ResultsTable({ results, row }: { results: Results; row: Row }) {
           detail="95th percentile, measured during the eval"
         />
       </div>
+      {summary.judge && <JudgeCards summary={summary.judge} />}
+      {skippedNotes(results.skipped_rows).map((note) => (
+        <p key={note} className="configs-note">
+          {note}
+        </p>
+      ))}
 
       <div className="table-tools" role="group" aria-label="Show">
         {FILTERS.map((option) => (
@@ -124,6 +132,18 @@ export function ResultsTable({ results, row }: { results: Results; row: Row }) {
         </table>
       </div>
     </section>
+  );
+}
+
+/** What the Gemma judge cost in this row: the sends that waited for it, and how much of its
+ * time the agent's own work hid. Answers are recorded, and placed in simulated time. */
+function JudgeCards({ summary }: { summary: JudgeSummary }) {
+  const cards = judgeCards(summary);
+  return (
+    <div className="cards">
+      <Card value={cards.waited} label="sends that waited for Gemma" detail={cards.waitedDetail} />
+      <Card value={cards.hidden} label="of Gemma's time hidden" detail={cards.hiddenDetail} />
+    </div>
   );
 }
 

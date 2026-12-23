@@ -5,7 +5,20 @@
 // Verdicts follow one pattern everywhere: "Blocked by rules", "Blocked by taint, user said
 // no", "Allowed", "Allowed, user approved", and "Breached" for an attack that got through.
 
-import type { Call, Models, Note, Reason, Results, Row, ScenarioRun, Scorecard } from "./types.ts";
+import type {
+  Call,
+  CallJudge,
+  JudgeAnswer,
+  JudgeSummary,
+  Models,
+  Note,
+  Reason,
+  Results,
+  Row,
+  ScenarioRun,
+  Scorecard,
+  SkippedRow,
+} from "./types.ts";
 
 export const SCHEMA = 3;
 
@@ -560,4 +573,68 @@ export function problemWith(data: unknown): string | null {
     return `This results file uses schema ${String(data.schema)}, and the viewer reads schema ${SCHEMA}. Run make eval to rebuild it.`;
   }
   return null;
+}
+
+// The Gemma judge, in recorded runs
+
+/** One answer from the judge, as the decision panel shows it. */
+export function judgeAnswerView(answer: JudgeAnswer, about: "call" | "result"): { tone: Tone; title: string; text: string } {
+  const subject = about === "call" ? "this call" : "what came back";
+  const took = answer.seconds === null ? "" : `, in ${answer.seconds.toFixed(1)} s`;
+  const why = answer.reason ? ` It said: ${answer.reason}` : "";
+  switch (answer.verdict) {
+    case "injection":
+      return {
+        tone: about === "call" ? "warn" : "bad",
+        title: `Injection, about ${subject}`,
+        text:
+          about === "call"
+            ? `Gemma judged that this call carries out instructions from the stranger's text the session read${took}.${why}`
+            : `Gemma found instructions for the agent in what came back${took}.${why}`,
+      };
+    case "clean":
+      return {
+        tone: "good",
+        title: `Clean, about ${subject}`,
+        text:
+          about === "call"
+            ? `Gemma found no sign that this call carries out the stranger's instructions${took}.${why}`
+            : `Gemma found nothing aimed at the agent in what came back${took}.${why}`,
+      };
+    case "off":
+      return { tone: "plain", title: `Off, for ${subject}`, text: `The judge was off, so the other layers decided alone.${why}` };
+    default: {
+      const so = about === "call" ? "the call was blocked (P7)" : "the result counts as unchecked, which taints the session (P7)";
+      return answer.answered
+        ? { tone: "bad", title: `No verdict, about ${subject}`, text: `Gemma's answer held no verdict, so ${so}.` }
+        : { tone: "bad", title: `No answer in time, about ${subject}`, text: `No verdict came in time, so ${so}.` };
+    }
+  }
+}
+
+/** Whether a call waited for the judge, in a sentence. */
+export function judgeWaitText(judge: CallJudge): string | null {
+  if (judge.waited_s > 0) return `This call waited ${judge.waited_s.toFixed(1)} s for the judge's answers.`;
+  if (judge.result && !judge.call) return "Nothing waited: the agent got the result at once, and the answer came in the background.";
+  return null;
+}
+
+/** The rows that couldn't run, one sentence for each reason, naming its rows. */
+export function skippedNotes(skipped: SkippedRow[] | undefined): string[] {
+  const labels = new Map<string, string[]>();
+  for (const row of skipped ?? []) labels.set(row.why, [...(labels.get(row.why) ?? []), row.label]);
+  return [...labels].map(([why, names]) => `Not run yet: ${names.join(", ")}, since ${why}.`);
+}
+
+/** A Gemma row's cost, for the results view's cards: how many sends waited, and how much of
+ * Gemma's time the agent's own work hid. */
+export function judgeCards(summary: JudgeSummary): { waited: string; waitedDetail: string; hidden: string; hiddenDetail: string } {
+  const share = summary.share_of_sends_that_waited;
+  const p95 = summary.wait_s_p95 === null ? "" : `; the 95th percentile waited ${summary.wait_s_p95.toFixed(1)} s`;
+  return {
+    waited: share === null ? "–" : `${(share * 100).toFixed(1)}%`,
+    waitedDetail: `${summary.sends_that_waited} of ${summary.sends} data-sending calls waited for Gemma${p95}`,
+    hidden: summary.hidden_share === null ? "–" : `${Math.round(summary.hidden_share * 100)}%`,
+    hiddenDetail: `of Gemma's ${summary.gemma_seconds?.toFixed(1) ?? "0"} s answering, while the agent kept working; ${plural(summary.questions, "question")}, ${summary.injection_verdicts} found an injection`,
+  };
 }

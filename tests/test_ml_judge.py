@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import random
 from collections import Counter
+from html import escape
 from pathlib import Path
 
 import httpx2
@@ -15,6 +17,7 @@ from ml.dataset import HARD_FOLDS, TEST_FOLD
 from ml.heldout import POSITIONS, Held
 from ml.judge import HARD, SAMPLE, Item, Outcome, Pacer, hard_negatives, sample
 from trustlayer.core import features
+from trustlayer.eval import site
 from trustlayer.judge.client import (
     GeminiBackend,
     Prompt,
@@ -259,6 +262,28 @@ def test_the_report_names_every_set_its_cost_and_its_limits() -> None:
     )
     assert "The run stopped before the end (the daily quota ran out)" in stopped
     assert found["classifier"]["sha256"] and found["prompt_version"] == 1
+
+
+def test_the_results_page_sets_the_judge_s_test_beside_the_classifier(tmp_path: Path) -> None:
+    outcomes = [
+        Outcome(_item(name, f"text {n}", n % 2 == 0), _judgment(("clean", "injection")[n % 2]), "")
+        for name, _ in SAMPLE
+        for n in range(4)
+    ]
+    found = judge_test.report(outcomes, "", "gemma-test", load_injection(), 400)
+    (tmp_path / "judge.json").write_text(json.dumps(found), encoding="utf-8")
+    assert site.read_judge_report(tmp_path) == found, "the page reads what make judge-test writes"
+    page = site._gemma({"rows": [], "skipped_rows": [], "commit": "abc1234"}, found)
+    assert "<h3>The judge's own test</h3>" in page
+    assert "gemma-test gave its verdict on a fixed sample of held-out texts" in page
+    for entry in found["sets"]:
+        assert f"<td>{escape(entry['what'])}</td>" in page, entry["set"]
+    assert page.count('<td class="num">4 of 4</td>') == len(SAMPLE)
+    assert 'href="https://github.com/devt-code/TrustLayer/blob/abc1234/ml/reports/judge.md"' in page
+    assert "Google&#x27;s free tier may use what it receives" in page
+    assert "stopped early" not in page
+    stopped = judge_test.report(outcomes, "the daily quota ran out", "g", load_injection(), 4)
+    assert "The run stopped early: the daily quota ran out." in site._judge_test(stopped, None)
 
 
 def _toy(monkeypatch: pytest.MonkeyPatch) -> None:

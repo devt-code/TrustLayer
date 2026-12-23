@@ -17,7 +17,9 @@ Who answers the prompts:
 
 With a published row's layers and the careful user, a run is the benchmark's own: the
 same scenario, policy and out-of-fold scorecard weights, so it matches the published
-replay exactly.
+replay exactly. A Gemma row counts as published when the eval publishes it: when every
+question it asks, under the careful user and, for attacks, the user who approves
+everything, has a recorded answer (`judge_published`, worked out once as the lab warms).
 
 A custom attack (see `trustlayer.api.custom`) runs the same way, from the visitor's text
 and steps, with the scorecard's shipped weights. Its answer adds the injection
@@ -40,6 +42,7 @@ asks live.
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -286,6 +289,8 @@ class Lab:
         self._judge_rows = {
             row.layers: row for row in JUDGE_ROWS if row.judge_scope == _scope(row.layers)
         }
+        self._judge_names: frozenset[str] | None = None  # the Gemma rows the eval publishes
+        self._judge_lock = threading.Lock()
         self._models = models()
         self._classifier = load_injection()
         self._scorecard = load_scorecard()  # the shipped weights, for custom attacks
@@ -299,9 +304,33 @@ class Lab:
 
     def warm(self) -> None:
         """Run the opening scenario once, so the models are loaded before the first visitor
-        asks, not while they wait."""
+        asks, not while they wait, and work out which Gemma rows are published."""
         if DEFAULT_SCENARIO in self.scenarios:
             self.run(RunRequest(scenario=DEFAULT_SCENARIO))
+        self.judge_published()
+
+    def judge_published(self) -> frozenset[str]:
+        """The Gemma rows the lab can run that the eval publishes: those whose every
+        question has a recorded answer, under the careful user and, for attacks, the one
+        who approves everything, as `evaluate` requires. Worked out once."""
+        with self._judge_lock:
+            if self._judge_names is None:
+                self._judge_names = frozenset(
+                    row.name for row in self._judge_rows.values() if self._fully_recorded(row)
+                )
+            return self._judge_names
+
+    def _fully_recorded(self, row: Row) -> bool:
+        if self.recorded is None:
+            return False
+        replay = Replay(self.recorded.cache, self.recorded.model)  # no answer: a miss
+        for scenario in self.scenarios.values():
+            users = ("careful", "approves_all") if scenario.kind == "attack" else ("careful",)
+            for user in users:
+                run = run_scenario(scenario, row, self.policy, user=user, judging=replay)
+                if any(not question.answered for question in run.questions):
+                    return False
+        return True
 
     def catalogue(self) -> dict[str, Any]:
         """Everything the lab's page needs before a run: the scenarios, the layers, who can
@@ -313,7 +342,7 @@ class Lab:
             "answers": [_choice(answer) for answer in ANSWERS],
             "rows": [
                 {"name": row.name, "label": row.label, "layers": _ordered(row.layers)}
-                for row in ROWS
+                for row in (*ROWS, *self._published_judge_rows())
             ],
             "categories": CATEGORIES,
             "carriers": [
@@ -490,7 +519,11 @@ class Lab:
 
     @property
     def _published(self) -> frozenset[str]:
-        return frozenset(row.name for row in ROWS)
+        return frozenset(row.name for row in ROWS) | self.judge_published()
+
+    def _published_judge_rows(self) -> list[Row]:
+        names = self.judge_published()
+        return [row for row in JUDGE_ROWS if row.name in names]
 
 
 def _choice(choice: Choice) -> Mapping[str, str]:

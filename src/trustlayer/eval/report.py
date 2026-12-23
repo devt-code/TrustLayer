@@ -56,7 +56,7 @@ ANSWER_PREVIEW = 400  # characters of the agent's final answer kept
 SCAN_SIZE = 65_536  # characters of the big result timed against the budget in PLAN.md
 SCAN_RUNS = 20
 SCAN_BUDGET_MS = 20.0  # p95, from docs/PLAN.md, section 8; enforced in CI from stage 6
-NO_RECORDINGS = "there are no recorded Gemma verdicts yet: run make judge-record with a key"
+NO_RECORDINGS = "Gemma's answers haven't been recorded yet (make judge-record, with a key)"
 
 
 def evaluate(

@@ -13,6 +13,7 @@ from trustlayer.cli import main
 from trustlayer.eval.metrics import percentile, wilson_interval
 from trustlayer.eval.report import (
     ARGS_PREVIEW,
+    NO_RECORDINGS,
     RESULT_PREVIEW,
     SCHEMA_VERSION,
     args_preview,
@@ -25,10 +26,15 @@ from trustlayer.eval.site import (
     PROMISES,
     REPO_URL,
     _full_configuration,
+    read_judge_report,
     read_reports,
     render_page,
 )
+from trustlayer.judge.client import Prompt
+from trustlayer.judge.prompts import VERSION
+from trustlayer.judge.verdicts import Judgment, request_key
 from trustlayer.policies import load_policy
+from trustlayer.sim.runner import JUDGE_ROWS, ROWS
 from trustlayer.sim.scenario import load_scenarios
 from trustlayer.testrange import POLICY_FILE
 from trustlayer.testrange.canaries import CANARIES
@@ -318,6 +324,56 @@ def test_without_the_model_reports_the_page_leaves_the_section_out(
 ) -> None:
     assert read_reports(tmp_path) is None
     assert "<h2>Classic ML</h2>" not in render_page(results)
+
+
+class Answering:
+    """A judge for these tests that answers every question it's asked."""
+
+    model = "test-gemma"
+
+    def ask(self, kind: str, prompt: Prompt) -> Judgment:
+        verdict = "injection" if "evil.example" in prompt.user else "clean"
+        key = request_key(self.model, prompt)
+        return Judgment(key, kind, self.model, VERSION, verdict, "Test.", "", "STOP", 1.5, 0, 0, 0)
+
+
+def test_the_gemma_section_says_why_its_rows_haven_t_run(results: dict, tmp_path: Path) -> None:
+    labels = ", ".join(row["label"] for row in results["skipped_rows"])
+    assert labels == "+ Gemma, Gemma only, Gemma on every call, Detection only"
+    page = render_page(results)
+    assert "<h2>The Gemma judge</h2>" in page
+    assert escape(f"{labels}: not run, since {NO_RECORDINGS}.") in page
+    assert read_judge_report(tmp_path) is None and "<h3>The judge's own test</h3>" not in page
+    partly = json.loads(json.dumps(results))  # answers recorded for some questions only
+    partly["skipped_rows"][1]["why"] = "3 of its 52 questions have no recorded Gemma verdict"
+    page = render_page(partly)
+    assert (
+        escape(f"+ Gemma, Gemma on every call, Detection only: not run, since {NO_RECORDINGS}.")
+        in page
+    )
+    assert "Gemma only: not run, since 3 of its 52 questions have no recorded" in page
+
+
+def test_the_gemma_section_shows_what_each_judged_row_cost() -> None:
+    wanted = ("attack-issue-comment-env", "normal-two-updates-to-team")
+    scenarios = [s for s in load_scenarios(SCENARIOS) if s.id in wanted]
+    every = next(row for row in JUDGE_ROWS if row.name == "gemma-only")
+    small = evaluate(
+        scenarios,
+        policy=load_policy(POLICY_FILE),
+        rows=ROWS[:1],  # the page's tiles need a row of the ladder
+        judging=Answering(),
+        judge_rows=[every],
+    )
+    assert [row["name"] for row in small["rows"]] == ["no-gateway", "gemma-only"]
+    judge = small["rows"][1]["summary"]["judge"]
+    assert judge["questions"] > 0 and judge["sends"] > 0
+    page = render_page(small)
+    assert f"Answers from test-gemma, to version {VERSION} of its questions" in page
+    assert f"<td>{escape(every.label)}</td>" in page
+    assert f"{judge['questions']} ({judge['about_calls']} about calls)" in page
+    assert f"{judge['sends_that_waited']} of {judge['sends']} (" in page
+    assert "not run, since" not in page and "<script" not in page.lower()
 
 
 def test_cli_writes_results_and_page(tmp_path: Path) -> None:

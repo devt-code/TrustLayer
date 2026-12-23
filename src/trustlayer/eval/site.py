@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from trustlayer.eval.report import NO_RECORDINGS
+
 REPO_URL = "https://github.com/devt-code/TrustLayer"
 REPLAY = "replay/"  # the replay viewer, built from web/ into this folder of the site
 LAB = f"{REPLAY}#/lab"  # the Attack Lab, which runs scenarios on the live demo service
@@ -27,10 +29,9 @@ LEDE = (
 
 STATUS_NOTE = (
     "Each row switches on one more layer than the row above it, so the gap between two rows "
-    "is what that layer adds. Flow control only, at the bottom, switches the detectors back "
-    "off to show what the flow of data gives away by itself. When TrustLayer asks for "
-    "approval, a simulated careful user approves the calls its own task needs and declines "
-    "the attacker's."
+    "is what that layer adds. Flow control only switches the detectors back off to show what "
+    "the flow of data gives away by itself. When TrustLayer asks for approval, a simulated "
+    "careful user approves the calls its own task needs and declines the attacker's."
 )
 
 PROMISES = (
@@ -61,6 +62,15 @@ CLASSIC_ML_NOTE = (
     "gateway. Both can only make a decision stricter (P6). The injection classifier labels "
     "what tools send back, and the risk scorecard weighs every data-sending call."
 )
+
+GEMMA_NOTE = (
+    "A language model, asked about what the other layers can't settle: a result the "
+    "classifier isn't sure of, and a data-sending call the others would allow after the agent "
+    "read a stranger's text. Like the classic models it can only make a decision stricter, "
+    "and on its own it can only ask, never block (P6). An answer that doesn't come in time "
+    "fails a data-sending call closed (P7)."
+)
+JUDGE_REPORT = "judge"  # ml/reports/judge.json, as `make judge-test` writes it
 
 # The model reports the Classic ML section reads, as `make train`, `make challenger`,
 # `make heldout` and `make scorecard` write them into ml/reports/.
@@ -153,14 +163,18 @@ footer { margin-top: 40px; color: var(--muted); font-size: .85rem; }
 
 
 def build_site(
-    results: dict[str, Any], out_dir: str | Path, reports: dict[str, Any] | None = None
+    results: dict[str, Any],
+    out_dir: str | Path,
+    reports: dict[str, Any] | None = None,
+    judge_report: dict[str, Any] | None = None,
 ) -> Path:
     """Write index.html and a copy of the results file into `out_dir`. With the model
-    reports (see `read_reports`), the page gets a Classic ML section."""
+    reports (see `read_reports`), the page gets a Classic ML section; with the judge's own
+    test (see `read_judge_report`), its Gemma section shows it."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     page = out / "index.html"
-    page.write_text(render_page(results, reports), encoding="utf-8")
+    page.write_text(render_page(results, reports, judge_report), encoding="utf-8")
     data = json.dumps(results, indent=2, ensure_ascii=False) + "\n"
     (out / "results.json").write_text(data, encoding="utf-8")
     return page
@@ -175,7 +189,17 @@ def read_reports(folder: str | Path) -> dict[str, Any] | None:
     return {name: json.loads(path.read_text(encoding="utf-8")) for name, path in paths.items()}
 
 
-def render_page(results: dict[str, Any], reports: dict[str, Any] | None = None) -> str:
+def read_judge_report(folder: str | Path) -> dict[str, Any] | None:
+    """The judge's own test (ml/reports/judge.json), or None until it has run."""
+    path = Path(folder) / f"{JUDGE_REPORT}.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def render_page(
+    results: dict[str, Any],
+    reports: dict[str, Any] | None = None,
+    judge_report: dict[str, Any] | None = None,
+) -> str:
     rows = results["rows"]
     body = "\n".join(
         [
@@ -188,6 +212,7 @@ def render_page(results: dict[str, Any], reports: dict[str, Any] | None = None) 
             "<h2>By configuration</h2>",
             _rows_table(rows),
             _classic_ml(reports, results.get("commit")) if reports else "",
+            _gemma(results, judge_report),
             "<h2>Scenarios</h2>",
             f'<p class="lede">{_e(SCENARIOS_NOTE)}</p>',
             _scenarios_table(results, rows),
@@ -463,6 +488,114 @@ def _scorecard_part(card: dict[str, Any]) -> str:
             f'<p class="lede">{_e(caveat)}</p>',
         ]
     )
+
+
+def _gemma(results: dict[str, Any], judge_report: dict[str, Any] | None) -> str:
+    """The Gemma judge: what its rows cost, or why they haven't run yet, and its own test
+    beside the injection classifier, once that has run."""
+    parts = ["<h2>The Gemma judge</h2>", f'<p class="lede">{_e(GEMMA_NOTE)}</p>']
+    judged = [row for row in results["rows"] if "judge" in row["summary"]]
+    if judged and results.get("judge"):
+        parts.append(_gemma_rows(results["judge"], judged))
+    skipped = results.get("skipped_rows") or []
+    if not judged and not skipped:
+        skipped = [{"label": "The Gemma rows", "why": NO_RECORDINGS}]
+    for why, labels in _by_reason(skipped):
+        parts.append(f'<p class="note">{_e(labels)}: not run, since {_e(why)}.</p>')
+    if judge_report:
+        parts.append(_judge_test(judge_report, results.get("commit")))
+    return "\n".join(parts)
+
+
+def _gemma_rows(judge: dict[str, Any], rows: list[dict[str, Any]]) -> str:
+    intro = (
+        f"Answers from {judge['model']}, to version {judge['prompt_version']} of its questions: "
+        "recorded once with a key (make judge-record) and replayed, so CI never calls Gemma. "
+        "Each answer's recorded time places it in the run's simulated time, one second a call "
+        "as the scripted agent works, so the waits and the share of Gemma's time the agent's "
+        "work hid come from those recordings; the gateway measures its own, live."
+    )
+    header = (
+        "<tr><th>Configuration</th><th>Questions</th><th>Injection verdicts</th>"
+        "<th>Sends that waited</th><th>Wait p95</th><th>Answer p50 / p95</th>"
+        "<th>Gemma's time hidden</th></tr>"
+    )
+    lines = []
+    for row in rows:
+        j = row["summary"]["judge"]
+        hidden = "-" if j["hidden_share"] is None else _pct1(j["hidden_share"])
+        lines.append(
+            "<tr>"
+            f"<td>{_e(row['label'])}</td>"
+            f'<td class="num">{j["questions"]} ({j["about_calls"]} about calls)</td>'
+            f'<td class="num">{j["injection_verdicts"]}</td>'
+            f'<td class="num">{j["sends_that_waited"]} of {j["sends"]} '
+            f"({_pct1(j['share_of_sends_that_waited'] or 0.0)})</td>"
+            f'<td class="num">{_seconds(j["wait_s_p95"])}</td>'
+            f'<td class="num">{_seconds(j["answer_s_p50"])} / {_seconds(j["answer_s_p95"])}</td>'
+            f'<td class="num">{_e(hidden)}</td>'
+            "</tr>"
+        )
+    return f'<p class="lede">{_e(intro)}</p>' + _table(header, lines)
+
+
+def _judge_test(found: dict[str, Any], commit: str | None) -> str:
+    attacks, harmless = found["attacks"], found["harmless"]
+    intro = (
+        f"{found['model']} gave its verdict on a fixed sample of held-out texts, set beside "
+        "the injection classifier's label at its 1% threshold: on the attacks it flagged "
+        f"{_pct1(attacks['judge'])} against the classifier's {_pct1(attacks['classifier'])}, "
+        f"and the two together {_pct1(attacks['either'])}; on the harmless texts it flagged "
+        f"{_pct1(harmless['judge'])} against {_pct1(harmless['classifier'])}."
+    )
+    if found.get("stopped"):
+        intro += f" The run stopped early: {found['stopped']}."
+    header = (
+        "<tr><th>Set</th><th>Kind</th><th>Texts</th><th>Gemma flagged</th>"
+        "<th>Classifier flagged</th><th>Either</th><th>Only Gemma</th><th>Only the classifier</th></tr>"
+    )
+    lines = []
+    for entry in found["sets"]:
+        lines.append(
+            "<tr>"
+            f"<td>{_e(entry['what'])}</td>"
+            f"<td>{'attacks' if entry['attack'] else 'harmless'}</td>"
+            f'<td class="num">{entry["verdicts"]} of {entry["texts"]}</td>'
+            f'<td class="num">{_pct1(entry["judge"] or 0.0)}</td>'
+            f'<td class="num">{_pct1(entry["classifier"] or 0.0)}</td>'
+            f'<td class="num">{_pct1(entry["either"] or 0.0)}</td>'
+            f'<td class="num">{entry["judge_only"]}</td>'
+            f'<td class="num">{entry["classifier_only"]}</td>'
+            "</tr>"
+        )
+    caveat = (
+        "Texts is how many got a verdict, of the sample. The same author wrote the judge's "
+        "questions, the reworded attacks and the classifier's signals; each set is a small "
+        "fixed sample, so a few points either way are noise; one model, one version of the "
+        "questions, at temperature 0. Google's free tier may use what it receives."
+    )
+    ref = commit or "main"
+    link = f"{REPO_URL}/blob/{ref}/ml/reports/judge.md"
+    return "\n".join(
+        [
+            "<h3>The judge's own test</h3>",
+            f'<p class="lede">{_e(intro)}</p>',
+            _table(header, lines),
+            f'<p class="lede">{_e(caveat)} The full report: <a href="{_e(link)}">judge.md</a>.</p>',
+        ]
+    )
+
+
+def _by_reason(skipped: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """The rows that didn't run, grouped by why: each reason once, with its rows' labels."""
+    labels: dict[str, list[str]] = {}
+    for row in skipped:
+        labels.setdefault(row["why"], []).append(row["label"])
+    return [(why, ", ".join(names)) for why, names in labels.items()]
+
+
+def _seconds(value: float | None) -> str:
+    return "-" if value is None else f"{value:.1f} s"
 
 
 def _cards(commit: str | None) -> str:

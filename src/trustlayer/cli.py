@@ -29,7 +29,7 @@ from typing import Any
 from trustlayer import __version__
 from trustlayer.core import PolicyError
 from trustlayer.eval.report import evaluate, format_summary, write_results
-from trustlayer.eval.site import build_site, read_reports
+from trustlayer.eval.site import build_site, read_judge_report, read_reports
 from trustlayer.gateway.setup import CLIENTS
 from trustlayer.policies import load_policy
 from trustlayer.sim.judging import VERDICTS, Replay
@@ -597,9 +597,12 @@ def _site(results_path: str, out: str, reports_dir: str) -> int:
         return 2
     results = json.loads(path.read_text(encoding="utf-8"))
     reports = read_reports(reports_dir)
-    page = build_site(results, out, reports)
+    judge_report = read_judge_report(reports_dir)
+    page = build_site(results, out, reports, judge_report)
     if reports is None:
         print(f"No model reports in {reports_dir}, so the page has no Classic ML section.")
+    if judge_report is None:
+        print(f"No judge report in {reports_dir} yet, so the Gemma section leaves its test out.")
     print(f"Wrote {page}")
     return 0
 

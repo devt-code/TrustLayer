@@ -573,8 +573,17 @@ export interface Repeat {
 /** Whether the decision at `index` repeats the one two records before it, with the record
  * between them asking the user about that call, and the user's answer right after it. */
 export function repeatOf(events: readonly AuditEvent[], index: number): Repeat | null {
-  if (index < 2) return null;
-  const [first, held, event, answer] = [events[index - 2], events[index - 1], events[index], events[index + 1]];
+  // The judge's own records can sit between these four; they don't count here.
+  const near = (from: number, step: number): AuditEvent | undefined => {
+    let at = from + step;
+    while (events[at]?.kind === "verdict") at += step;
+    return events[at];
+  };
+  const event = events[index];
+  if (event?.kind === "verdict") return null;
+  const held = near(index, -1);
+  const first = held ? near(events.indexOf(held), -1) : undefined;
+  const answer = near(index, 1);
   if (first?.kind !== "decision" || held?.kind !== "held" || event?.kind !== "decision") return null;
   if (answer?.kind !== "answer") return null;
   const same =

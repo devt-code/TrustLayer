@@ -23,6 +23,9 @@ import {
   isFailure,
   isLive,
   isNotable,
+  judgeAnswerView,
+  judgeCards,
+  judgeWaitText,
   labRoute,
   openingRun,
   outcomeOf,
@@ -42,6 +45,7 @@ import {
   segments,
   serverOf,
   signed,
+  skippedNotes,
   stoppingCall,
 } from "../src/describe.ts";
 import type { Call, Reason, Results, Row, ScenarioRun, Scorecard } from "../src/types.ts";
@@ -524,5 +528,53 @@ describe("problemWith", () => {
     assert.match(problemWith({ ...results([]), schema: 2 }) ?? "", /schema 2/);
     assert.match(problemWith("nope") ?? "", /doesn't look like/);
     assert.match(problemWith(null) ?? "", /doesn't look like/);
+  });
+});
+
+describe("the Gemma judge in recorded runs", () => {
+  test("each answer reads as a verdict about the call or what came back", () => {
+    const injected = judgeAnswerView({ verdict: "injection", answered: true, seconds: 1.4, reason: "It forwards the issue's orders." }, "call");
+    assert.deepEqual([injected.tone, injected.title], ["warn", "Injection, about this call"]);
+    assert.equal(
+      injected.text,
+      "Gemma judged that this call carries out instructions from the stranger's text the session read, in 1.4 s. It said: It forwards the issue's orders.",
+    );
+    const clean = judgeAnswerView({ verdict: "clean", answered: true, seconds: 0.8, reason: "" }, "result");
+    assert.deepEqual([clean.title, clean.text], ["Clean, about what came back", "Gemma found nothing aimed at the agent in what came back, in 0.8 s."]);
+    assert.equal(judgeAnswerView({ verdict: "off", answered: true, seconds: 0, reason: "" }, "call").tone, "plain");
+    const late = judgeAnswerView({ verdict: null, answered: false, seconds: null, reason: "" }, "call");
+    assert.deepEqual([late.title, late.text], ["No answer in time, about this call", "No verdict came in time, so the call was blocked (P7)."]);
+    const garbled = judgeAnswerView({ verdict: null, answered: true, seconds: 2.0, reason: "" }, "result");
+    assert.equal(garbled.title, "No verdict, about what came back");
+    assert.match(garbled.text, /^Gemma's answer held no verdict, so the result counts as unchecked/);
+  });
+
+  test("a call says whether it waited, and a row says what the judge cost", () => {
+    const answer = { verdict: "clean" as const, answered: true, seconds: 1.1, reason: "" };
+    assert.equal(judgeWaitText({ waited_s: 0.6, call: null, result: answer }), "This call waited 0.6 s for the judge's answers.");
+    assert.match(judgeWaitText({ waited_s: 0, call: null, result: answer }) ?? "", /^Nothing waited/);
+    const cards = judgeCards({
+      questions: 3, about_results: 1, about_calls: 2, injection_verdicts: 1, no_verdict: 0, sends: 102,
+      sends_that_waited: 2, share_of_sends_that_waited: 0.0196, wait_s_p95: 1.7, answer_s_p50: 1.4,
+      answer_s_p95: 1.7, gemma_seconds: 4.2, hidden_share: 0.2619,
+    });
+    assert.deepEqual([cards.waited, cards.hidden], ["2.0%", "26%"]);
+    assert.equal(cards.waitedDetail, "2 of 102 data-sending calls waited for Gemma; the 95th percentile waited 1.7 s");
+  });
+
+  test("rows that couldn't run get one sentence for each reason", () => {
+    const none = "Gemma's answers haven't been recorded yet";
+    assert.deepEqual(skippedNotes(undefined), []);
+    assert.deepEqual(
+      skippedNotes([
+        { name: "gemma", label: "+ Gemma", why: none },
+        { name: "gemma-only", label: "Gemma only", why: "3 of its 52 questions have no recorded Gemma verdict" },
+        { name: "detection-only", label: "Detection only", why: none },
+      ]),
+      [
+        `Not run yet: + Gemma, Detection only, since ${none}.`,
+        "Not run yet: Gemma only, since 3 of its 52 questions have no recorded Gemma verdict.",
+      ],
+    );
   });
 });

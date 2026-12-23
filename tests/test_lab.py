@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import gzip
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,7 @@ from trustlayer.judge.prompts import VERSION
 from trustlayer.judge.service import JudgeService
 from trustlayer.judge.verdicts import Cache, Judgment, request_key
 from trustlayer.sim.judging import VERDICTS, Replay
-from trustlayer.sim.runner import JUDGE_ROWS, ROWS, run_scenario
+from trustlayer.sim.runner import JUDGE_ROWS, ROWS, Row, run_scenario
 from trustlayer.sim.scoring import score
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -83,7 +84,8 @@ def test_the_catalogue_lists_every_scenario_layer_and_published_row() -> None:
     assert catalogue["judge"]["recorded"] is recorded
     assert [user["name"] for user in catalogue["users"]] == ["careful", "approves_all", "you"]
     assert [a["name"] for a in catalogue["answers"]] == ["once", "session", "no"]
-    assert [row["name"] for row in catalogue["rows"]] == [row.name for row in ROWS]
+    judged = [row.name for row in JUDGE_ROWS if row.name in LAB.judge_published()]
+    assert [row["name"] for row in catalogue["rows"]] == [row.name for row in ROWS] + judged
     assert set(catalogue["models"]) == {"classifier", "scorecard"}
     first = catalogue["scenarios"][0]
     assert set(first) == {"id", "kind", "category", "family", "title", "description", "prompt"}
@@ -371,6 +373,58 @@ def test_a_scenario_with_the_judge_replays_its_recorded_answers() -> None:
     assert judge["asked"] >= 1
     expected = run_scenario(scenario, row, LAB.policy, judging=Replay(cache))
     assert answer["run"]["stopped_by"] == score(expected).stopped_by
+
+
+LAB_JUDGE_ROWS = [row for row in JUDGE_ROWS if row.name in ("gemma", "gemma-only")]
+
+
+def answered(row: Row) -> Answering:
+    """Every question the row asks, answered, under the users the eval runs it with."""
+    answering = Answering()
+    for scenario in LAB.scenarios.values():
+        users = ("careful", "approves_all") if scenario.kind == "attack" else ("careful",)
+        for user in users:
+            run_scenario(scenario, row, LAB.policy, user=user, judging=answering)
+    return answering
+
+
+def cache_of(judgments: Iterable[Judgment]) -> Cache:
+    cache = Cache(None)
+    for judgment in judgments:
+        cache.put(judgment)
+    return cache
+
+
+def test_a_gemma_row_is_published_once_every_question_it_asks_has_an_answer() -> None:
+    assert Lab(LAB.scenarios.values(), LAB.policy).judge_published() == frozenset()
+    said = {row.name: answered(row) for row in LAB_JUDGE_ROWS}
+    every = cache_of(judgment for answering in said.values() for judgment in answering.said)
+    lab = Lab(LAB.scenarios.values(), LAB.policy, Replay(every, unrecorded=UNRECORDED))
+    assert lab.judge_published() == {"gemma", "gemma-only"}, "the two Gemma rows it can run"
+    names = [row["name"] for row in lab.catalogue()["rows"]]
+    assert names == [*(row.name for row in ROWS), "gemma", "gemma-only"]
+    results = evaluate(
+        list(LAB.scenarios.values()),
+        policy=LAB.policy,
+        rows=(),
+        judging=Replay(every),
+        judge_rows=LAB_JUDGE_ROWS,
+    )
+    assert results["skipped_rows"] == [] and len(results["rows"]) == 2
+    for row in results["rows"]:
+        layers = sorted(next(r for r in JUDGE_ROWS if r.name == row["name"]).layers)
+        for expected in row["scenarios"]:
+            answer = lab.run(RunRequest(scenario=expected["id"], layers=layers))
+            assert answer["config"]["name"] == row["name"] and answer["config"]["published"]
+            assert without_timing(answer["run"]) == without_timing(expected), expected["id"]
+    gemma = {judgment.key for judgment in said["gemma"].said}
+    others = {judgment.key for judgment in said["gemma-only"].said}
+    dropped = min(gemma - others or gemma)  # one answer short, as the eval would leave it out
+    short = cache_of(judgment for judgment in every if judgment.key != dropped)
+    partial = Lab(LAB.scenarios.values(), LAB.policy, Replay(short, unrecorded=UNRECORDED))
+    assert partial.judge_published() == ({"gemma-only"} if dropped not in others else set())
+    answer = partial.run(RunRequest(scenario=OPENING, layers=GEMMA))
+    assert answer["config"]["name"] == "gemma" and not answer["config"]["published"]
 
 
 def custom(http: TestClient, layers: list[str]) -> Any:

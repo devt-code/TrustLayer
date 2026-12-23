@@ -47,15 +47,19 @@ that started after that. Then it checks what every visitor relies on:
    alone. Server-sent events, which the Lab's real-agent mode streams, must arrive about
    as far apart as they were sent: together would mean something on the way held the
    stream back. For newline-delimited JSON, the script only says how they arrived;
-10. with `--published` (the results file the site publishes), runs with every layer are
-   the published replays, call for call: the opening attack, and the normal task that
-   needs the most prompts. It first waits, for up to 10 minutes, until the published file
-   comes from the commit the service runs. A service that reports no commit, like a local
-   run, has no published replay, so the check is skipped.
+10. with `--published` (the results file the site publishes), runs under the last row of
+   the published ladder are the published replays, call for call: the opening attack, and
+   the normal task that needs the most prompts. Once Gemma's answers are recorded, that
+   row is + Gemma, whose runs replay those answers and ask Gemma nothing. It first waits,
+   for up to 10 minutes, until the published file comes from the commit the service runs.
+   A service that reports no commit, like a local run, has no published replay, so the
+   check is skipped.
 
 At the end it prints the server's own time for each kind of answer, from the Server-Timing
-header every answer carries, and how long /healthz takes from where it runs. It exits
-non-zero at the first thing that's wrong.
+header every answer carries, and how long /healthz takes from where it runs. With the
+judge on, it also reports how many requests the judge's quota counted today before and
+after the smoke test: the same number shows it sent none itself (visitors may ask
+meanwhile, so that line only reports). It exits non-zero at the first thing that's wrong.
 """
 
 from __future__ import annotations
@@ -864,6 +868,12 @@ def main(argv: list[str] | None = None) -> int:
             report.ok("skipped the published replays: no --published")
         check_connector(base, report, judge)
         times = [report.time("/healthz", fetch(f"{base}/healthz")).seconds * 1000 for _ in range(5)]
+        if judge.get("on"):  # visitors may ask meanwhile, so this only reports
+            after = fetch(f"{base}/healthz").json().get("judge") or {}
+            report.ok(
+                f"Gemma's requests today: {judge.get('requests_today')} before the smoke test, "
+                f"{after.get('requests_today')} after it; it sends none itself"
+            )
     except SmokeFailure as failure:
         print(f"smoke test failed: {failure}", file=sys.stderr)
         return 1

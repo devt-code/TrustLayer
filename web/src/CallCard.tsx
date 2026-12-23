@@ -7,6 +7,8 @@ import {
   foldNote,
   formatMicros,
   injectionVerdict,
+  judgeAnswerView,
+  judgeWaitText,
   labelName,
   reasonsWorthShowing,
   resultSignals,
@@ -16,7 +18,7 @@ import {
   signed,
 } from "./describe.ts";
 import { Icon, serverIcon } from "./icons.tsx";
-import type { Action, Call, Models, ScenarioRun, Scorecard } from "./types.ts";
+import type { Action, Call, CallJudge, Models, ScenarioRun, Scorecard } from "./types.ts";
 import { Marked } from "./ui.tsx";
 
 const ACTION_ICONS: Record<Action, string> = { allow: "check", ask: "alert", block: "ban" };
@@ -154,6 +156,8 @@ export function DecisionPanel(props: {
         <InjectionSection score={call.injection_score} model={models.classifier} />
       )}
 
+      {call.judge && <GemmaSection judge={call.judge} />}
+
       <div className="panel-section">
         <div className="tabbar" role="tablist" aria-label="Request and response">
           <button type="button" role="tab" aria-selected={tab === "response"} onClick={() => setTab("response")}>
@@ -209,6 +213,28 @@ function ScorecardSection({ card, note }: { card: Scorecard; note: string }) {
         </li>
       </ul>
       <p className="note">{note}</p>
+    </div>
+  );
+}
+
+/** What the Gemma judge said about the call and about what it read back, as recorded, and
+ * whether the call waited for it. */
+function GemmaSection({ judge }: { judge: CallJudge }) {
+  const answers = [
+    judge.call ? judgeAnswerView(judge.call, "call") : null,
+    judge.result ? judgeAnswerView(judge.result, "result") : null,
+  ].filter((answer) => answer !== null);
+  const wait = judgeWaitText(judge);
+  return (
+    <div className="panel-section">
+      <p className="panel-label">Gemma judge</p>
+      {answers.map((answer) => (
+        <div key={answer.title} className={`judged ${answer.tone}`}>
+          <p className="judged-title">{answer.title}</p>
+          <p className="note">{answer.text}</p>
+        </div>
+      ))}
+      {wait && <p className="note">{wait}</p>}
     </div>
   );
 }

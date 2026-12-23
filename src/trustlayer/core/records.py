@@ -2,8 +2,9 @@
 
 Every decision gets a record: the call, what was decided and why, and the call's arguments
 with every secret masked (a short preview and a hash, never the value). So does every
-answer the user gives to a prompt, every call held until the user answers, and every check
-of a tool list. When the gateway closes a session, an end record closes its chain.
+answer the user gives to a prompt, every call held until the user answers, every check of
+a tool list, and every answer the Gemma judge gives, or doesn't give in time. When the
+gateway closes a session, an end record closes its chain.
 
 Each record holds the digest of the record before it, and its own digest covers everything
 in it, that link included. Change any field of any record and its digest stops matching.
@@ -36,12 +37,14 @@ MAX_TEXT = 4096  # characters kept per argument or reason
 @dataclass(frozen=True, slots=True)
 class Record:
     seq: int  # 0 for the first record of a log, then 1, 2, ...
-    kind: str  # decision, answer, held, tools, reset or end
+    kind: str  # decision, answer, held, verdict, tools, reset or end
     session_id: str
     call_id: str
     tool: str
     at: float
-    outcome: str  # allow, ask or block; approved or declined; how many tools were held back
+    # allow, ask or block; approved or declined; the judge's verdict, or what became of
+    # the question; how many tools were held back
+    outcome: str
     reasons: tuple[str, ...]  # "layer code action: message", masked
     arguments: tuple[str, ...]  # "name=value", masked
     previous: str  # the digest of the record before, or GENESIS
@@ -107,6 +110,35 @@ def log_held(
         outcome=outcome,
         reasons=(),
         arguments=(),
+    )
+
+
+def log_verdict(
+    previous: Record | None,
+    call: ToolCall,
+    *,
+    about: str,
+    outcome: str,
+    note: str,
+    details: Sequence[str] = (),
+    at: float,
+    canaries: Sequence[str] = (),
+) -> Record:
+    """The record of the judge's answer about `call`, or of an answer that didn't come.
+    `about` is "result" or "call"; `outcome` the verdict, or what became of the question;
+    `note` the model's sentence, or why there's no verdict; `details` lines like
+    "seconds=1.2", kept with the arguments."""
+    reason = Reason("judge", f"judge.{about}", note) if note else None
+    return _seal(
+        previous,
+        kind="verdict",
+        session_id=call.session_id,
+        call_id=call.call_id,
+        tool=redact(call.name, canaries),
+        at=at,
+        outcome=outcome,
+        reasons=_reasons((reason,), canaries) if reason else (),
+        arguments=tuple(_clip(redact(detail, canaries)) for detail in details),
     )
 
 

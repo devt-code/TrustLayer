@@ -2,6 +2,9 @@
 
 The judge can only make a decision stricter, and on its own it can raise a call to "ask",
 never to "block" (`trustlayer.core.merge`). This package is the part that talks to the
-model: Gemma through Google's Gemini API, or a local model through Ollama. The core never
+model: Gemma through Google's Gemini API, or a local model through Ollama (`client`); the
+two questions it asks (`prompts`); reading and keeping its answers (`verdicts`); and, for
+the gateway, asking in the background within the project's rate limits (`scheduler`,
+`service`). `fake` stands in for the model in tests and `make bench`. The core never
 imports it, since the core stays pure, and nothing outside this package imports httpx2.
 """

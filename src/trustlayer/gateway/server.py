@@ -25,8 +25,15 @@ protocol gives the agent an error result, checked like any other. Upstream serve
 plain client: they can't ask the user anything, or ask the agent's model to write
 something, through TrustLayer.
 
+With `judge` in the config, the gateway also runs the Gemma judge, through the Gemini API
+with the key in its GEMINI_API_KEY environment variable: in the background for results the
+classifier wasn't sure of, and before a data-sending call when the core wants it judged
+(see the guard). Without the key it doesn't start, rather than run without the judge it
+was asked for.
+
 While the gateway runs, it writes the waiting batch of audit records every second. When
-it stops, it closes the session's chain and stops every server it started.
+it stops, it closes the session's chain, stops asking the judge, and stops every server it
+started.
 """
 
 from __future__ import annotations
@@ -58,10 +65,22 @@ from trustlayer.gateway.config import (
     default_pins_path,
     expand,
 )
-from trustlayer.gateway.guard import LAYERS, Answer, Approver, AskClient, Guard, Outcome, call_key
+from trustlayer.gateway.guard import (
+    JUDGE_DEADLINE,
+    LAYERS,
+    Answer,
+    Approver,
+    AskClient,
+    Guard,
+    Outcome,
+    call_key,
+)
 from trustlayer.gateway.setup import cli_command
 from trustlayer.gateway.state import StateStore
 from trustlayer.gateway.state import default_path as state_path
+from trustlayer.judge.client import KEY_VARIABLE, GeminiBackend
+from trustlayer.judge.scheduler import Limits
+from trustlayer.judge.service import JudgeService
 from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
 
@@ -209,6 +228,9 @@ def build_gateway(upstreams: Mapping[str, Any], guard: Guard) -> FastMCP:
                 await flusher
             with contextlib.suppress(Exception):
                 await guard.close()
+            if guard.judge is not None:
+                with contextlib.suppress(Exception):
+                    await guard.judge.aclose()
             for client in clients:
                 with contextlib.suppress(Exception):
                     await client.close()
@@ -287,12 +309,26 @@ async def scan_tools(
     return found, problems
 
 
-def guard_for(config: GatewayConfig) -> Guard:
+def guard_for(config: GatewayConfig, environ: Mapping[str, str] | None = None) -> Guard:
     """A guard with every layer on, the configured policy and pins, both models, the
-    audit log on disk, and the command a held call tells the user to run."""
+    audit log on disk, the command a held call tells the user to run, and the Gemma judge
+    if the config turns it on. Raises ConfigError if it does but there's no key."""
+    judge: JudgeService | None = None
+    layers = LAYERS
+    settings = config.judge
+    if settings is not None:
+        key = (os.environ if environ is None else environ).get(KEY_VARIABLE, "")
+        if not key:
+            raise ConfigError(
+                f"the config turns the Gemma judge on, but {KEY_VARIABLE} isn't set in the "
+                "gateway's environment"
+            )
+        backend = GeminiBackend(settings.model, key=key)
+        judge = JudgeService(backend, limits=Limits(settings.rpm, settings.tpm, settings.rpd))
+        layers = LAYERS | {"judge"}
     core = Config(
         policy=load_policy(config.policy),
-        layers=LAYERS,
+        layers=layers,
         classifier=load_injection(),
         scorecard=load_scorecard(),
     )
@@ -300,7 +336,16 @@ def guard_for(config: GatewayConfig) -> Guard:
     state = StateStore(state_path())
     servers = (spec.name for spec in config.servers)
     pins = config.pins or default_pins_path()  # the guard reads it, and again when it changes
-    return Guard(core, servers=servers, store=store, state=state, pins_path=pins, cli=cli_command())
+    return Guard(
+        core,
+        servers=servers,
+        store=store,
+        state=state,
+        pins_path=pins,
+        cli=cli_command(),
+        judge=judge,
+        judge_deadline=settings.deadline if settings is not None else JUDGE_DEADLINE,
+    )
 
 
 async def _flush_every(seconds: float, guard: Guard) -> None:

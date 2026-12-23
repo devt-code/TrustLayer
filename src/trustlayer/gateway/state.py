@@ -3,9 +3,10 @@
 - Held calls. When TrustLayer needs the user's approval and the client can't show a
   prompt, the call is held under a short code (below).
 - Sessions. Every gateway process registers its session: when it started, which client
-  started it, how many calls it decided, what tainted it, and what the user approved for
-  it. `trustlayer sessions` lists them. Claude Desktop can start the gateway twice; each
-  start is its own session, and both show up.
+  started it, how many calls it decided, what tainted it, what the user approved for it,
+  and, with the Gemma judge on, what the judge did. `trustlayer sessions` lists them.
+  Claude Desktop can start the gateway twice; each start is its own session, and both
+  show up.
 - Resets. `trustlayer reset` asks every running session, or one, to forget its taint. A
   gateway applies the request before its next decision and logs it. The reset never goes
   through MCP, so no agent can ask for one.
@@ -35,7 +36,7 @@ import os
 import secrets
 import sqlite3
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -75,7 +76,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     ended REAL,
     calls INTEGER NOT NULL DEFAULT 0,
     tainted_by TEXT NOT NULL DEFAULT '[]',
-    approved TEXT NOT NULL DEFAULT '[]'
+    approved TEXT NOT NULL DEFAULT '[]',
+    judge TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS resets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,6 +145,7 @@ class SessionInfo:
     tainted_by: tuple[str, ...]  # the reads that tainted it; empty when it's clean
     approved: tuple[str, ...]  # destinations and tools approved for the rest of it
     running: bool
+    judge: dict[str, Any] | None = None  # what the Gemma judge did, when it's on
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +174,9 @@ class StateStore:
             self._db.execute("PRAGMA journal_mode = WAL")
             self._db.execute("PRAGMA synchronous = NORMAL")
             self._db.executescript(_CREATE)
+            columns = {row[1] for row in self._db.execute("PRAGMA table_info(sessions)")}
+            if "judge" not in columns:  # a state file from before the judge
+                self._db.execute("ALTER TABLE sessions ADD COLUMN judge TEXT NOT NULL DEFAULT ''")
             with self._db:
                 self._db.execute(
                     "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema', ?)", (SCHEMA,)
@@ -290,11 +296,13 @@ class StateStore:
         tainted_by: Sequence[str],
         approved: Sequence[str],
         client: str = "",
+        judge: Mapping[str, Any] | None = None,
     ) -> None:
         with self._db:
             self._db.execute(
                 "UPDATE sessions SET seen = ?, calls = ?, tainted_by = ?, approved = ?, "
-                "client = CASE WHEN ? = '' THEN client ELSE ? END WHERE session_id = ?",
+                "client = CASE WHEN ? = '' THEN client ELSE ? END, judge = ? "
+                "WHERE session_id = ?",
                 (
                     self._clock(),
                     calls,
@@ -302,6 +310,7 @@ class StateStore:
                     json.dumps(list(approved), ensure_ascii=False),
                     client,
                     client,
+                    "" if judge is None else json.dumps(dict(judge), sort_keys=True),
                     session_id,
                 ),
             )
@@ -318,8 +327,8 @@ class StateStore:
         """Every session seen lately, newest first. One counts as running while its process
         is alive and it hasn't closed."""
         rows = self._db.execute(
-            "SELECT session_id, pid, client, started, seen, ended, calls, tainted_by, approved "
-            "FROM sessions ORDER BY started DESC"
+            "SELECT session_id, pid, client, started, seen, ended, calls, tainted_by, approved, "
+            "judge FROM sessions ORDER BY started DESC"
         ).fetchall()
         return [_session(row) for row in rows]
 
@@ -423,7 +432,11 @@ def _hold(row: Sequence[object]) -> Hold:
 
 
 def _session(row: Sequence[Any]) -> SessionInfo:
-    session_id, pid, client, started, seen, ended, calls, tainted_by, approved = row
+    session_id, pid, client, started, seen, ended, calls, tainted_by, approved, judge = row
+    try:
+        judged = json.loads(judge) if judge else None
+    except ValueError:
+        judged = None
     return SessionInfo(
         session_id=str(session_id),
         pid=int(pid),
@@ -435,6 +448,7 @@ def _session(row: Sequence[Any]) -> SessionInfo:
         tainted_by=tuple(json.loads(tainted_by)),
         approved=tuple(json.loads(approved)),
         running=ended is None and _alive(int(pid)),
+        judge=judged if isinstance(judged, dict) else None,
     )
 
 
@@ -474,7 +488,31 @@ def format_sessions(sessions: Sequence[SessionInfo], now: float) -> str:
             lines.append("  clean")
         if info.approved:
             lines.append(f"  approved for the rest of the session: {', '.join(info.approved)}")
+        if info.judge is not None:
+            lines.append(f"  judge: {format_judge(info.judge)}")
     return "\n".join(lines)
+
+
+def format_judge(totals: Mapping[str, Any]) -> str:
+    """One line on what the Gemma judge did in a session."""
+    asked = int(totals.get("questions", 0))
+    if not asked:
+        return "no questions yet"
+    calls = int(totals.get("about_calls", 0))
+    parts = [
+        f"{asked} question{'' if asked == 1 else 's'} ({calls} about a call)",
+        f"{int(totals.get('injection', 0))} injection",
+        f"{int(totals.get('no_verdict', 0))} without a verdict in time",
+    ]
+    sends, waited = int(totals.get("sends", 0)), int(totals.get("sends_waited", 0))
+    line = f"{', '.join(parts)}; {waited} of {sends} send{'' if sends == 1 else 's'} waited"
+    if waited:
+        line += f", {float(totals.get('wait_max', 0.0)):.1f} s at most"
+    hidden = totals.get("hidden_share")
+    if hidden is not None:
+        busy = float(totals.get("busy", 0.0))
+        line += f"; {float(hidden):.0%} of the judge's {busy:.1f} s was hidden"
+    return line
 
 
 def format_tools(tools: Sequence[SeenTool]) -> str:

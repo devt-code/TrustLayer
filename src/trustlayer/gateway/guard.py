@@ -49,6 +49,22 @@ sessions`, applies any `trustlayer reset` before its next decision (a "reset" re
 and records every tool list it checks, so `trustlayer pins` can show what's new or
 changed. Given a pins file, it reloads it whenever the file changes, and checks the last
 tool list again, so a tool the user just pinned works at once.
+
+With the Gemma judge (a `JudgeService`, and "judge" among the config's layers):
+- a result the core wants judged is asked about in the background. The agent gets the
+  result at once; the answer reaches the session when it comes (engine.observe_verdict);
+- a data-sending call, once the calls ahead of it are done, also waits for every answer
+  about a result still on its way, for at most `judge_deadline` seconds. Those questions
+  go ahead of other background ones. An answer that hasn't come by then counts as a check
+  that failed: the result counts as unchecked, and the send is blocked (P7). This is the
+  exit barrier; new calls wait behind a send at it, as behind any waiting send;
+- a data-sending call the core wants judged before it runs (engine.wants_verdict) waits
+  for that answer, up to the same deadline, and is decided again with it. No answer in
+  time blocks it;
+- every answer, or answer that didn't come, gets a "verdict" record, and the session
+  keeps count of the questions, the sends that waited, and how much of the judge's time
+  the agent's own work hid (`judge_totals`).
+A reset forgets the questions still on their way, along with the taint.
 """
 
 from __future__ import annotations
@@ -65,7 +81,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from trustlayer.core import engine, messages
+from trustlayer.core import engine, messages, taint
+from trustlayer.core.classifier import LIKELY
+from trustlayer.core.detectors import redact
 from trustlayer.core.engine import Config
 from trustlayer.core.events import (
     Action,
@@ -78,6 +96,7 @@ from trustlayer.core.events import (
     ToolResult,
     ToolsDecision,
 )
+from trustlayer.core.judge import INJECTION, MISSING, Ruling
 from trustlayer.core.records import (
     Record,
     log_answer,
@@ -86,16 +105,31 @@ from trustlayer.core.records import (
     log_held,
     log_reset,
     log_tools,
+    log_verdict,
     masked_arguments,
 )
 from trustlayer.gateway.auditlog import AuditLog
 from trustlayer.gateway.config import ConfigError, load_pins
 from trustlayer.gateway.state import HOLD_MINUTES, TOUCH_SECONDS, SeenTool, StateStore
+from trustlayer.judge.prompts import MAX_SOURCES, Read, call_prompt, shown_result
+from trustlayer.judge.service import (
+    ASKED,
+    BATCHED,
+    CACHED,
+    DEADLINE,
+    DROPPED,
+    FAILED,
+    LATE,
+    Judged,
+    JudgeService,
+    Pending,
+)
 
-# Every layer the gateway runs today. The judge comes later.
+# Every layer the gateway runs without the judge, which a config adds when it has a key.
 LAYERS = frozenset({"pinning", "rules", "detectors", "taint", "classifier", "scorecard"})
 CALL_TIMEOUT = 60.0  # seconds a server gets to answer one call
 BARRIER_MARGIN = 5.0  # extra seconds a send waits, so the calls ahead of it time out first
+JUDGE_DEADLINE = DEADLINE  # seconds a data-sending call waits for the judge's answers
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +183,75 @@ class Outcome:
     message: str = ""  # for the agent, when the call doesn't run
     answer: Answer | None = None
     ask: AskClient | None = None  # sent to the client instead, when it's asked to come back
+    judge_waited: float = 0.0  # seconds it waited for the judge before it was decided
+
+
+@dataclass(slots=True, eq=False)
+class Question:
+    """A question about a result, put to the judge in the background."""
+
+    call: ToolCall  # the read that returned the result
+    text: str  # the result as the server sent it
+    asked: float  # on the guard's timer
+    pending: Pending | None = None  # the service's handle, once it's asked
+    urgent: bool = False  # a send waits on it
+    answered: float | None = None
+    applied: bool = False  # its answer, or the lack of one, has reached the session
+    discarded: bool = False  # a reset came first, so its answer never will
+    waiting_since: float | None = None  # when a send began to wait on it
+    held_up: float = 0.0  # seconds sends spent waiting on it
+
+
+@dataclass(slots=True)
+class JudgeTotals:
+    """What the judge did in one session. `busy` counts the seconds of the answers the
+    model gave, from asking to answer; `held_up` the part of those a call spent waiting.
+    The rest was hidden behind the agent's own work."""
+
+    questions: int = 0
+    about_calls: int = 0
+    injection: int = 0  # injection verdicts
+    no_verdict: int = 0  # answers that brought no verdict in time: missing, late, dropped
+    dropped: int = 0
+    cached: int = 0
+    sends: int = 0  # data-sending calls decided
+    sends_waited: int = 0  # of those, the ones that waited for the judge
+    wait_max: float = 0.0
+    busy: float = 0.0
+    held_up: float = 0.0
+
+    @property
+    def hidden_share(self) -> float | None:
+        """The share of the judge's time no call waited for, or None before any answer."""
+        if self.busy <= 0:
+            return None
+        return min(1.0, max(0.0, 1.0 - self.held_up / self.busy))
+
+    def as_dict(self) -> dict[str, Any]:
+        hidden = self.hidden_share
+        return {
+            "questions": self.questions,
+            "about_calls": self.about_calls,
+            "injection": self.injection,
+            "no_verdict": self.no_verdict,
+            "dropped": self.dropped,
+            "cached": self.cached,
+            "sends": self.sends,
+            "sends_waited": self.sends_waited,
+            "wait_max": round(self.wait_max, 3),
+            "busy": round(self.busy, 3),
+            "held_up": round(self.held_up, 3),
+            "hidden_share": None if hidden is None else round(hidden, 4),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _Waited:
+    """How a send's wait at the exit barrier went."""
+
+    seconds: float = 0.0
+    happened: bool = False  # answers were on their way when it arrived
+    late: bool = False  # one of them didn't come in time
 
 
 class Guard:
@@ -166,7 +269,11 @@ class Guard:
         pins_path: Path | None = None,
         cli: str = "trustlayer",
         held_message: Callable[[ToolCall, Sequence[Reason], str, int], str] | None = None,
+        judge: JudgeService | None = None,
+        judge_deadline: float = JUDGE_DEADLINE,
     ) -> None:
+        if ("judge" in config.layers) != (judge is not None):
+            raise ValueError("the judge layer needs a judge service, and a judge service the layer")
         self.config = config
         self.servers = frozenset(servers)
         self.session = Session(session_id=session_id or f"gw-{uuid.uuid4().hex[:12]}")
@@ -190,6 +297,14 @@ class Guard:
         self._listed: tuple[ToolDefinition, ...] | None = None  # the last tool list checked
         self._reset_seen = self.clock()  # resets asked for before this don't apply
         self._touched: tuple[float, tuple[str, ...], tuple[str, ...], str] = (0.0, (), (), "")
+        self.judge = judge
+        self.judge_deadline = judge_deadline
+        self.judge_totals = JudgeTotals()
+        self._questions: list[Question] = []  # about results, while their answers are on the way
+        self._reads: list[Read] = []  # the latest texts strangers wrote, for call questions
+        self._earlier_reads = 0  # older ones, left out of call questions
+        self._judging: set[asyncio.Task[None]] = set()
+        self._timer = time.monotonic  # the judge's waits, which the clock above mustn't move
         self._reload_pins(refresh=False)
 
     def split(self, name: str) -> tuple[str, str] | None:
@@ -220,6 +335,11 @@ class Guard:
     @property
     def running(self) -> int:
         return self._running
+
+    @property
+    def waiting_for_judge(self) -> int:
+        """Questions about results whose answers haven't reached the session yet."""
+        return len(self._questions)
 
     def start(self) -> None:
         """Register the session, so `trustlayer sessions` and `trustlayer reset` find it."""
@@ -254,6 +374,8 @@ class Guard:
             if self._closed:
                 return
             self._closed = True
+            for task in self._judging:
+                task.cancel()
             self._write(log_end(self._last, self.session.session_id, self.clock()), urgent=True)
             if self.store is not None:
                 self.store.close()
@@ -271,6 +393,8 @@ class Guard:
         async with self._turn:
             self._write(log_reset(self._last, self.session.session_id, self.clock()), urgent=True)
             self.session = engine.reset_taint(self.session)
+            self._forget_questions()
+            self._turn.notify_all()  # a send at the exit barrier no longer waits on them
 
     def flush(self) -> None:
         """Write the records waiting for the next batch. The gateway calls it every second."""
@@ -287,19 +411,24 @@ class Guard:
         """Decide a call, after the calls ahead of it if it sends data, and ask the user when
         the core says to: through `approver` if given, the guard's own otherwise."""
         async with self._turn:
+            waited = _Waited()
             if self.sends(server, tool):
+                self.judge_totals.sends += 1
                 self._sends_waiting += 1
                 try:
                     async with asyncio.timeout(self.call_timeout + BARRIER_MARGIN):
                         await self._turn.wait_for(lambda: self._running == 0)
                 except TimeoutError as exc:
                     return await self._decide(server, tool, arguments, approver, failure=exc)
+                else:
+                    if self.judge is not None:
+                        waited = await self._wait_for_answers()
                 finally:
                     self._sends_waiting -= 1
                     self._turn.notify_all()
             else:
                 await self._turn.wait_for(lambda: self._sends_waiting == 0)
-            outcome = await self._decide(server, tool, arguments, approver)
+            outcome = await self._decide(server, tool, arguments, approver, waited=waited)
             if outcome.proceed:
                 self._running += 1
             return outcome
@@ -313,10 +442,20 @@ class Guard:
                 checked, self.session = engine.inspect_result(
                     self.config, self.session, outcome.call, result
                 )
-                return checked
             except Exception:
                 self.session = engine.unchecked_result(self.config, self.session, self.clock())
                 return None
+            else:
+                if self.judge is not None:
+                    try:
+                        self._note_read(outcome.call, content, checked)
+                        if checked.ask_judge:
+                            self._ask_about_result(outcome.call, content)
+                    except Exception:  # the agent still gets the result; it counts as unchecked
+                        self.session = engine.observe_verdict(
+                            self.config, self.session, outcome.call, MISSING, self.clock()
+                        )
+                return checked
             finally:
                 self._running -= 1
                 self._touch()
@@ -340,10 +479,11 @@ class Guard:
         approver: Approver | None = None,
         *,
         failure: Exception | None = None,
+        waited: _Waited = _Waited(),
     ) -> Outcome:
         self._apply_resets()
         self._reload_pins(refresh=True)
-        outcome = await self._decide_call(server, tool, arguments, approver, failure)
+        outcome = await self._decide_call(server, tool, arguments, approver, failure, waited)
         self._touch()
         return outcome
 
@@ -354,6 +494,7 @@ class Guard:
         arguments: Mapping[str, Any],
         approver: Approver | None,
         failure: Exception | None,
+        waited: _Waited,
     ) -> Outcome:
         self._calls += 1
         session_id = self.session.session_id
@@ -365,14 +506,35 @@ class Guard:
             arguments=dict(arguments),
             at=self.clock(),
         )
+        judge_waited, judged = waited.seconds, waited.happened
         if failure is None:
+            before = self.session
             try:
-                decision, self.session = engine.inspect_call(self.config, self.session, call)
+                decision, after = engine.inspect_call(self.config, before, call)
             except Exception as exc:
-                decision = engine.failed_decision(self.config, call, exc)
+                decision, after = engine.failed_decision(self.config, call, exc), before
+            else:
+                if self.judge is not None:
+                    decision, after, asked = await self._judged(
+                        call, before, decision, after, waited
+                    )
+                    judge_waited += asked
+                    judged = judged or asked > 0
+            self.session = after
         else:
             decision = engine.failed_decision(self.config, call, failure)
-        risky = self.risky(server, tool)
+        if judged:
+            self.judge_totals.sends_waited += 1
+            self.judge_totals.wait_max = max(self.judge_totals.wait_max, judge_waited)
+        outcome = await self._settle(call, decision, approver)
+        return replace(outcome, judge_waited=judge_waited) if judge_waited else outcome
+
+    async def _settle(
+        self, call: ToolCall, decision: Decision, approver: Approver | None
+    ) -> Outcome:
+        """Log a decision, then run, hold or refuse the call as it says, asking the user
+        first when it says to."""
+        risky = self.risky(call.server, call.tool)
         logged = self._write(log_decision(self._last, call, decision, self._canaries), urgent=risky)
         if decision.action == Action.BLOCK:
             return Outcome(call, decision, proceed=False, message=decision.message)
@@ -454,6 +616,229 @@ class Guard:
             message = messages.held(call, decision.reasons, hold.code, HOLD_MINUTES, self.cli)
         return Outcome(call, decision, proceed=False, message=message)
 
+    # The judge
+
+    async def _judged(
+        self,
+        call: ToolCall,
+        before: Session,
+        decision: Decision,
+        after: Session,
+        waited: _Waited,
+    ) -> tuple[Decision, Session, float]:
+        """The decision with the judge's part folded in, the session after it, and the
+        seconds the call waited for an answer about itself (0 when it didn't)."""
+        try:
+            if waited.late:  # an answer about a result didn't come in time (P7)
+                ruling, seconds = MISSING, 0.0
+            elif engine.wants_verdict(self.config, before, call, decision):
+                ruling, seconds = await self._ask_about_call(call)
+            else:
+                return decision, after, 0.0
+            decision, after = engine.inspect_call(self.config, before, call, ruling)
+            return decision, after, seconds
+        except Exception as exc:  # the judge's part failed as a whole: as if no answer came
+            return engine.failed_decision(self.config, call, exc), before, 0.0
+
+    async def _ask_about_call(self, call: ToolCall) -> tuple[Ruling, float]:
+        """Ask the judge about a call before it runs, and wait for the answer."""
+        prompt = call_prompt(
+            call,
+            self._reads,
+            classifier=self.config.classifier,
+            canaries=self._canaries,
+            earlier=self._earlier_reads,
+        )
+        assert self.judge is not None
+        start = self._timer()
+        found = await self.judge.ask_call(prompt, self.judge_deadline)
+        seconds = 0.0 if found.how == CACHED else self._timer() - start
+        totals = self.judge_totals
+        totals.questions += 1
+        totals.about_calls += 1
+        self._count(found)
+        if found.how in (ASKED, BATCHED):
+            totals.busy += seconds
+            totals.held_up += seconds
+        self._write(self._verdict(call, "call", found, waited=seconds), urgent=False)
+        return Ruling(found.verdict, found.reason if found.verdict else ""), seconds
+
+    def _note_read(self, call: ToolCall, text: str, checked: ResultDecision) -> None:
+        """Keep a stranger's text, or one the classifier found likely injected, for the
+        questions about calls that may follow."""
+        if taint.reads_untrusted(self.config.policy, call) or LIKELY in checked.labels:
+            self._remember_read(Read(taint.describe(call), text))
+
+    def _remember_read(self, read: Read) -> None:
+        self._reads.append(read)
+        if len(self._reads) > MAX_SOURCES:  # a call question shows only the latest ones
+            self._reads.pop(0)
+            self._earlier_reads += 1
+
+    def _ask_about_result(self, call: ToolCall, text: str) -> None:
+        """Ask about a result in the background: the agent gets it without waiting."""
+        question = Question(call, text, self._timer())
+        self._questions.append(question)
+        self.judge_totals.questions += 1
+        task = asyncio.get_running_loop().create_task(self._judge_result(question))
+        self._judging.add(task)
+        task.add_done_callback(self._judging.discard)
+
+    async def _judge_result(self, question: Question) -> None:
+        assert self.judge is not None
+        try:
+            source = redact(taint.describe(question.call), self._canaries)
+            shown = shown_result(
+                question.text, classifier=self.config.classifier, canaries=self._canaries
+            )
+            question.pending = self.judge.ask_result(source, shown, urgent=question.urgent)
+            found = await question.pending.future
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # the question couldn't even be asked: no verdict (P7)
+            found = Judged(None, f"the question couldn't be asked ({type(exc).__name__})", FAILED)
+        async with self._turn:
+            self._take_answer(question, found)
+
+    def _take_answer(self, question: Question, found: Judged) -> None:
+        """Fold an answer about a result into the session, and record it."""
+        if self._closed:
+            return
+        now = self._timer()
+        question.answered = now
+        if question.waiting_since is not None:  # a send is waiting on it right now
+            question.held_up += now - max(question.waiting_since, question.asked)
+            question.waiting_since = None
+        totals = self.judge_totals
+        if found.how in (ASKED, BATCHED):
+            totals.busy += now - question.asked
+            totals.held_up += question.held_up
+        late = question.applied
+        if not late:
+            self._count(found)
+            self._apply_answer(question, found)
+        elif found.verdict == INJECTION and not question.discarded:
+            totals.injection += 1  # a late find still makes the session stricter (P6)
+            self._apply_answer(question, found)
+        outcome = None
+        if late:
+            label = found.verdict or "no verdict"
+            outcome = f"{label}, after {'a reset' if question.discarded else 'the deadline'}"
+        record = self._verdict(
+            question.call, "result", found, waited=question.held_up, outcome=outcome
+        )
+        self._write(record, urgent=False)
+        question.text = ""
+        self._touch()
+        self._turn.notify_all()
+
+    def _apply_answer(self, question: Question, found: Judged) -> None:
+        ruling = Ruling(found.verdict, found.reason if found.verdict else "")
+        self.session = engine.observe_verdict(
+            self.config, self.session, question.call, ruling, self.clock()
+        )
+        if not question.applied:
+            question.applied = True
+            if question in self._questions:
+                self._questions.remove(question)
+        if found.verdict == INJECTION and not taint.reads_untrusted(
+            self.config.policy, question.call
+        ):
+            self._remember_read(Read(taint.describe(question.call), question.text))
+
+    async def _wait_for_answers(self) -> _Waited:
+        """The exit barrier: wait for every answer about a result still on its way, for
+        at most the judge's deadline. One that hasn't come by then counts as unchecked."""
+        pending = [question for question in self._questions if not question.applied]
+        if not pending:
+            return _Waited()
+        start = self._timer()
+        for question in pending:
+            question.urgent = True
+            question.waiting_since = start
+            if question.pending is not None and self.judge is not None:
+                self.judge.promote(question.pending)
+        try:
+            async with asyncio.timeout(self.judge_deadline):
+                await self._turn.wait_for(lambda: all(q.applied for q in pending))
+        except TimeoutError:
+            pass
+        end = self._timer()
+        late = [question for question in pending if not question.applied]
+        for question in late:
+            if question.waiting_since is not None:
+                question.held_up += end - max(question.waiting_since, question.asked)
+                question.waiting_since = None
+            self._give_up(question)
+        return _Waited(seconds=end - start, happened=True, late=bool(late))
+
+    def _give_up(self, question: Question) -> None:
+        """An answer a send waited for didn't come in time: the result counts as
+        unchecked (P7). If the answer comes later, an injection still counts."""
+        self.session = engine.observe_verdict(
+            self.config, self.session, question.call, MISSING, self.clock()
+        )
+        question.applied = True
+        self._questions.remove(question)
+        self.judge_totals.no_verdict += 1
+        why = f"no answer within {self.judge_deadline:g} seconds, so the result counts as unchecked"
+        found = Judged(None, why, LATE, self._timer() - question.asked)
+        self._write(
+            self._verdict(question.call, "result", found, waited=question.held_up), urgent=False
+        )
+
+    def _forget_questions(self) -> None:
+        """After a reset: the answers on their way, and the texts kept for call questions,
+        belong to the session as it was."""
+        for question in self._questions:
+            question.applied = question.discarded = True
+            question.waiting_since = None
+        self._questions.clear()
+        self._reads.clear()
+        self._earlier_reads = 0
+
+    def _count(self, found: Judged) -> None:
+        totals = self.judge_totals
+        if found.verdict == INJECTION:
+            totals.injection += 1
+        elif found.verdict is None:
+            totals.no_verdict += 1
+        if found.how == DROPPED:
+            totals.dropped += 1
+        elif found.how == CACHED:
+            totals.cached += 1
+
+    def _verdict(
+        self,
+        call: ToolCall,
+        about: str,
+        found: Judged,
+        *,
+        waited: float,
+        outcome: str | None = None,
+    ) -> Record:
+        """The record of an answer about `call`, or of one that didn't come."""
+        if outcome is None:
+            outcome = found.verdict or {DROPPED: "dropped", FAILED: "failed", LATE: "late"}.get(
+                found.how, "no verdict"
+            )
+        details = (
+            f"about={about}",
+            f"how={found.how}",
+            f"seconds={found.seconds:.3f}",
+            f"waited={waited:.3f}",
+        )
+        return log_verdict(
+            self._last,
+            call,
+            about=about,
+            outcome=outcome,
+            note=found.reason,
+            details=details,
+            at=self.clock(),
+            canaries=self._canaries,
+        )
+
     def _apply_resets(self) -> None:
         """Forget the taint if the user asked with `trustlayer reset` since the last time."""
         if self.state is None:
@@ -466,6 +851,7 @@ class Guard:
             return
         self._reset_seen = asked
         self.session = engine.reset_taint(self.session)
+        self._forget_questions()
         self._write(log_reset(self._last, self.session.session_id, self.clock()), urgent=True)
         self._touch(force=True)
 
@@ -544,6 +930,7 @@ class Guard:
                 tainted_by=tainted,
                 approved=approved,
                 client=self.client,
+                judge=self.judge_totals.as_dict() if self.judge is not None else None,
             )
         except Exception:
             return

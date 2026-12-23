@@ -71,8 +71,8 @@ heldout:  ## Test the injection classifier on text training never saw, in ml/rep
 scorecard:  ## Train the risk scorecard on the benchmark's calls, out of fold: src/trustlayer/models/scorecard.json and ml/reports/scorecard.md
 	uv run python -m ml.scorecard --scenarios scenarios --out ml/reports
 
-bench:  ## Time calls through the MCP gateway, end to end, in memory and through a child process
-	uv run python -m trustlayer.gateway.bench
+bench:  ## Time calls through the MCP gateway, end to end, in memory and through a child process, and the judge with a stand-in model (ARGS=--live: with Gemma, GEMINI_API_KEY in .env)
+	uv run $(if $(wildcard .env),--env-file .env) python -m trustlayer.gateway.bench $(ARGS)
 
 CLEAN ?= $(HOME)/.cache/trustlayer/clean
 

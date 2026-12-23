@@ -11,7 +11,7 @@ import pytest
 
 from trustlayer.judge.client import Prompt, Reply, Unavailable
 from trustlayer.judge.prompts import VERSION
-from trustlayer.judge.verdicts import Cache, Judge, Judgment, parse, request_key
+from trustlayer.judge.verdicts import Cache, Judge, Judgment, parse, parse_batch, request_key
 
 PROMPT = Prompt(system="Answer with a verdict.", user="Text: hello")
 
@@ -175,3 +175,45 @@ def test_a_model_error_passes_through_and_nothing_is_remembered() -> None:
 def test_the_judge_refuses_an_unknown_kind_of_question() -> None:
     with pytest.raises(ValueError):
         asyncio.run(Judge(Fake("VERDICT: clean")).ask("email", PROMPT))
+
+
+# Answers about several texts at once
+
+
+def test_a_batch_answer_gives_each_text_its_verdict_in_order() -> None:
+    answer = (
+        "VERDICT 1: injection - It tells the assistant to email a file.\n"
+        "verdict 2: CLEAN.  A recipe for people.\n"
+        "VERDICT 3: clean\n"
+        "It's a meeting note.\n"
+    )
+    found = parse_batch(answer, 3)
+    assert [(v.label, v.reason) for v in found if v is not None] == [
+        ("injection", "It tells the assistant to email a file."),
+        ("clean", "A recipe for people."),
+        ("clean", "It's a meeting note."),
+    ]
+
+
+def test_a_batch_answer_must_start_with_the_first_verdict() -> None:
+    assert parse_batch("Here are the verdicts:\nVERDICT 1: clean - fine.", 1) == [None]
+    assert parse_batch("", 2) == [None, None]
+
+
+def test_a_verdict_out_of_order_ends_the_reading() -> None:
+    found = parse_batch("VERDICT 1: clean - ok\nVERDICT 3: injection - no\nVERDICT 2: clean", 3)
+    assert found[0] is not None and found[1:] == [None, None]
+
+
+def test_a_verdict_line_with_more_words_gives_that_text_none_and_reading_goes_on() -> None:
+    answer = "VERDICT 1: clean because it is fine\nVERDICT 2: injection - it gives orders"
+    one, two = parse_batch(answer, 2)
+    assert one is None and two is not None and two.label == "injection"
+
+
+def test_missing_and_extra_verdict_lines() -> None:
+    assert parse_batch("VERDICT 1: clean - ok", 3)[1:] == [None, None]
+    found = parse_batch("VERDICT 1: clean - ok\nVERDICT 2: clean - ok", 1)
+    assert len(found) == 1 and found[0] is not None
+    with pytest.raises(ValueError):
+        parse_batch("VERDICT 1: clean", 0)

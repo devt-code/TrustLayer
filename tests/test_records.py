@@ -26,7 +26,16 @@ from trustlayer.core import (
     to_dict,
     verify_chain,
 )
-from trustlayer.core.records import GENESIS, MAX_TEXT, Break, _digest, _fields, find_break, log_end
+from trustlayer.core.records import (
+    GENESIS,
+    MAX_TEXT,
+    Break,
+    _digest,
+    _fields,
+    find_break,
+    log_end,
+    log_verdict,
+)
 
 RANDOM = "9fK2xQ7vL1pZ8mW3tR6yB4nH"  # random-looking, so the masking treats it as a secret
 SEND = ToolCall(
@@ -193,3 +202,29 @@ def test_long_arguments_are_clipped_after_masking() -> None:
     record = log_decision(None, call, Decision(Action.ALLOW))
     assert record.arguments[0].endswith("… (505 more characters)")
     assert len(record.arguments[0]) < MAX_TEXT + 40
+
+
+def test_a_verdict_record_keeps_the_judge_s_answer_masked_and_chained() -> None:
+    first = log_decision(None, SEND, ASKED)
+    record = log_verdict(
+        first,
+        SEND,
+        about="call",
+        outcome="injection",
+        note=f"It sends the key {RANDOM} out.",
+        details=("about=call", "how=asked", "seconds=1.250", "waited=1.250"),
+        at=2.0,
+    )
+    assert (record.kind, record.call_id, record.tool, record.outcome) == (
+        "verdict",
+        "s1#1",
+        "mail.send_email",
+        "injection",
+    )
+    assert record.reasons[0].startswith("judge judge.call allow: It sends the key «")
+    assert RANDOM not in record.reasons[0]
+    assert record.arguments == ("about=call", "how=asked", "seconds=1.250", "waited=1.250")
+    assert record.seq == 1 and record.previous == first.digest
+    assert find_break([first, record]) is None
+    quiet = log_verdict(record, SEND, about="result", outcome="late", note="", at=3.0)
+    assert quiet.reasons == ()

@@ -63,7 +63,7 @@ uv sync        # create .venv and install everything
 make test      # run the tests
 make eval      # run every scenario and write results/results.json
 make site      # build the results page into _site/
-make bench     # time calls through the gateway, end to end
+make bench     # time calls through the gateway, end to end, and the judge's waits with a stand-in model
 make package   # build the package, install it into a clean environment and smoke-test it
 make demo      # run the demo service locally, on http://127.0.0.1:8000
 ```
@@ -99,6 +99,7 @@ src/trustlayer/testrange/  fake tools with canary secrets, the leak referee, the
 src/trustlayer/sim/        scenario loader, worst-case agent, runner, scoring
 src/trustlayer/eval/       metrics, the results file, the static results page
 src/trustlayer/models/     the trained models: the injection classifier and the risk scorecard
+src/trustlayer/judge/      the Gemma judge: its client, its questions, and its rate-limited background runner
 src/trustlayer/gateway/    the MCP gateway, built on FastMCP: one server in front of all the others
 src/trustlayer/api/        the demo service, built on FastAPI: the API behind the live demo
 ml/                        data audit, dataset builder, training, held-out tests, model cards

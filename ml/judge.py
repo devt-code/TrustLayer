@@ -63,6 +63,7 @@ from trustlayer.judge.client import (
     backend,
 )
 from trustlayer.judge.prompts import MAX_TOKENS, THINKING, VERSION, result_prompt
+from trustlayer.judge.scheduler import estimate
 from trustlayer.judge.verdicts import Cache, Judge, Judgment
 from trustlayer.models import INJECTION, load_injection
 
@@ -207,11 +208,6 @@ class Pacer:
         """Count the request just sent at the tokens the API reported for it."""
         if self.recent:
             self.recent[-1][1] = float(tokens)
-
-
-def estimate(prompt: Prompt) -> int:
-    """Tokens a request will cost, roughly: four characters a token, plus the answer."""
-    return (len(prompt.system) + len(prompt.user)) // 4 + prompt.max_tokens
 
 
 async def run(

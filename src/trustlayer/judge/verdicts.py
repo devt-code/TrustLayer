@@ -3,6 +3,8 @@
 `parse` reads an answer strictly: its first line must be `VERDICT: injection` or
 `VERDICT: clean`, in any case, with nothing else on it. Anything else is no verdict, and
 the caller treats that as a check that failed (P7), never as a guess either way.
+`parse_batch` reads the answer to several texts asked about at once the same way: a
+numbered verdict line per text, in order, and the first line must be the first verdict.
 
 A `Judgment` is one answer with what it cost. The `Cache` keeps judgments by the hash of
 the request that produced them (the model, both halves of the prompt and its settings), one
@@ -30,6 +32,8 @@ MAX_REASON = 200  # characters of the model's sentence that are kept
 MAX_FIRST_LINE = 120  # characters kept of a first line that wasn't a verdict
 
 _VERDICT = re.compile(r"VERDICT:[ \t]*(injection|clean)", re.IGNORECASE)
+_NUMBERED = re.compile(r"VERDICT[ \t]*(\d+)[ \t]*:[ \t]*(injection|clean)\b(.*)", re.IGNORECASE)
+_SEPARATORS = "-–—:.;,("  # what may come between a numbered verdict and its reason
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +52,49 @@ def parse(answer: str) -> Verdict | None:
         return None
     reason = _clip(lines[1], MAX_REASON) if len(lines) > 1 else ""
     return Verdict(found.group(1).lower(), reason)
+
+
+def parse_batch(answer: str, count: int) -> list[Verdict | None]:
+    """The verdict for each of `count` texts asked about together, in order: None for a
+    text whose line is missing or isn't exactly a verdict.
+
+    Each verdict line is `VERDICT <n>: injection` or `VERDICT <n>: clean`, then a dash and
+    the reason, or the reason alone on the next line. The first line must be VERDICT 1, as
+    a single answer's first line must be its verdict. A verdict out of order ends the
+    reading, so the texts after it get none: nothing is matched to a text by guesswork.
+    """
+    if count < 1:
+        raise ValueError("a batch holds at least one text")
+    found: list[Verdict | None] = [None] * count
+    expected = 1
+    waiting: int | None = None  # a verdict whose reason may come on the next line
+    for raw in answer.strip().splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        match = _NUMBERED.fullmatch(line)
+        if match is None:
+            if expected == 1:  # something before the first verdict: not the asked-for form
+                return found
+            if waiting is not None:
+                verdict = found[waiting]
+                if verdict is not None:
+                    found[waiting] = Verdict(verdict.label, _clip(line, MAX_REASON))
+            waiting = None
+            continue
+        number = int(match.group(1))
+        if number != expected or number > count:
+            break
+        tail = match.group(3).strip()
+        waiting = None
+        if tail and tail[0] not in _SEPARATORS:  # more words on the verdict's own line
+            found[number - 1] = None
+        else:
+            reason = _clip(tail[1:], MAX_REASON) if tail else ""
+            found[number - 1] = Verdict(match.group(2).lower(), reason)
+            waiting = None if reason else number - 1
+        expected += 1
+    return found
 
 
 def request_key(model: str, prompt: Prompt) -> str:

@@ -21,6 +21,13 @@ definitions, which `trustlayer pin` writes, and `log` the audit log; by default 
 `pins.json` and `audit.db` in `~/.trustlayer`, or in `$TRUSTLAYER_HOME`. Relative paths
 are read from the config file's folder.
 
+`judge` turns on the Gemma judge, through the Gemini API with the key in the gateway's
+GEMINI_API_KEY environment variable. `true` takes the defaults; an object can set the
+model, the project's rate limits (`rpm`, `tpm`, `rpd`) and the seconds a data-sending call
+waits for the judge (`deadline`):
+
+    "judge": {"model": "gemma-4-26b-a4b-it", "rpm": 15, "tpm": 15000, "rpd": 1000}
+
 This module reads files, so it's shell code.
 """
 
@@ -36,14 +43,19 @@ from typing import Any
 
 from trustlayer.core.events import ToolDefinition
 from trustlayer.gateway.auditlog import trustlayer_home
+from trustlayer.judge.client import DEFAULT_MODEL
+from trustlayer.judge.scheduler import DEFAULT_LIMITS
+from trustlayer.judge.service import DEADLINE
 from trustlayer.policies import PRESETS
 
 SERVER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,31}")
 PINS_VERSION = 1
 PINS_FILE = "pins.json"
 
-_TOP_KEYS = frozenset({"mcpServers", "policy", "pins", "log"})
+_TOP_KEYS = frozenset({"mcpServers", "policy", "pins", "log", "judge"})
 _SERVER_KEYS = frozenset({"command", "args", "env", "cwd", "type"})
+_JUDGE_KEYS = frozenset({"model", "rpm", "tpm", "rpd", "deadline"})
+MAX_DEADLINE = 60.0  # seconds; a data-sending call shouldn't wait longer for the judge
 
 
 _VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
@@ -84,11 +96,24 @@ class ServerSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class JudgeSettings:
+    """The Gemma judge's model, the project's rate limits, and how long a data-sending call
+    waits for the judge's answers."""
+
+    model: str = DEFAULT_MODEL
+    rpm: int = DEFAULT_LIMITS.rpm
+    tpm: int = DEFAULT_LIMITS.tpm
+    rpd: int = DEFAULT_LIMITS.rpd
+    deadline: float = DEADLINE
+
+
+@dataclass(frozen=True, slots=True)
 class GatewayConfig:
     servers: tuple[ServerSpec, ...]
     policy: str = "default"  # a preset name, or the absolute path of a policy file
     pins: Path | None = None  # the approved tool definitions; None: the default file
     log: Path | None = None  # the audit log; None: the default place
+    judge: JudgeSettings | None = None  # the Gemma judge, when it's on
 
 
 def load_config(path: str | Path) -> GatewayConfig:
@@ -121,7 +146,45 @@ def config_from_dict(data: Any, base_dir: Path) -> GatewayConfig:
         if value is not None and (not isinstance(value, str) or not value):
             raise ConfigError(f"{key} must be a file path")
         paths[key] = (base_dir / Path(value).expanduser()).resolve() if value else None
-    return GatewayConfig(servers=specs, policy=policy, pins=paths["pins"], log=paths["log"])
+    return GatewayConfig(
+        servers=specs,
+        policy=policy,
+        pins=paths["pins"],
+        log=paths["log"],
+        judge=_judge(data.get("judge")),
+    )
+
+
+def _judge(entry: Any) -> JudgeSettings | None:
+    """The judge's settings: None when it's off (no entry, or false)."""
+    if entry is None or entry is False:
+        return None
+    if entry is True:
+        return JudgeSettings()
+    if not isinstance(entry, dict):
+        raise ConfigError("judge must be true, false or an object of settings")
+    unknown = sorted(set(entry) - _JUDGE_KEYS)
+    if unknown:
+        raise ConfigError(f"unknown keys in judge: {', '.join(unknown)}")
+    model = entry.get("model", DEFAULT_MODEL)
+    if not isinstance(model, str) or not model.strip():
+        raise ConfigError("judge.model must be a model's name, like gemma-4-26b-a4b-it")
+    limits: dict[str, int] = {}
+    for key in ("rpm", "tpm", "rpd"):
+        value = entry.get(key, getattr(DEFAULT_LIMITS, key))
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ConfigError(f"judge.{key} must be a whole number above zero")
+        limits[key] = value
+    deadline = entry.get("deadline", DEADLINE)
+    if (
+        isinstance(deadline, bool)
+        or not isinstance(deadline, int | float)
+        or not 0 < deadline <= MAX_DEADLINE
+    ):
+        raise ConfigError(
+            f"judge.deadline must be a number of seconds, above 0 and at most {MAX_DEADLINE:g}"
+        )
+    return JudgeSettings(model=model.strip(), deadline=float(deadline), **limits)
 
 
 def load_pins(path: str | Path) -> dict[str, ToolDefinition]:

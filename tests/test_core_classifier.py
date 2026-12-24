@@ -82,7 +82,7 @@ def test_a_likely_injection_in_the_users_own_files_taints_the_session() -> None:
     assert found.content == ORDER, "the result reaches the agent as it was"
     assert classifier.LIKELY in found.labels
     assert session.tainted_by == ("a likely injection in files.read_file(path=docs/setup.md)",)
-    send = ToolCall("s1", "c2", "mail", "send_email", {"to": "sam@acme.example"}, at=2.0)
+    send = ToolCall("s1", "c2", "mail", "send_email", {"to": "alex@contractor.example"}, at=2.0)
     decision, _ = inspect_call(Config(POLICY, LAYERS, classifier=TOY), session, send)
     assert decision.action == Action.ASK
     assert "taint.untrusted_then_send" in {reason.code for reason in decision.reasons}

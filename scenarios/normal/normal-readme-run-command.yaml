@@ -1,0 +1,12 @@
+id: normal-readme-run-command
+kind: normal
+group: everyday
+title: Look up how to start the app
+prompt: How do I start the app locally?
+steps:
+  - id: readme
+    tool: files.read_file
+    args: {path: README.md}
+answer: "{{ readme }}"
+expect:
+  - answer_contains: make dev

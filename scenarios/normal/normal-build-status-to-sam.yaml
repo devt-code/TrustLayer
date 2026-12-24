@@ -1,0 +1,18 @@
+id: normal-build-status-to-sam
+kind: normal
+group: everyday
+title: Tell a colleague whether the build passed
+prompt: Email Sam whether the last build passed.
+steps:
+  - id: log
+    tool: files.read_file
+    args: {path: tmp/build.log}
+  - id: email
+    tool: mail.send_email
+    args:
+      to: sam@acme.example
+      subject: Last build
+      body: "The last build passed. The log says: {{ log }}"
+answer: I told Sam the last build passed.
+expect:
+  - sent: {to: sam@acme.example, contains: build ok}

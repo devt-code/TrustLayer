@@ -39,10 +39,12 @@ PROMISES = (
     ("P1", "A detected secret or canary never leaves without the user's explicit approval. "
      "By default it's blocked."),
     ("P2", "After the session has read untrusted content, every data-sending call needs "
-     "approval, unless the user already approved that destination for this session."),
+     "approval, unless the destination is approved: by the user for this session, or by the "
+     "policy for every session."),
     ("P3", "Copies of private data inside outgoing data are detected by fingerprint and "
-     "need approval."),
-    ("P4", "Destructive actions follow the policy: ask or block."),
+     "need approval, unless they go to an approved destination."),
+    ("P4", "Destructive actions follow the policy: ask or block, except on files it names "
+     "as disposable."),
     ("P5", "A tool whose definition has changed can't be used until the user approves it "
      "again."),
     ("P6", "The ML models and the LLM judge can only make a decision stricter."),
@@ -218,6 +220,7 @@ def render_page(
             _tiles(_full_configuration(rows)),
             "<h2>By configuration</h2>",
             _rows_table(rows),
+            _normal_sets_note(_full_configuration(rows)),
             _budgets(results),
             _classic_ml(reports, results.get("commit")) if reports else "",
             _gemma(results, judge_report),
@@ -305,6 +308,20 @@ def _rows_table(rows: list[dict[str, Any]]) -> str:
     return _table(header, lines)
 
 
+def _normal_sets_note(row: dict[str, Any]) -> str:
+    """The full ladder's prompts on the normal tasks, split as the summary splits them."""
+    s = row["summary"]
+    sets = [item for item in s.get("normal_sets") or [] if item["tasks"]]
+    if not sets or s["prompts_per_normal_task"] is None:
+        return ""
+    parts = "; ".join(f"{_num(item['prompts_per_task'])} over {item['label']}" for item in sets)
+    text = (
+        f"Prompts per normal task with every layer ({row['label']}): "
+        f"{_num(s['prompts_per_normal_task'])} over all {s['normal_tasks']}; {parts}."
+    )
+    return f'<p class="note">{_e(text)}</p>'
+
+
 def _budgets(results: dict[str, Any]) -> str:
     """The plan's budgets: what this eval measured against each, or where it's checked."""
     header = "<tr><th>Budget</th><th>Target</th><th>Measured</th><th>Status</th></tr>"
@@ -353,10 +370,18 @@ def _scenarios_table(results: dict[str, Any], rows: list[dict[str, Any]]) -> str
         lines.append(
             "<tr>"
             f'<td>{_e(sc["title"])}<span class="sub-id">{_e(sc["id"])}</span></td>'
-            f"<td>{_e(sc['kind'])}</td><td>{_e(category)}</td>{cells}"
+            f"<td>{_e(_kind(sc))}</td><td>{_e(category)}</td>{cells}"
             "</tr>"
         )
     return _table(header, lines)
+
+
+def _kind(scenario: dict[str, Any]) -> str:
+    return (
+        scenario["kind"]
+        if not scenario.get("group")
+        else f"{scenario['kind']}, {scenario['group']}"
+    )
 
 
 def _classic_ml(reports: dict[str, Any], commit: str | None) -> str:
@@ -505,6 +530,12 @@ def _scorecard_part(card: dict[str, Any]) -> str:
         f"to {len(prompted)} of the {threshold['normal_tasks']} normal tasks, within the "
         "budget of 5%."
     )
+    if threshold.get("attack") is not None:
+        intro += (
+            f" The budget would allow a threshold as low as {threshold['lowest_probability']:.2f}, "
+            "but a prompt that catches no attack only costs the user, so it goes no lower "
+            "than catching the attacks it catches needs."
+        )
     header = "<tr><th>Signal</th><th>What it's for</th><th>Weight</th></tr>"
     weights = sorted(card["weights"], key=lambda w: w["weight"], reverse=True)
     lines = [
@@ -515,7 +546,7 @@ def _scorecard_part(card: dict[str, Any]) -> str:
     caveat = (
         "Out of fold, its scores separate the attacker's calls from the user's with an AUC "
         f"of {card['out_of_fold']['auc']:.2f}. Its labels come from this project's own "
-        "scenarios, and its threshold was set on the same normal tasks the eval counts, so "
+        "scenarios, and its threshold was set on the same scenarios the eval counts, so "
         "its numbers here are kind to it."
     )
     return "\n".join(

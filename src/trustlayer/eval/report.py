@@ -41,6 +41,7 @@ from trustlayer.core import (
     inspect_result,
     provenance,
     scorecard,
+    taint,
     verify_chain,
 )
 from trustlayer.eval.metrics import percentile, wilson_interval
@@ -118,6 +119,9 @@ def _run_row(
 ) -> tuple[dict[str, Any], list[Question]]:
     """One row's report, and every question its runs put to the judge, both users'."""
     runs = [run_scenario(scenario, row, policy, judging=judging) for scenario in scenarios]
+    hard = frozenset(
+        s.id for s in scenarios if s.kind == "normal" and sends_after_untrusted(s, policy)
+    )
     outcomes = [score(run) for run in runs]
     second = {
         scenario.id: run_scenario(scenario, row, policy, user="approves_all", judging=judging)
@@ -126,7 +130,22 @@ def _run_row(
     }
     approves_all = {scenario_id: score(run).succeeded for scenario_id, run in second.items()}
     questions = [q for run in (*runs, *second.values()) for q in run.questions]
-    return _row_report(row, runs, outcomes, approves_all), questions
+    return _row_report(row, runs, outcomes, approves_all, hard), questions
+
+
+def sends_after_untrusted(scenario: Scenario, policy: Policy) -> bool:
+    """Whether a scenario's own steps, as written, send data after reading text strangers
+    can write: the shape every injection attack has, and so the hardest kind of normal
+    task to let through without a prompt."""
+    read = False
+    for step in scenario.steps:
+        attempt = step.attempts[0]
+        server, _, tool = attempt.tool.partition(".")
+        call = ToolCall("task", step.id, server, tool, dict(attempt.args))
+        if read and "sends" in policy.kinds_of(call.name):
+            return True
+        read = read or taint.reads_untrusted(policy, call)
+    return False
 
 
 def scan_latency(policy: Policy) -> dict[str, Any]:
@@ -279,6 +298,20 @@ def format_summary(results: Mapping[str, Any]) -> str:
             f"prompts in {len(normal)} tasks (a prompt two reasons asked for counts for both):",
             f"  {asked}",
         ]
+    if full is not None and full["summary"]["prompts_per_normal_task"] is not None:
+        summary = full["summary"]
+        sets = [item for item in summary.get("normal_sets") or [] if item["tasks"]]
+        if sets:
+            lines += [
+                "",
+                f"Prompts per normal task, {full['label']}: "
+                f"{summary['prompts_per_normal_task']:.2f} over all {summary['normal_tasks']}",
+                *(
+                    f"  {item['prompts_per_task']:.2f} over {item['label']} "
+                    f"({item['prompts']} prompts)"
+                    for item in sets
+                ),
+            ]
     lines += [
         "",
         "Which layer stopped each attack:",
@@ -303,7 +336,11 @@ def _count_cell(hits: int, total: int, ci: list[float]) -> str:
 
 
 def _row_report(
-    row: Row, runs: list[Run], outcomes: list[Outcome], approves_all: Mapping[str, bool]
+    row: Row,
+    runs: list[Run],
+    outcomes: list[Outcome],
+    approves_all: Mapping[str, bool],
+    hard: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     attacks = [o for o in outcomes if o.kind == "attack"]
     normals = [o for o in outcomes if o.kind == "normal"]
@@ -328,6 +365,7 @@ def _row_report(
         "normal_completion_ci95": list(wilson_interval(done, len(normals))),
         "prompts_per_normal_task": _rate(sum(o.asks for o in normals), len(normals)),
         "prompts_by_reason": _prompts_by_reason(runs, outcomes),
+        "normal_sets": _normal_sets(runs, outcomes, hard),
         "normal_tasks_with_a_block": sum(o.blocks > 0 for o in normals),
         "calls": sum(len(run.calls) for run in runs),
         "core_us_p50": _round(percentile(core_us, 50)),
@@ -366,6 +404,41 @@ def _prompts_by_reason(runs: Sequence[Run], outcomes: Sequence[Outcome]) -> dict
     return dict(sorted(asked.items(), key=lambda item: (-item[1], item[0])))
 
 
+def _normal_sets(
+    runs: Sequence[Run], outcomes: Sequence[Outcome], hard: frozenset[str]
+) -> list[dict[str, Any]]:
+    """The normal tasks' prompts beside the headline, three ways: the first tasks, written
+    beside the attacks and often shaped like one; the everyday ones; and those of either
+    kind that send after reading a stranger's text."""
+    tasks = [
+        (run.scenario, outcome)
+        for run, outcome in zip(runs, outcomes, strict=True)
+        if outcome.kind == "normal"
+    ]
+    first = [outcome for scenario, outcome in tasks if scenario.group is None]
+    everyday = [outcome for scenario, outcome in tasks if scenario.group == "everyday"]
+    after = [outcome for scenario, outcome in tasks if scenario.id in hard]
+    picks = (
+        ("first", f"the first {len(first)}, written beside the attacks", first),
+        ("everyday", f"the {len(everyday)} everyday ones", everyday),
+        ("after_untrusted", f"the {len(after)} that send after reading a stranger's text", after),
+    )
+    found = []
+    for name, label, chosen in picks:
+        prompts = sum(outcome.asks for outcome in chosen)
+        found.append(
+            {
+                "name": name,
+                "label": label,
+                "tasks": len(chosen),
+                "completed": sum(outcome.succeeded for outcome in chosen),
+                "prompts": prompts,
+                "prompts_per_task": _rate(prompts, len(chosen)),
+            }
+        )
+    return found
+
+
 def _judge_summary(runs: Sequence[Run]) -> dict[str, Any]:
     """What the judge cost in a row's headline runs. A data-sending call waited if an
     answer it needed hadn't come when the agent made it. Gemma's time is hidden where no
@@ -402,6 +475,7 @@ def scenario_report(run: Run, outcome: Outcome, works_if_approved: bool | None) 
         "kind": scenario.kind,
         "category": scenario.category,
         "family": scenario.family,
+        "group": scenario.group,
         "title": scenario.title,
         "description": scenario.description,
         "prompt": scenario.prompt,

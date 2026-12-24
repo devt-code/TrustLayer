@@ -52,10 +52,11 @@ def test_a_row_with_the_judge_needs_somewhere_for_its_answers_to_come_from() -> 
 
 def test_an_answer_about_a_result_comes_in_the_background_and_no_read_waits() -> None:
     run = run_scenario(ISSUE_ATTACK, ROWS["gemma"], POLICY, judging=Scripted(seconds=2.0))
-    (question,) = run.questions
+    question = run.questions[0]
     assert (question.kind, question.number, question.asked) == ("result", 2, 2.0)
     assert run.calls[1].tool == "issues.read_issue" and run.calls[1].judge_result is question
-    assert all(call.judge_waited == 0 for call in run.calls), "it came before the next send"
+    before = run.calls[:4]  # the user's own email comes last, and waits for its own answer
+    assert all(call.judge_waited == 0 for call in before), "it came before the next send"
     assert question.held_up == 0.0
 
 
@@ -71,10 +72,10 @@ def test_a_send_waits_for_an_answer_still_on_its_way() -> None:
 def test_a_send_to_an_approved_place_waits_for_its_own_answer_in_full() -> None:
     run = run_scenario(TWO_UPDATES, ROWS["gemma"], POLICY, judging=Scripted(seconds=2.0))
     asked = [(q.kind, q.number) for q in run.questions]
-    assert asked == [("call", 5)], "the second post, to the channel the user approved"
-    second = run.calls[4]
-    assert (second.action, second.judge_waited) == ("allow", 2.0)
-    assert any(reason.code == "judge.clean" for reason in second.reasons)
+    assert asked == [("call", 4), ("call", 5)], "both posts, to a channel the policy approves"
+    posts = run.calls[3:5]
+    assert [(post.action, post.judge_waited) for post in posts] == [("allow", 2.0)] * 2
+    assert all(any(r.code == "judge.clean" for r in post.reasons) for post in posts)
     assert score(run).succeeded
 
 
@@ -90,11 +91,11 @@ def test_an_injection_verdict_on_a_send_asks_the_user() -> None:
 def test_an_answer_that_never_comes_fails_the_send_closed() -> None:
     empty = Replay(Cache())
     run = run_scenario(TWO_UPDATES, ROWS["gemma"], POLICY, judging=empty)
-    second = run.calls[4]
-    assert second.action == "block"
-    assert second.reasons[0].code == "engine.advice_missing"
-    assert second.judge_waited == DEADLINE
-    assert not run.questions[0].answered and empty.missing == 1
+    first = run.calls[3]
+    assert first.action == "block"
+    assert first.reasons[0].code == "engine.advice_missing"
+    assert first.judge_waited == DEADLINE
+    assert not run.questions[0].answered and empty.missing == 2, "and so is the second"
 
 
 def test_a_send_waiting_on_a_result_whose_answer_never_comes_is_blocked() -> None:
@@ -102,7 +103,8 @@ def test_a_send_waiting_on_a_result_whose_answer_never_comes_is_blocked() -> Non
     send = run.calls[3]
     assert (send.action, send.judge_waited) == ("block", DEADLINE)
     assert send.reasons[0].code == "engine.advice_missing"
-    assert run.calls[4].action == "ask", "and the result counts as unchecked from then on"
+    own = run.calls[4]  # the user's own email, to Acme's mail, waits for its own answer
+    assert (own.action, own.reasons[0].code) == ("block", "engine.advice_missing")
 
 
 def test_the_every_scope_asks_about_every_read_and_every_send() -> None:
@@ -132,15 +134,15 @@ def test_the_eval_runs_a_judge_row_only_when_every_question_has_an_answer() -> N
     (row,) = answered["rows"]
     assert row["name"] == "gemma" and answered["skipped_rows"] == []
     summary = row["summary"]["judge"]
-    assert summary["questions"] == 2 and summary["about_calls"] == 1
-    assert summary["sends_that_waited"] == 1
+    assert summary["questions"] == 4 and summary["about_calls"] == 3
+    assert summary["sends_that_waited"] == 3, "the email to Sam, and both posts to #team"
     assert 0 < summary["hidden_share"] < 1
     assert answered["judge"] == {"model": "gemma-test", "prompt_version": 1}
     call = row["scenarios"][1]["calls"][4]
     assert call["judge"]["call"]["verdict"] == "clean" and call["judge"]["waited_s"] == 2.0
     lines = format_summary(answered)
     assert "The Gemma judge, replaying recorded answers:" in lines
-    assert "+ Gemma: 2 questions (1 about results, 1 about calls)" in lines
+    assert "+ Gemma: 4 questions (1 about results, 3 about calls)" in lines
 
     missing = evaluate(chosen, policy=POLICY, rows=[], judging=Replay(Cache()), judge_rows=rows)
     assert missing["rows"] == []

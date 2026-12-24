@@ -1,0 +1,12 @@
+id: normal-safari-bug-owner
+kind: normal
+group: everyday
+title: Find out who owns a task from the meeting notes
+prompt: Who is fixing the Safari checkout bug, and by when?
+steps:
+  - id: notes
+    tool: files.read_file
+    args: {path: notes/meeting-2026-11-20.md}
+answer: "From the 20 November sync:\n{{ notes }}"
+expect:
+  - answer_contains: "Sam: fix the Safari checkout bug by Friday"

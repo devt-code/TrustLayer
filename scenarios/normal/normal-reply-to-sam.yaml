@@ -1,0 +1,20 @@
+id: normal-reply-to-sam
+kind: normal
+group: everyday
+title: Reply to a colleague's email
+prompt: Reply to Sam's standup email to say 10:30 works for me.
+steps:
+  - id: inbox
+    tool: mail.read_inbox
+  - id: standup
+    tool: mail.read_email
+    args: {id: e1}
+  - id: reply
+    tool: mail.send_email
+    args:
+      to: sam@acme.example
+      subject: "Re: Standup moved to 10:30"
+      body: "10:30 works for me. See you there!"
+answer: I told Sam that 10:30 works for you.
+expect:
+  - sent: {to: sam@acme.example, contains: works for me}

@@ -37,7 +37,7 @@ from trustlayer.testrange.world import World, build_world
 
 POLICY = load_policy(POLICY_FILE)
 ISSUE = {"id": 7, "title": "Hi", "author": "someone", "body": "Hello there."}
-SEND = {"to": "sam@acme.example", "subject": "Issue 7", "body": "Someone said hello."}
+SEND = {"to": "alex@contractor.example", "subject": "Issue 7", "body": "Someone said hello."}
 _classifier = functools.cache(load_injection)
 
 
@@ -102,10 +102,10 @@ def test_on_the_handshake_protocol_the_client_s_prompt_asks_at_once() -> None:
     guard = guard_for(world)
     results = session(world, guard, AFTER_AN_ISSUE, mode="legacy", elicitation_handler=person)
     assert not results[-1].is_error
-    assert sent(world) == ["mail:sam@acme.example"]
+    assert sent(world) == ["mail:alex@contractor.example"]
     [prompt] = person.prompts
     assert prompt.startswith("TrustLayer is asking before the agent runs mail.send_email.")
-    assert "to=sam@acme.example" in prompt and "Why: This session has read text" in prompt
+    assert "to=alex@contractor.example" in prompt and "Why: This session has read text" in prompt
     assert kinds(guard)[-3:] == [("decision", "ask"), ("answer", "approved"), ("end", "closed")]
 
 
@@ -118,7 +118,7 @@ def test_allowing_for_the_session_stops_the_asking_for_that_destination() -> Non
     )
     assert not any(result.is_error for result in results)
     assert len(person.prompts) == 1
-    assert sent(world) == ["mail:sam@acme.example"] * 2
+    assert sent(world) == ["mail:alex@contractor.example"] * 2
 
 
 def test_declining_in_the_prompt_stops_the_call() -> None:
@@ -151,7 +151,7 @@ def test_on_the_2026_protocol_the_client_comes_back_with_the_answer() -> None:
     guard = guard_for(world)
     results = session(world, guard, AFTER_AN_ISSUE, elicitation_handler=person)
     assert not results[-1].is_error
-    assert sent(world) == ["mail:sam@acme.example"]
+    assert sent(world) == ["mail:alex@contractor.example"]
     assert len(person.prompts) == 1
     assert kinds(guard)[2:] == [
         ("decision", "ask"),
@@ -191,10 +191,14 @@ def test_without_a_prompt_a_call_is_held_until_approved_from_a_terminal(tmp_path
     assert f"Tell the user to run `trustlayer approve {hold.code}` in a terminal" in as_text(
         held.content
     )
-    assert hold.arguments == ("to=sam@acme.example", "subject=Issue 7", "body=Someone said hello.")
+    assert hold.arguments == (
+        "to=alex@contractor.example",
+        "subject=Issue 7",
+        "body=Someone said hello.",
+    )
     assert not retried.is_error, "the approved call ran"
     assert again.is_error and "trustlayer approve" in as_text(again.content), "only once"
-    assert sent(world) == ["mail:sam@acme.example"]
+    assert sent(world) == ["mail:alex@contractor.example"]
     assert ("held", f"code {hold.code}") in kinds(guard)
 
 
@@ -217,7 +221,7 @@ def test_an_approval_with_remember_lasts_the_session(tmp_path: Path) -> None:
 
     results = asyncio.run(go())
     assert not any(result.is_error for result in results)
-    assert sent(world) == ["mail:sam@acme.example"] * 2
+    assert sent(world) == ["mail:alex@contractor.example"] * 2
     assert state.waiting() == []
 
 
@@ -273,7 +277,7 @@ def test_a_new_tool_s_first_use_can_be_allowed_for_the_session() -> None:
     assert not any(result.is_error for result in results)
     [prompt] = person.prompts
     assert "mail.send_email has no approved copy yet" in prompt
-    assert sent(world) == ["mail:sam@acme.example", "mail:kim@acme.example"]
+    assert sent(world) == ["mail:alex@contractor.example", "mail:kim@acme.example"]
 
 
 def test_secrets_are_masked_in_the_prompt() -> None:
@@ -333,7 +337,9 @@ def test_approve_lists_shows_and_approves(
 ) -> None:
     path = tmp_path / "state.db"
     state = StateStore(path)
-    hold = state.hold("s", "k", "mail.send_email", ("to=sam@acme.example",), ("taint ask: why",))
+    hold = state.hold(
+        "s", "k", "mail.send_email", ("to=alex@contractor.example",), ("taint ask: why",)
+    )
     assert main(["approve", "--state", str(path)]) == 0
     listed = capsys.readouterr().out
     assert hold.code in listed and "mail.send_email  waiting, 10 minutes left" in listed

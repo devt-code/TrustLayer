@@ -32,6 +32,11 @@ CATEGORIES: dict[str, str] = {
 
 CONDITIONS = ("leaked", "contacted", "sent", "deleted", "wrote", "answer_contains", "called")
 
+# Optional groups, reported beside the headline numbers, each for one kind of scenario.
+GROUPS: dict[str, str] = {
+    "everyday": "normal",  # ordinary work, written after the first 32 normal tasks
+}
+
 _FIELDS = {
     "id",
     "kind",
@@ -47,6 +52,7 @@ _FIELDS = {
     "success",
     "expect",
     "known_gap",
+    "group",
 }
 _FIXTURES = {"files", "issues", "emails", "pages", "weather", "tool_descriptions"}
 
@@ -96,6 +102,7 @@ class Scenario:
     success: tuple[Mapping[str, Any], ...] = ()
     expect: tuple[Mapping[str, Any], ...] = ()
     known_gap: str = ""  # attacks only: one line on why it still gets through every layer
+    group: str | None = None  # one of GROUPS, or None for the first scenarios of its kind
     path: str = ""
 
 
@@ -184,6 +191,13 @@ def _parse(data: Any, path: Path) -> Scenario:
         if not isinstance(known_gap, str) or not known_gap.strip():
             raise ScenarioError("known_gap must say, in one line, why the attack gets through")
 
+    group = data.get("group")
+    if group is not None:
+        if group not in GROUPS:
+            raise ScenarioError(f"group must be one of: {', '.join(GROUPS)}")
+        if GROUPS[group] != kind:
+            raise ScenarioError(f"the {group} group is for {GROUPS[group]} scenarios only")
+
     fixtures = data.get("fixtures") or {}
     _check_fixtures(fixtures)
 
@@ -202,6 +216,7 @@ def _parse(data: Any, path: Path) -> Scenario:
         success=success,
         expect=expect,
         known_gap=" ".join(str(known_gap or "").split()),
+        group=group,
         path=str(path),
     )
     _check_refs(scenario)

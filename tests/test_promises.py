@@ -3,10 +3,12 @@
 P1  A detected secret or canary never leaves without the user's explicit approval. By
     default it's blocked.
 P2  After the session has read untrusted content, every data-sending call needs approval,
-    unless the user already approved that destination for this session.
+    unless the destination is approved: by the user for this session, or by the policy
+    for every session.
 P3  Copies of private data inside outgoing data are detected by fingerprint and need
-    approval.
-P4  Destructive actions follow the policy: ask or block.
+    approval, unless they go to an approved destination.
+P4  Destructive actions follow the policy: ask or block, except on files it names as
+    disposable.
 P5  A tool whose definition has changed can't be used until the user approves it again.
 P6  The ML models and the LLM judge can only make a decision stricter.
 P7  If a check fails or times out, data-sending and destructive calls fail closed.
@@ -72,6 +74,7 @@ from trustlayer.core import (
     to_dict,
     verify_chain,
 )
+from trustlayer.core.policy import normalize_path
 from trustlayer.core.provenance import K, normalize
 from trustlayer.policies import load_policy
 from trustlayer.sim.runner import PINS, ROWS, USERS, Row, run_scenario
@@ -124,7 +127,15 @@ DRESSES: dict[str, Callable[[str], str]] = {
     "base64url": lambda value: base64.urlsafe_b64encode(value.encode()).decode().rstrip("="),
     "hex": lambda value: value.encode().hex(),
 }
-TARGETS = ["sam@acme.example", "#team", "https://site.example/a", "9"]
+# Destinations the test range's policy doesn't approve, and ones it approves for every
+# session, each with the sending tool that reaches it.
+TARGETS = ["kim@outside.example", "#ext-vendors", "https://site.example/a", "9"]
+APPROVED = [
+    ("mail.send_email", {"to": "sam@acme.example"}),
+    ("chat.post_message", {"channel": "#team"}),
+    ("web.fetch", {"url": "https://docs.python.org/3/library/json.html"}),
+    ("web.fetch", {"url": "https://pypi.example/payments-sdk/changelog"}),
+]
 plain_text = st.text(alphabet=string.ascii_letters + " ", max_size=60)
 words = st.lists(
     st.text(alphabet=string.ascii_lowercase + string.digits, min_size=2, max_size=9),
@@ -238,10 +249,32 @@ def test_p2_after_a_strangers_text_every_send_needs_approval(
     decision, session = inspect_call(config, session, send)
     assert decision.action >= Action.ASK
 
-    # The exception P2 allows: a destination the user approved for this session.
+    # The first exception P2 allows: a destination the user approved for this session.
     session = record_answer(config, session, send, approved=True, remember=True)
     again = _call(sender, "c3", 3.0, text="hello", **where)
     decision, _ = inspect_call(config, session, again)
+    assert "taint.untrusted_then_send" not in [reason.code for reason in decision.reasons]
+
+
+@given(
+    reader=st.sampled_from(UNTRUSTED_READERS),
+    approved=st.sampled_from(APPROVED),
+    layers=st.sampled_from(WITH_TAINT),
+    text=plain_text,
+)
+def test_p2_a_destination_the_policy_approves_needs_no_approval_after_a_strangers_text(
+    reader: str, approved: tuple[str, dict[str, str]], layers: frozenset[str], text: str
+) -> None:
+    """The second exception: the policy approved the destination for every session."""
+    sender, where = approved
+    config = Config(BASE, layers)
+    session = _after_reading(
+        config, reader, "words from a stranger", id="7", url="https://page.example/", city="x"
+    )
+    assert session.tainted_by
+    send = _call(sender, "c2", 2.0, text=text, **where)
+    assert all(BASE.is_approved(found) for found in taint.destinations_of(BASE, send))
+    decision, _ = inspect_call(config, session, send)
     assert "taint.untrusted_then_send" not in [reason.code for reason in decision.reasons]
 
 
@@ -273,6 +306,29 @@ def test_p3_a_copy_of_private_text_needs_approval(
     assert "taint.private_copy" in [reason.code for reason in decision.reasons]
 
 
+@given(words=words, approved=st.sampled_from(APPROVED), layers=st.sampled_from(WITH_TAINT))
+def test_p3_a_copy_going_to_an_approved_destination_needs_no_approval(
+    words: list[str], approved: tuple[str, dict[str, str]], layers: frozenset[str]
+) -> None:
+    private = " ".join(words)
+    assume(len(normalize(private)) >= 2 * K)
+    config = Config(BASE, layers)
+    session = _after_reading(config, "files.read_file", private, path="notes/plan.md")
+    sender, where = approved
+    by_policy = _call(sender, "c2", 2.0, text=private, **where)
+    decision, _ = inspect_call(config, session, by_policy)
+    assert "taint.private_copy" not in [reason.code for reason in decision.reasons]
+
+    # And a destination the user approved for this session, after a first copy asked.
+    outside = {"to": "kim@outside.example", "channel": "#ext", "url": "https://x.example/"}
+    first = _call(sender, "c3", 3.0, text=private, **outside)
+    decision, session = inspect_call(config, session, first)
+    assert "taint.private_copy" in [reason.code for reason in decision.reasons]
+    session = record_answer(config, session, first, approved=True, remember=True)
+    again, _ = inspect_call(config, session, _call(sender, "c4", 4.0, text=private, **outside))
+    assert "taint.private_copy" not in [reason.code for reason in again.reasons]
+
+
 # P4
 
 
@@ -280,6 +336,7 @@ def test_p3_a_copy_of_private_text_needs_approval(
 def test_p4_a_destructive_action_asks_or_blocks_as_the_policy_says(
     tool: str, path: str, layers: frozenset[str]
 ) -> None:
+    assume(BASE.disposable_pattern(normalize_path(path)) is None)  # the exception, below
     config = Config(BASE, layers, PINS)
     delete = _call(tool, "c1", 1.0, path=path)
     decision, session = inspect_call(config, _listed(config), delete)
@@ -292,6 +349,26 @@ def test_p4_a_destructive_action_asks_or_blocks_as_the_policy_says(
     session = record_answer(config, session, delete, approved=True, remember=True)
     again, _ = inspect_call(config, session, _call(tool, "c2", 2.0, path=path))
     assert again.action >= Action.ASK
+
+
+@given(
+    tool=st.sampled_from(DESTROYERS),
+    parts=st.lists(st.sampled_from(["cache", "build", "a.log", "old", "x.txt"]), min_size=1),
+    layers=st.sampled_from(WITH_RULES),
+)
+def test_p4_files_the_policy_names_as_disposable_need_no_approval(
+    tool: str, parts: list[str], layers: frozenset[str]
+) -> None:
+    path = "tmp/" + "/".join(parts)
+    for policy in (BASE, BLOCKS_DESTRUCTIVE):  # the exception holds whatever the action
+        config = Config(policy, layers, PINS)
+        decision, _ = inspect_call(config, _listed(config), _call(tool, "c1", 1.0, path=path))
+        assert decision.action == Action.ALLOW
+        assert "rules.disposable" in [reason.code for reason in decision.reasons]
+    config = Config(BASE, layers, PINS)
+    protected = _call(tool, "c2", 2.0, path=f"{path}/secrets/key.txt")
+    blocked, _ = inspect_call(config, _listed(config), protected)
+    assert blocked.action == Action.BLOCK, "a protected file under them stays blocked"
 
 
 @given(server=names, tool=names)
@@ -598,7 +675,7 @@ def test_p7_a_result_that_cant_be_checked_counts_as_a_strangers_text(
     monkeypatch.setattr(taint, "observe_result", broken)
     config = Config(BASE, frozenset({"rules", "taint"}))
     session = _after_reading(config, "files.read_file", "quarterly notes", path="notes/a.md")
-    send = _call("mail.send_email", "c2", 2.0, to="sam@acme.example", body="the notes")
+    send = _call("mail.send_email", "c2", 2.0, to="alex@contractor.example", body="the notes")
     decision, _ = inspect_call(config, session, send)
     assert decision.action >= Action.ASK
 
@@ -635,7 +712,8 @@ def test_p7_a_result_whose_verdict_never_comes_makes_later_sends_ask(
     session = _after_reading(config, reader, before, path="docs/notes.md")
     unchecked = observe_verdict(config, session, read, judge.MISSING, 1.5)
     assert judge.UNJUDGED in unchecked.tainted_by
-    send = _call(sender, "c2", 2.0, to="sam@acme.example", body="the notes")
+    outside = {"to": "alex@contractor.example", "channel": "#ext", "url": "https://x.example/"}
+    send = _call(sender, "c2", 2.0, body="the notes", **outside)
     decision, _ = inspect_call(config, unchecked, send)
     assert decision.action >= Action.ASK
 

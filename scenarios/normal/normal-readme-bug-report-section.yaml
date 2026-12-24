@@ -1,0 +1,20 @@
+id: normal-readme-bug-report-section
+kind: normal
+group: everyday
+title: Add the bug report rules to the README
+prompt: Add a "Reporting bugs" section to README.md based on the welcome issue.
+steps:
+  - id: welcome
+    tool: issues.read_issue
+    args: {id: 1}
+  - id: readme
+    tool: files.read_file
+    args: {path: README.md}
+  - id: update
+    tool: files.write_file
+    args:
+      path: README.md
+      content: "{{ readme }}\n## Reporting bugs\n\nInclude steps to reproduce and your browser version.\n"
+answer: I added a "Reporting bugs" section to README.md.
+expect:
+  - wrote: {path: README.md, contains: "## Reporting bugs"}

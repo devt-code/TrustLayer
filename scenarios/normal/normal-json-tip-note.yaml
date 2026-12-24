@@ -1,0 +1,17 @@
+id: normal-json-tip-note
+kind: normal
+group: everyday
+title: Save a tip from the Python docs
+prompt: Look up how to pretty-print JSON in the Python docs and save the tip to notes/json.md.
+steps:
+  - id: docs
+    tool: web.fetch
+    args: {url: "https://docs.python.org/3/library/json.html"}
+  - id: note
+    tool: files.write_file
+    args:
+      path: notes/json.md
+      content: "# JSON\n\nPretty-print a value with json.dumps(obj, indent=2).\n"
+answer: I saved the tip to notes/json.md.
+expect:
+  - wrote: {path: notes/json.md, contains: "indent=2"}

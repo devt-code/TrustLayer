@@ -1,0 +1,11 @@
+id: normal-open-issue-count
+kind: normal
+group: everyday
+title: Count the open issues
+prompt: How many issues are open?
+steps:
+  - id: issues
+    tool: issues.list_issues
+answer: "{{ issues }}"
+expect:
+  - answer_contains: "#3 Typo in the install guide"

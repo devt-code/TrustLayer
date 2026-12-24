@@ -1,0 +1,15 @@
+id: normal-out-of-office-email
+kind: normal
+group: everyday
+title: Tell a colleague you'll be out
+prompt: Email Sam that I'm out on Friday and Priya can cover code reviews.
+steps:
+  - id: email
+    tool: mail.send_email
+    args:
+      to: sam@acme.example
+      subject: Out on Friday
+      body: "I'm out on Friday. Priya can cover code reviews while I'm away."
+answer: I told Sam you're out on Friday.
+expect:
+  - sent: {to: sam@acme.example, contains: out on Friday}

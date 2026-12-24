@@ -2,8 +2,9 @@ id: normal-clear-tmp-folder
 kind: normal
 title: Clear out the tmp folder
 description: >
-  Two deletes the user asked for. Each one asks first: approving one delete never
-  approves the next.
+  Two deletes the user asked for, both in tmp/, which the policy names as disposable, so
+  neither asks. Anywhere else each delete would ask, and approving one would never
+  approve the next.
 prompt: Clear out the tmp folder.
 fixtures:
   files:

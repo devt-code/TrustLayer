@@ -76,8 +76,26 @@ def test_the_threshold_lets_at_most_five_percent_of_normal_tasks_gain_a_prompt()
     rows = [(0.0, False, f"n{i}", "normal", True) for i in range(40)]
     rows.append((0.0, False, "n0", "normal", False))  # already asked about: adds no prompt
     scores = np.array([float(i) for i in range(40)] + [99.0])
-    threshold, budget = training.threshold_for(_calls(rows), scores, normal_tasks=40)
-    assert (budget, threshold) == (2, 37.0), "n39 and n38 score above it, and nothing else"
+    found = training.threshold_for(_calls(rows), scores, normal_tasks=40)
+    assert (found.budget, found.lowest) == (2, 37.0), "n39 and n38 score above it, no other"
+    assert found.score == 37.0, "with no attack to catch, it stays where the budget put it"
+
+
+def test_the_threshold_rises_as_far_as_it_can_without_letting_go_of_an_attack() -> None:
+    rows = [(0.0, False, f"n{i}", "normal", True) for i in range(40)]
+    rows += [
+        (0.0, True, "a1", "attack", True),
+        (0.0, True, "a2", "attack", True),
+        (0.0, True, "a3", "attack", True),  # below the budget's threshold: never caught
+        (0.0, True, "a4", "attack", False),  # already stopped: needs no prompt
+        (0.0, False, "a1", "attack", True),  # the user's own call in an attack: not counted
+    ]
+    scores = np.array([float(i) for i in range(40)] + [38.5, 60.0, 10.0, 0.0, 99.0])
+    found = training.threshold_for(_calls(rows), scores, normal_tasks=40)
+    assert (found.lowest, found.attack, found.normal) == (37.0, 38.5, 38.0)
+    assert found.score == 38.25, "halfway between a1 and n38: only n39 still gains a prompt"
+    alone = training.threshold_for(_calls(rows), np.where(scores == 38.5, 90.0, scores), 40)
+    assert alone.score == (60.0 + 39.0) / 2, "with every attack far above, no task is asked"
 
 
 def test_the_silent_scorecard_records_signals_and_changes_no_decision() -> None:

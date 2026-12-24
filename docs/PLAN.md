@@ -57,9 +57,9 @@ Its main defense is not spotting prompt injections. It assumes the agent will so
 | ID | Promise |
 |---|---|
 | P1 | A detected secret or canary never leaves without the user's explicit approval. By default it's blocked. |
-| P2 | After the session has read untrusted content, every data-sending call needs approval, unless the user already approved that destination for this session. |
-| P3 | Copies of private data inside outgoing data are detected by fingerprint and need approval. |
-| P4 | Destructive actions follow the policy: ask or block. |
+| P2 | After the session has read untrusted content, every data-sending call needs approval, unless the destination is approved: by the user for this session, or by the policy for every session. |
+| P3 | Copies of private data inside outgoing data are detected by fingerprint and need approval, unless they go to an approved destination. |
+| P4 | Destructive actions follow the policy: ask or block, except on files it names as disposable. |
 | P5 | A tool whose definition has changed can't be used until the user approves it again. |
 | P6 | The ML models and the LLM judge can only make a decision stricter. |
 | P7 | If a check fails or times out, data-sending and destructive calls fail closed. |

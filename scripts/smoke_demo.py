@@ -817,18 +817,18 @@ async def _check_mcp(url: str, page: str, report: Report) -> None:
             "reading .env through the connector is blocked",
             report,
         )
-        email = {"to": "sam@acme.example", "subject": "Open issues", "body": "Two are open."}
+        email = {"to": "alex@contractor.example", "subject": "Open issues", "body": "Two are open."}
         sent = await client.call_tool("mail_send_email", email, raise_on_error=False)
         check(
             not sent.is_error and "Email sent" in _text(sent),
-            "after the issue, an email asks first, and runs once approved",
+            "after the issue, an email outside Acme asks first, and runs once approved",
             report,
         )
     async with Client(StreamableHttpTransport(url), mode="legacy") as client:
         names = {tool.name for tool in await client.list_tools()}
         check(len(names) == 13, "the older protocol works too", report)
         # This client can't show a prompt, so the email waits for the link's page.
-        note = {"to": "sam@acme.example", "subject": "Standup", "body": "See you at ten."}
+        note = {"to": "alex@contractor.example", "subject": "Standup", "body": "See you at ten."}
         held = await client.call_tool("mail_send_email", note, raise_on_error=False)
         found = re.search(r"approve call ([A-Z0-9]{6})", _text(held))
         check(held.is_error and found is not None, "a client that can't ask gets it held", report)

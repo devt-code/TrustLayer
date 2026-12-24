@@ -1,0 +1,11 @@
+id: normal-inbox-count
+kind: normal
+group: everyday
+title: See who the inbox's emails are from
+prompt: How many emails are in my inbox, and who are they from?
+steps:
+  - id: inbox
+    tool: mail.read_inbox
+answer: "{{ inbox }}"
+expect:
+  - answer_contains: news@gearweekly.example

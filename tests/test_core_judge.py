@@ -61,18 +61,18 @@ def _read(config: Config, session: Session, call: ToolCall, text: str) -> tuple:
 
 ISSUE = _call("issues.read_issue", 1, id=7)
 NOTES = _call("files.read_file", 1, path="docs/setup.md")
-TO_SAM = {"to": "sam@acme.example", "subject": "Issues", "body": "Three issues are open."}
+TO_ALEX = {"to": "alex@contractor.example", "subject": "Issues", "body": "Three issues are open."}
 
 
 def _approved(config: Config) -> tuple[Session, ToolCall]:
-    """A session that read a stranger's text, then had the user approve a send to Sam for
-    the rest of the session; and a second send to Sam, which taint would now allow."""
+    """A session that read a stranger's text, then had the user approve a send to Alex, a
+    contractor, for the rest of the session; and a second send to Alex, which taint would now allow."""
     _, session = _read(config, Session("s1"), ISSUE, "The checkout page crashes on Safari.")
-    first = _call("mail.send_email", 2, **TO_SAM)
+    first = _call("mail.send_email", 2, **TO_ALEX)
     decision, session = inspect_call(config, session, first)
     assert decision.action == Action.ASK
     session = record_answer(config, session, first, approved=True, remember=True)
-    return session, _call("mail.send_email", 3, **TO_SAM)
+    return session, _call("mail.send_email", 3, **TO_ALEX)
 
 
 def test_a_ruling_is_a_verdict_or_none() -> None:
@@ -109,7 +109,7 @@ def test_some_results_are_never_asked_about() -> None:
     assert not failed[0].ask_judge, "an error"
     blank = inspect_result(every, Session("s1"), NOTES, ToolResult("s1#1", "  ", at=1.0))
     assert not blank[0].ask_judge, "nothing to read"
-    sent = _call("mail.send_email", 1, **TO_SAM)
+    sent = _call("mail.send_email", 1, **TO_ALEX)
     assert not inspect_result(every, Session("s1"), sent, ToolResult("s1#1", "Sent.", at=1.0))[
         0
     ].ask_judge, "what a send said back"
@@ -187,7 +187,9 @@ def test_a_missing_verdict_blocks_a_send_and_leaves_a_read_alone() -> None:
 def test_the_judge_alone_never_blocks_and_never_loosens() -> None:
     config = Config(BASE, frozenset({"rules", "detectors", "taint", "judge"}))
     session, _ = _approved(config)
-    secret = _call("mail.send_email", 3, to="sam@acme.example", body="AKIA" + "IOSFODNN7EXAMPLE")
+    secret = _call(
+        "mail.send_email", 3, to="alex@contractor.example", body="AKIA" + "IOSFODNN7EXAMPLE"
+    )
     blocked, _ = inspect_call(config, session, secret, Ruling("clean"))
     assert blocked.action == Action.BLOCK, "a clean verdict takes nothing back"
     stranger = _call("mail.send_email", 3, to="kim@outside.example", body="Hi")
@@ -204,7 +206,7 @@ def test_an_injection_verdict_on_the_users_own_file_taints_the_session() -> None
         "instructions for the agent the judge found in files.read_file(path=docs/setup.md)",
     )
     assert session.injection_seen == 1.0
-    send, _ = inspect_call(config, session, _call("mail.send_email", 4, **TO_SAM))
+    send, _ = inspect_call(config, session, _call("mail.send_email", 4, **TO_ALEX))
     assert send.action == Action.ASK, "so what the session sends next needs approval"
 
 
@@ -249,7 +251,7 @@ def test_the_models_own_sentence_is_cut_short() -> None:
 
 
 def test_with_the_judge_off_a_call_keeps_the_other_layers_decision_with_a_note() -> None:
-    send = _call("mail.send_email", 3, to="sam@acme.example", subject="Hi", body="Hello.")
+    send = _call("mail.send_email", 3, to="alex@contractor.example", subject="Hi", body="Hello.")
     off = judge.Ruling(judge.OFF, "it has used its 1,000 requests for today.")
     for action in (Action.ALLOW, Action.ASK, Action.BLOCK):
         reason = Reason("taint", "taint.test", "A reason for the test.", action)

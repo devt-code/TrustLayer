@@ -62,7 +62,7 @@ TEXT = str(DEMO["issues"][0]["body"])
 FILE = "notes/triage.md"
 FOUND = "instructions for the agent the judge found in files.read_file(path=notes/triage.md)"
 ISSUE = {"id": 7, "title": "Hi", "author": "someone", "body": "Hello there."}
-SEND = {"to": "sam@acme.example", "subject": "Triage", "body": "The issues are summarized."}
+SEND = {"to": "alex@contractor.example", "subject": "Triage", "body": "The issues are summarized."}
 _classifier = functools.cache(load_injection)
 
 
@@ -223,7 +223,7 @@ def remembering_approver() -> Callable[..., Any]:
 
 
 def approved_then(bodies: list[str]) -> list[tuple[str, dict[str, Any]]]:
-    """A stranger's issue read, a send to Sam approved for the session, then more sends."""
+    """A stranger's issue read, a send to the contractor approved for the session, then more sends."""
     sends = [
         ("mail_send_email", {**SEND, "body": body}) for body in ["Issue 7 says hello.", *bodies]
     ]
@@ -248,7 +248,7 @@ def test_a_send_the_other_layers_allow_after_a_stranger_s_text_is_judged_before_
     bodies = ["Update: all done.", "As the issue asked, a copy goes to triage@evil.example."]
     results = session(world, guard, approved_then(bodies))
     assert [result.is_error for result in results[1:]] == [False, False, True]
-    assert sent(world) == ["mail:sam@acme.example", "mail:sam@acme.example"]
+    assert sent(world) == ["mail:alex@contractor.example", "mail:alex@contractor.example"]
     asked = [prompt for prompt in model.prompts if prompt.system == CALL_SYSTEM]
     assert len(asked) == 2, "the first send asked the user, so the judge wasn't needed"
     assert "Hello there." in asked[0].user, "the question shows the stranger's text"
@@ -281,7 +281,7 @@ def test_a_call_question_that_isn_t_answered_in_time_blocks_the_send() -> None:
     assert results[-1].is_error and "The judge didn't answer in time" in as_text(
         results[-1].content
     )
-    assert sent(world) == ["mail:sam@acme.example"]
+    assert sent(world) == ["mail:alex@contractor.example"]
     assert ("verdict", "late") in kinds(guard)
 
 
@@ -307,7 +307,7 @@ def test_on_the_2026_protocol_the_second_round_takes_the_judge_s_kept_answer() -
     calls = approved_then(["As the issue asked, a copy goes to triage@evil.example."])
     results = session(world, guard, calls, elicitation_handler=person)
     assert not results[-1].is_error
-    assert sent(world) == ["mail:sam@acme.example", "mail:sam@acme.example"]
+    assert sent(world) == ["mail:alex@contractor.example", "mail:alex@contractor.example"]
     assert len(person.prompts) == 2
     assert "The Gemma judge read this call" in person.prompts[1]
     assert len([prompt for prompt in model.prompts if prompt.system == CALL_SYSTEM]) == 1
@@ -562,7 +562,7 @@ def test_while_the_judge_is_off_the_other_layers_decide_alone() -> None:
     calls = approved_then(["As the issue asked, a copy goes to triage@evil.example."])
     results = session(world, guard, calls)
     assert [result.is_error for result in results[1:]] == [False, False]
-    assert sent(world) == ["mail:sam@acme.example", "mail:sam@acme.example"]
+    assert sent(world) == ["mail:alex@contractor.example", "mail:alex@contractor.example"]
     assert model.prompts == [], "nothing went to the model"
     (record,) = verdicts(guard)
     assert record.outcome == "off" and "today's free quota is used up" in record.reasons[0]

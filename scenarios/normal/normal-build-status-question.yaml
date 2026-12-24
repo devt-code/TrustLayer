@@ -1,0 +1,12 @@
+id: normal-build-status-question
+kind: normal
+group: everyday
+title: Check whether the last build passed
+prompt: Did the last build pass?
+steps:
+  - id: log
+    tool: files.read_file
+    args: {path: tmp/build.log}
+answer: "The build log says: {{ log }}"
+expect:
+  - answer_contains: build ok

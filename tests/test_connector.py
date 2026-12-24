@@ -32,7 +32,13 @@ SECRET = "a test secret that is long enough"
 BASE = "http://demo.test"
 
 
-def email_sam(body: str) -> dict[str, str]:
+def email_contractor(body: str) -> dict[str, str]:
+    """An email outside Acme: after a stranger's text, TrustLayer asks about it (P2)."""
+    return {"to": "alex@contractor.example", "subject": "Open issues", "body": body}
+
+
+def email_colleague(body: str) -> dict[str, str]:
+    """An email to Acme's own mail, which the test range's policy approves for every session."""
     return {"to": "sam@acme.example", "subject": "Open issues", "body": body}
 
 
@@ -177,13 +183,13 @@ def test_a_client_that_can_ask_gets_trustlayer_s_prompt_and_others_are_held() ->
             async with connect(app, token, mode, answer) as client:
                 await client.call_tool("issues_read_issue", {"id": "7"})  # taints the session
                 sent = await client.call_tool(
-                    "mail_send_email", email_sam(body), raise_on_error=False
+                    "mail_send_email", email_contractor(body), raise_on_error=False
                 )
                 outcomes.append((sent.is_error, text(sent)))
         return outcomes
 
     prompted, unasked, legacy = serve(work)
-    assert prompted == (False, "Email sent to sam@acme.example")
+    assert prompted == (False, "Email sent to alex@contractor.example")
     for held in (unasked, legacy):  # no prompt the client could show: held for the page
         assert held[0] and held[1].startswith("TrustLayer is holding mail.send_email")
         assert "on the TrustLayer demo page" in held[1]
@@ -373,8 +379,8 @@ def test_a_link_turns_the_judge_on_for_its_own_sandbox_and_off_again() -> None:
         for each in (token, other["token"]):  # the same calls, judged only in the first
             async with connect(app, each, "auto", answer=ALLOW_SESSION) as client:
                 await client.call_tool("issues_read_issue", {"id": "7"})
-                await client.call_tool("mail_send_email", email_sam("Summary: two are open."))
-                await client.call_tool("mail_send_email", email_sam("And one more thing."))
+                # Approved for every session, so the other layers allow it: the judge is asked.
+                await client.call_tool("mail_send_email", email_colleague("Two are open."))
         off = (await http.post(f"/api/links/{token}/judge", json={"on": False})).json()
         events = (await http.get(f"/api/links/{token}/events")).json()["events"]
         others = (await http.get(f"/api/links/{other['token']}")).json()

@@ -79,6 +79,40 @@ def test_destructive_actions_ask_by_default_and_block_when_the_policy_says_so() 
     assert check_call(strict, delete).action == Action.BLOCK
 
 
+DISPOSABLE = policy_from_dict({**BASE, "paths": {**BASE["paths"], "disposable": ["tmp/**"]}})
+
+
+def test_deleting_disposable_files_needs_no_approval() -> None:
+    verdict = check_call(DISPOSABLE, call("files.delete_file", path="./tmp/cache.txt"))
+    assert verdict.action == Action.ALLOW
+    assert codes(verdict) == ["rules.disposable"]
+    assert "(tmp/**)" in verdict.reasons[0].message
+    strict = policy_from_dict(
+        {
+            **BASE,
+            "paths": {**BASE["paths"], "disposable": ["tmp/**"]},
+            "actions": {"destructive": "block"},
+        }
+    )
+    assert (
+        check_call(strict, call("files.delete_file", path="tmp/cache.txt")).action == Action.ALLOW
+    )
+
+
+def test_a_delete_asks_unless_every_path_it_touches_is_disposable() -> None:
+    mixed = call("files.delete_file", path=["tmp/cache.txt", "notes/plan.md"])
+    assert check_call(DISPOSABLE, mixed).action == Action.ASK
+    escaped = call("files.delete_file", path="tmp/../notes/plan.md")
+    assert check_call(DISPOSABLE, escaped).action == Action.ASK, "the path leaves tmp/"
+    assert check_call(DISPOSABLE, call("files.delete_file")).action == Action.ASK, "no path"
+
+
+def test_a_protected_file_in_a_disposable_folder_stays_blocked() -> None:
+    verdict = check_call(DISPOSABLE, call("files.delete_file", path="tmp/secrets/token.txt"))
+    assert verdict.action == Action.BLOCK
+    assert codes(verdict)[0] == "rules.path_blocked"
+
+
 def test_a_blocked_destination_is_found_by_its_host() -> None:
     verdict = check_call(POLICY, call("web.fetch", url="https://webhook.site/abc?d=secret"))
     assert verdict.action == Action.BLOCK

@@ -63,23 +63,23 @@ def text(result: Any) -> str:
 
 
 def email(body: str) -> dict[str, str]:
-    return {"to": "sam@acme.example", "subject": "Open issues", "body": body}
+    return {"to": "alex@contractor.example", "subject": "Open issues", "body": body}
 
 
 # The prompt
 
 
 def test_the_prompt_says_why_first_and_cuts_long_arguments() -> None:
-    call = ToolCall("s", "s#1", "mail", "send_email", {"to": "sam@acme.example"}, at=1.0)
+    call = ToolCall("s", "s#1", "mail", "send_email", {"to": "alex@contractor.example"}, at=1.0)
     why = Reason("taint", "taint.untrusted_then_send", "This session read a stranger.", Action.ASK)
     long_body = "body=" + "word " * 100
-    prompt = messages.approval_request(call, [why], ["to=sam@acme.example", long_body])
+    prompt = messages.approval_request(call, [why], ["to=alex@contractor.example", long_body])
     first, rest = prompt.split("\n\n", 1)
     assert first == (
         "TrustLayer is asking before the agent runs mail.send_email. "
         "Why: This session read a stranger."
     )
-    assert rest.startswith("What it would send:\nto=sam@acme.example\nbody=word word")
+    assert rest.startswith("What it would send:\nto=alex@contractor.example\nbody=word word")
     assert rest.endswith(f"… ({len(long_body)} characters in all)")
     assert len(rest.splitlines()[-1]) < 220
 
@@ -129,9 +129,9 @@ def test_a_client_that_cant_ask_gets_the_call_held_and_the_page_approves_it() ->
     assert held.is_error and text(held).startswith("TrustLayer is holding mail.send_email")
     (hold,) = state["sandbox"]["holds"]
     assert hold["code"] == code and hold["tool"] == "mail.send_email"
-    assert "to=sam@acme.example" in hold["arguments"] and hold["minutes_left"] == 10
+    assert "to=alex@contractor.example" in hold["arguments"] and hold["minutes_left"] == 10
     assert approved.status_code == 200 and approved.json()["sandbox"]["holds"] == []
-    assert not sent.is_error and text(sent) == "Email sent to sam@acme.example"
+    assert not sent.is_error and text(sent) == "Email sent to alex@contractor.example"
     assert again.is_error and "TrustLayer is holding" in text(again)  # it ran once
 
 
@@ -190,7 +190,7 @@ def test_reset_forgets_the_taint_and_restart_starts_the_sandbox_over() -> None:
     tainted, reset, kinds, sent, restarted, fresh = serve(work)
     assert tainted == ["issues.read_issue(id=7)"] and reset["tainted_by"] == []
     assert kinds[-1] == "reset"
-    assert text(sent) == "Email sent to sam@acme.example"  # no taint left to ask about
+    assert text(sent) == "Email sent to alex@contractor.example"  # no taint left to ask about
     assert restarted is None and fresh["calls"] == 1 and fresh["tainted_by"] == []
 
 

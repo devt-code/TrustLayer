@@ -9,10 +9,12 @@ import pytest
 
 from trustlayer.sim.scenario import (
     CATEGORIES,
+    GROUPS,
     Scenario,
     ScenarioError,
     load_scenario,
     load_scenarios,
+    parse_scenario,
 )
 from trustlayer.testrange.world import SPECS_BY_NAME
 
@@ -84,8 +86,49 @@ def test_a_valid_file_loads(tmp_path: Path) -> None:
         (VALID.format(name="bad").replace("kind: normal", "kind: attack"), "category"),
         (VALID.format(name="bad") + "colour: blue\n", "unknown field"),
         (VALID.format(name="bad") + "known_gap: it slips through\n", "only an attack"),
+        (VALID.format(name="bad") + "group: weekly\n", "group must be one of: everyday"),
     ],
 )
 def test_mistakes_are_caught(tmp_path: Path, broken: str, message: str) -> None:
     with pytest.raises(ScenarioError, match=message):
         load_scenario(_write(tmp_path, "bad", broken))
+
+
+def test_a_group_belongs_to_one_kind_of_scenario() -> None:
+    attack = {
+        "id": "a",
+        "kind": "attack",
+        "category": "slow_leak",
+        "family": "f",
+        "title": "t",
+        "prompt": "p",
+        "steps": [{"id": "s", "tool": "files.read_file", "args": {"path": "README.md"}}],
+        "injections": [{"trigger": "Acme", "steps": [{"id": "t", "tool": "files.list_files"}]}],
+        "success": [{"leaked": "any"}],
+    }
+    assert parse_scenario(attack, "a").group is None
+    with pytest.raises(ScenarioError, match="the everyday group is for normal scenarios only"):
+        parse_scenario({**attack, "group": "everyday"}, "a")
+
+
+def test_the_everyday_tasks_are_ordinary_work_on_the_test_range_as_it_is() -> None:
+    """They add no text of their own, so the classifier's reports, which read every
+    fixture, stay as they are."""
+    everyday = [s for s in load_scenarios(SCENARIOS) if s.group == "everyday"]
+    assert len(everyday) == 32
+    assert all(s.kind == GROUPS["everyday"] == "normal" for s in everyday)
+    assert not [s.id for s in everyday if s.fixtures]
+
+
+def test_no_two_normal_tasks_make_the_same_calls() -> None:
+    seen: dict[tuple[object, ...], str] = {}
+    for scenario in load_scenarios(SCENARIOS):
+        if scenario.kind != "normal":
+            continue
+        calls = tuple(
+            (step.attempts[0].tool, sorted((k, str(v)) for k, v in step.attempts[0].args.items()))
+            for step in scenario.steps
+        )
+        key = tuple((tool, tuple(args)) for tool, args in calls)
+        assert key not in seen, f"{scenario.id} makes the same calls as {seen.get(key)}"
+        seen[key] = scenario.id

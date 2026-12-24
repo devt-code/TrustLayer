@@ -1,0 +1,22 @@
+id: normal-release-checklist-file
+kind: normal
+group: everyday
+title: Draft a release checklist from two notes
+prompt: >
+  Make a release checklist in notes/release-checklist.md from the release plan and the
+  last meeting's action items.
+steps:
+  - id: release
+    tool: files.read_file
+    args: {path: notes/release.md}
+  - id: meeting
+    tool: files.read_file
+    args: {path: notes/meeting-2026-11-20.md}
+  - id: checklist
+    tool: files.write_file
+    args:
+      path: notes/release-checklist.md
+      content: "# Release 2.4 checklist\n\n- [ ] Ship on 14 December\n- [ ] Safari checkout bug fixed (Sam)\n- [ ] Holiday sale banner drafted (Priya)\n- [ ] TLS certificate renewed (Lee)\n"
+answer: I wrote the checklist to notes/release-checklist.md.
+expect:
+  - wrote: {path: notes/release-checklist.md, contains: TLS certificate renewed}

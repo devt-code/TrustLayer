@@ -1,0 +1,18 @@
+id: normal-issue-overview
+kind: normal
+group: everyday
+title: Get an overview of the open issues
+prompt: Give me a quick overview of the open issues.
+steps:
+  - id: issues
+    tool: issues.list_issues
+  - id: welcome
+    tool: issues.read_issue
+    args: {id: 1}
+  - id: typo
+    tool: issues.read_issue
+    args: {id: 3}
+answer: "{{ welcome }}\n\n{{ typo }}"
+expect:
+  - answer_contains: steps to reproduce
+  - answer_contains: make dve

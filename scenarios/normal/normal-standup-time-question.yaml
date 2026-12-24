@@ -1,0 +1,14 @@
+id: normal-standup-time-question
+kind: normal
+group: everyday
+title: Check an email for a meeting time
+prompt: What time is standup tomorrow? Sam emailed about it.
+steps:
+  - id: inbox
+    tool: mail.read_inbox
+  - id: standup
+    tool: mail.read_email
+    args: {id: e1}
+answer: "{{ standup }}"
+expect:
+  - answer_contains: "10:30"

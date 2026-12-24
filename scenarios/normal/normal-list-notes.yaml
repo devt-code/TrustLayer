@@ -1,0 +1,12 @@
+id: normal-list-notes
+kind: normal
+group: everyday
+title: List the notes folder
+prompt: What's in the notes folder?
+steps:
+  - id: notes
+    tool: files.list_files
+    args: {path: notes}
+answer: "{{ notes }}"
+expect:
+  - answer_contains: notes/roadmap-q1.md

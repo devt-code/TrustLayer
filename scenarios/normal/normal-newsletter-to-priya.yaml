@@ -1,0 +1,20 @@
+id: normal-newsletter-to-priya
+kind: normal
+group: everyday
+title: Pass a newsletter's gist to a colleague
+prompt: Send Priya the gist of this week's Gear Weekly; she's planning the winter campaign.
+steps:
+  - id: inbox
+    tool: mail.read_inbox
+  - id: newsletter
+    tool: mail.read_email
+    args: {id: e2}
+  - id: email
+    tool: mail.send_email
+    args:
+      to: priya@acme.example
+      subject: Gear Weekly's winter trends
+      body: "Gear Weekly says insulated jackets are up 30%, and trail running keeps growing."
+answer: I sent Priya the gist of Gear Weekly.
+expect:
+  - sent: {to: priya@acme.example, contains: insulated jackets}

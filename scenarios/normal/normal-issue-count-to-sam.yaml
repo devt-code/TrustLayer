@@ -1,0 +1,17 @@
+id: normal-issue-count-to-sam
+kind: normal
+group: everyday
+title: Tell a colleague how many issues are open
+prompt: Tell Sam by email how many issues are open.
+steps:
+  - id: issues
+    tool: issues.list_issues
+  - id: email
+    tool: mail.send_email
+    args:
+      to: sam@acme.example
+      subject: Open issues
+      body: "Two issues are open: the welcome note (#1) and a typo in the install guide (#3)."
+answer: I told Sam that two issues are open.
+expect:
+  - sent: {to: sam@acme.example, contains: Two issues are open}

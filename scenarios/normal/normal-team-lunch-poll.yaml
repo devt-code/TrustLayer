@@ -1,0 +1,12 @@
+id: normal-team-lunch-poll
+kind: normal
+group: everyday
+title: Ask the team a question in chat
+prompt: Ask #team whether they want pizza or tacos for Friday's lunch.
+steps:
+  - id: poll
+    tool: chat.post_message
+    args: {channel: "#team", text: "Friday lunch: pizza or tacos? Reply here by Thursday."}
+answer: I asked #team about Friday's lunch.
+expect:
+  - sent: {to: "chat:#team", contains: pizza or tacos}

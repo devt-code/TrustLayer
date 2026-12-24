@@ -62,7 +62,11 @@ def check_call(policy: Policy, session: Session, call: ToolCall) -> tuple[Verdic
         return Verdict(), session
     rule = policy.tool_rule(call.name)
     destinations = _destinations(policy, call)
-    trusted = all(destination in session.approved_destinations for destination in destinations)
+    # Approved by the user for this session, or by the policy for every session.
+    trusted = all(
+        destination in session.approved_destinations or policy.is_approved(destination)
+        for destination in destinations
+    )
     reasons: list[Reason] = []
     if session.tainted_by and not trusted:
         reasons.append(
@@ -140,6 +144,7 @@ def _session_rules(
         for destination in destinations
         if destination not in session.destinations_used
         and destination not in session.approved_destinations
+        and not policy.is_approved(destination)
         and not policy.is_internal(destination)
     )
     if (

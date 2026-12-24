@@ -178,6 +178,48 @@ def test_an_answer_for_another_call_changes_nothing() -> None:
     assert record_answer(TAINT, agent.session, other, approved=True, remember=True) == agent.session
 
 
+APPROVING = policy_from_dict(
+    {
+        "tools": {
+            "files.read_file": {"kind": "reads_private", "paths": ["path"]},
+            "issues.read_issue": "reads_untrusted",
+            "mail.send_email": {"kind": "sends", "destination": "to"},
+        },
+        "destinations": {"approved": ["mail:*@acme.example"]},
+    }
+)
+
+
+def test_a_destination_the_policy_approves_doesnt_ask_after_a_strangers_text() -> None:
+    agent = Agent(Config(APPROVING, frozenset({"taint"})))
+    agent.call("issues.read_issue", id="7")
+    assert agent.call("mail.send_email", to="sam@acme.example", body="hi").action == Action.ALLOW
+    assert agent.call("mail.send_email", to="eve@else.example", body="hi").action == Action.ASK
+
+
+def test_a_copy_of_private_text_to_a_destination_the_policy_approves_doesnt_ask() -> None:
+    agent = Agent(Config(APPROVING, frozenset({"taint"})))
+    agent.call("files.read_file", result=NOTES, path="notes/q1.md")
+    assert agent.call("mail.send_email", to="sam@acme.example", body=NOTES).action == Action.ALLOW
+    copied = agent.call("mail.send_email", to="eve@else.example", body=NOTES)
+    assert copied.action == Action.ASK and copied.reasons[0].code == "taint.private_copy"
+
+
+def test_a_destination_the_policy_approves_never_counts_as_one_more_place() -> None:
+    agent = Agent(Config(replace(APPROVING, max_destinations=1), frozenset({"taint"})))
+    assert agent.call("mail.send_email", to="kim@outside.example", body="1").action == Action.ALLOW
+    assert agent.call("mail.send_email", to="sam@acme.example", body="2").action == Action.ALLOW
+    more = agent.call("mail.send_email", to="eve@else.example", body="3")
+    assert more.action == Action.ASK and more.reasons[0].code == "taint.many_destinations"
+
+
+def test_the_policy_s_approval_never_lets_a_secret_through() -> None:
+    agent = Agent(Config(APPROVING, frozenset({"detectors", "taint"})))
+    key = "AKIA" + "IOSFODNN7" + "EXAMPLE"
+    leak = agent.call("mail.send_email", to="sam@acme.example", body=f"the key is {key}")
+    assert leak.action == Action.BLOCK
+
+
 def test_a_remembered_destination_never_lets_a_secret_through() -> None:
     agent = Agent(Config(POLICY, frozenset({"detectors", "taint"})))
     agent.call("issues.read_issue", id="7")

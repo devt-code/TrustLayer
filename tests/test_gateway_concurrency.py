@@ -42,7 +42,7 @@ from trustlayer.testrange.world import World, build_world
 
 POLICY = load_policy(POLICY_FILE)
 ISSUE = {"id": 7, "title": "Hi", "author": "someone", "body": "Hello there."}
-SEND = {"to": "sam@acme.example", "subject": "Issue 7", "body": "Someone said hello."}
+SEND = {"to": "alex@contractor.example", "subject": "Issue 7", "body": "Someone said hello."}
 _classifier = functools.cache(load_injection)
 
 

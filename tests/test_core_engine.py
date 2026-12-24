@@ -130,7 +130,7 @@ def test_a_block_tells_the_agent_to_stop_and_tell_the_user() -> None:
 
 
 def test_an_ask_comes_with_a_question_for_the_user() -> None:
-    decision, _ = inspect_call(RULES, SESSION, call("files.delete_file", path="tmp/build.log"))
+    decision, _ = inspect_call(RULES, SESSION, call("files.delete_file", path="notes/old.md"))
     assert decision.action == Action.ASK
     assert decision.message.endswith("Allow it?")
 

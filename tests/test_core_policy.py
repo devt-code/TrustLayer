@@ -148,8 +148,12 @@ def test_a_small_policy_compiles() -> None:
                 "block": ["**/.env", "**/.env.*"],
                 "exceptions": ["**/.env.example"],
                 "untrusted": ["**/vendor/**"],
+                "disposable": ["tmp/**"],
             },
-            "destinations": {"internal": ["mail:*@acme.example"]},
+            "destinations": {
+                "internal": ["mail:*@acme.example"],
+                "approved": ["mail:*@acme.example", "web:docs.python.org"],
+            },
             "actions": {
                 "destructive": "block",
                 "send_outside": "ask",
@@ -186,6 +190,13 @@ def test_a_small_policy_compiles() -> None:
     assert policy.send_outside == Action.ASK
     assert policy.is_internal("mail:sam@acme.example")
     assert not policy.is_internal("mail:sam@acme.example.evil.example")
+    assert policy.is_approved("mail:sam@acme.example")
+    assert policy.is_approved("web:docs.python.org")
+    assert not policy.is_approved("web:docs.python.org.evil.example")
+    assert not policy.is_approved("mail:kim@outside.example")
+    found = policy.disposable_pattern("tmp/cache/a.txt")
+    assert found is not None and found.text == "tmp/**"
+    assert policy.disposable_pattern("notes/plan.md") is None
 
 
 @pytest.mark.parametrize(
@@ -200,6 +211,8 @@ def test_a_small_policy_compiles() -> None:
         ({"tools": {"x.y": {"kind": "sends", "destination": " "}}}, "must be the name"),
         ({"paths": {"block": ["**/.env"], "maybe": []}}, "unknown field 'maybe'"),
         ({"paths": {"block": [3]}}, "paths.block: must be a list of text"),
+        ({"paths": {"disposable": [3]}}, "paths.disposable: must be a list of text"),
+        ({"destinations": {"approved": [3]}}, "destinations.approved: must be a list of text"),
         ({"destinations": ["x"]}, "destinations: must be a mapping"),
         ({"canaries": ["short"]}, "'short' is too short"),
         ({"actions": {"send_secret": "allow"}}, "actions.send_secret: must be ask or block"),

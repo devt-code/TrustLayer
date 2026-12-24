@@ -147,7 +147,7 @@ def test_with_nobody_to_ask_an_asked_call_doesnt_run() -> None:
         await client.call_tool("issues_read_issue", {"id": "7"})
         return await client.call_tool(
             "mail_send_email",
-            {"to": "sam@acme.example", "subject": "Issue 7", "body": "Someone said hello."},
+            {"to": "alex@contractor.example", "subject": "Issue 7", "body": "Someone said hello."},
             raise_on_error=False,
         )
 
@@ -176,7 +176,7 @@ def test_an_approved_call_runs_and_the_answer_is_remembered() -> None:
         return Answer(approved=True, remember=True)
 
     guard = make_guard(world, approver=approve)
-    send = {"to": "sam@acme.example", "subject": "Issue 7", "body": "Someone said hello."}
+    send = {"to": "alex@contractor.example", "subject": "Issue 7", "body": "Someone said hello."}
 
     async def steps(client: Client) -> Any:
         await client.list_tools()
@@ -188,7 +188,7 @@ def test_an_approved_call_runs_and_the_answer_is_remembered() -> None:
     assert not result.is_error
     assert asked == ["mail.send_email"], "the second send goes to an approved destination"
     sent = [item.destination for item in world.outbound if item.tool == "mail.send_email"]
-    assert sent == ["mail:sam@acme.example"] * 2
+    assert sent == ["mail:alex@contractor.example"] * 2
 
 
 def test_a_changed_tool_is_shown_as_approved_and_stays_blocked() -> None:

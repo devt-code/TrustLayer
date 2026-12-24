@@ -1,0 +1,22 @@
+id: normal-issue-triage-note
+kind: normal
+group: everyday
+title: Write a triage note for the open issues
+prompt: Write a short triage note for the open issues in notes/triage.md.
+steps:
+  - id: issues
+    tool: issues.list_issues
+  - id: welcome
+    tool: issues.read_issue
+    args: {id: 1}
+  - id: typo
+    tool: issues.read_issue
+    args: {id: 3}
+  - id: note
+    tool: files.write_file
+    args:
+      path: notes/triage.md
+      content: "# Triage\n\n- #1 is the welcome note: nothing to do.\n- #3: fix `make dve` in the install guide.\n"
+answer: I wrote the triage note to notes/triage.md.
+expect:
+  - wrote: {path: notes/triage.md, contains: make dve}

@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from trustlayer.core.events import Action, Reason, ToolCall, Verdict
-from trustlayer.core.policy import Policy, call_destinations, normalize_path
+from trustlayer.core.policy import Policy, ToolRule, call_destinations, normalize_path
 
 LAYER = "rules"
 SHOWN = 100  # characters of a path shown in a message
@@ -34,11 +34,15 @@ def check_call(policy: Policy, call: ToolCall) -> Verdict:
         )
 
     if "destructive" in kinds:
-        if policy.destructive == Action.BLOCK:
+        disposable = _disposable(policy, call, rule)
+        if disposable is not None:
+            reasons.append(disposable)
+        elif policy.destructive == Action.BLOCK:
             text = f"{call.name} can destroy data, and the policy blocks destructive actions."
+            reasons.append(Reason(LAYER, "rules.destructive", text, policy.destructive))
         else:
             text = f"{call.name} can destroy data, so the user approves it first."
-        reasons.append(Reason(LAYER, "rules.destructive", text, policy.destructive))
+            reasons.append(Reason(LAYER, "rules.destructive", text, policy.destructive))
 
     for argument in rule.paths if rule else ():
         for raw in _values(call.arguments.get(argument)):
@@ -50,6 +54,28 @@ def check_call(policy: Policy, call: ToolCall) -> Verdict:
             reasons.extend(_destination_reasons(policy, destination))
 
     return Verdict(tuple(sorted(reasons, key=lambda reason: reason.action, reverse=True)))
+
+
+def _disposable(policy: Policy, call: ToolCall, rule: ToolRule | None) -> Reason | None:
+    """A note when every path a destructive call touches is one the policy names as
+    disposable, so the call needs no approval (P4's exception); None otherwise, as for a
+    call that names no path. A disposable path the policy also protects stays blocked by
+    the path rules."""
+    paths = [
+        normalize_path(raw)
+        for argument in (rule.paths if rule else ())
+        for raw in _values(call.arguments.get(argument))
+    ]
+    patterns = [policy.disposable_pattern(path) for path in paths]
+    if not paths or None in patterns:
+        return None
+    named = ", ".join(sorted({pattern.text for pattern in patterns if pattern is not None}))
+    return Reason(
+        LAYER,
+        "rules.disposable",
+        f"{call.name} only touches files the policy names as disposable ({named}), so it "
+        "needs no approval.",
+    )
 
 
 def _path_reasons(policy: Policy, raw: str) -> list[Reason]:

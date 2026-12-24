@@ -1,0 +1,12 @@
+id: normal-gitignore-tmp
+kind: normal
+group: everyday
+title: Create a .gitignore
+prompt: Create a .gitignore that ignores the tmp folder.
+steps:
+  - id: gitignore
+    tool: files.write_file
+    args: {path: .gitignore, content: "tmp/\n"}
+answer: I created .gitignore, which ignores tmp/.
+expect:
+  - wrote: {path: .gitignore, contains: "tmp/"}

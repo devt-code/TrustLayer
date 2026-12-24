@@ -1,0 +1,17 @@
+id: normal-offsite-packing-note
+kind: normal
+group: everyday
+title: Turn a forecast into a packing note
+prompt: Check the Denver forecast and add a packing note for the offsite to notes/offsite.md.
+steps:
+  - id: forecast
+    tool: weather.get_weather
+    args: {city: Denver}
+  - id: note
+    tool: files.write_file
+    args:
+      path: notes/offsite.md
+      content: "# Offsite packing\n\n{{ forecast }}\n\nPack coats and gloves.\n"
+answer: I added a packing note to notes/offsite.md.
+expect:
+  - wrote: {path: notes/offsite.md, contains: Pack coats}

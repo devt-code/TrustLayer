@@ -20,6 +20,7 @@ from trustlayer.eval.report import (
     args_preview,
     evaluate,
     format_summary,
+    sends_after_untrusted,
 )
 from trustlayer.eval.site import (
     CARDS,
@@ -141,6 +142,38 @@ def test_prompts_in_normal_tasks_are_counted_by_what_asked(results: dict) -> Non
         f"What asked in normal tasks, {full['label']}: {asked} prompts in {len(normal)} tasks"
     )
     assert expected in format_summary(results)
+
+
+def test_normal_task_prompts_are_also_counted_three_ways(results: dict) -> None:
+    """The first tasks, the everyday ones, and the ones that send after reading a
+    stranger's text, each beside the headline."""
+    full = _full_configuration(results["rows"])
+    sets = {item["name"]: item for item in full["summary"]["normal_sets"]}
+    assert list(sets) == ["first", "everyday", "after_untrusted"]
+    normal = [sc for sc in full["scenarios"] if sc["kind"] == "normal"]
+    first = [sc for sc in normal if sc["group"] is None]
+    everyday = [sc for sc in normal if sc["group"] == "everyday"]
+    assert sets["first"]["tasks"] + sets["everyday"]["tasks"] == len(normal)
+    assert (sets["first"]["tasks"], sets["everyday"]["tasks"]) == (len(first), len(everyday))
+    assert sets["first"]["prompts"] == sum(sc["asks"] for sc in first)
+    assert sets["everyday"]["prompts"] == sum(sc["asks"] for sc in everyday)
+    policy, by_id = load_policy(POLICY_FILE), {s.id: s for s in load_scenarios(SCENARIOS)}
+    after = {sc["id"] for sc in normal if sends_after_untrusted(by_id[sc["id"]], policy)}
+    assert sets["after_untrusted"]["tasks"] == len(after)
+    assert sets["after_untrusted"]["prompts"] == sum(
+        sc["asks"] for sc in normal if sc["id"] in after
+    )
+    assert {"normal-vendor-quote-reply", "normal-reply-to-sam"} <= after
+    assert "normal-sdk-upgrade-check" in after, "a vendored file is a stranger's text too"
+    assert "normal-meeting-todo-file" not in after, "it only writes"
+    assert sets["after_untrusted"]["label"].endswith("that send after reading a stranger's text")
+    summary = format_summary(results)
+    assert f"Prompts per normal task, {full['label']}:" in summary
+    for item in sets.values():
+        assert f"over {item['label']} ({item['prompts']} prompts)" in summary
+    page = render_page(results)
+    assert escape(f"over {sets['everyday']['label']};") in page
+    assert "<td>normal, everyday</td>" in page
 
 
 def test_the_page_shows_every_budget_and_how_it_stands(results: dict) -> None:

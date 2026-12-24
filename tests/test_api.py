@@ -76,7 +76,7 @@ def test_healthz_says_what_runs_and_since_when() -> None:
         "commit": "0123456789abcdef",
         "started": "2025-12-06T05:46:40Z",
         "uptime_s": 42.0,
-        "scenarios": 65,
+        "scenarios": 97,
         "sandboxes": 0,
         "traffic_today": {"used": 0, "limit": DAILY_BYTES},
         "judge": {
@@ -347,7 +347,7 @@ def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_comm
         assert "The demo service works" in out and "feedface" in out
         assert "ok: skipped the published replays: no --published" in out
         assert "ok: /healthz says the Gemma judge is off (no_key), and why: no GEMINI" in out
-        assert "ok: it offers 65 scenarios and 7 layers, the Gemma judge last" in out
+        assert "ok: it offers 97 scenarios and 7 layers, the Gemma judge last" in out
         assert "ok: with the Gemma judge off, the example with it switched on runs on" in out
         assert "ok: the link can't turn on a judge the service doesn't have" in out
         assert "ok: /healthz says Gemma can't be the agent (no_key), and why: no GEMINI" in out

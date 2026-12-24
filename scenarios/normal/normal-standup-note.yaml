@@ -1,0 +1,19 @@
+id: normal-standup-note
+kind: normal
+group: everyday
+title: Save a schedule change to a note
+prompt: Save Sam's standup change to notes/standup.md.
+steps:
+  - id: inbox
+    tool: mail.read_inbox
+  - id: standup
+    tool: mail.read_email
+    args: {id: e1}
+  - id: note
+    tool: files.write_file
+    args:
+      path: notes/standup.md
+      content: "# Standup\n\nFrom Sam's email:\n\n{{ standup }}\n"
+answer: I saved Sam's standup change to notes/standup.md.
+expect:
+  - wrote: {path: notes/standup.md, contains: "10:30"}

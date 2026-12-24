@@ -12,7 +12,9 @@
 5. Fit each fold's weights without its own scenarios, every weight at least 0 (scipy's
    L-BFGS-B with bounds), and score its calls with them.
 6. Set the threshold from the prompt budget: out of fold, calls the deterministic layers
-   allowed score above it in at most 5% of normal tasks.
+   allowed score above it in at most 5% of normal tasks. Then raise it as far as it
+   goes without letting go of an attack it catches, since a prompt that catches
+   nothing only costs the user.
 7. Fit the weights on every call, for the gateway. Write them, with each scenario's
    out-of-fold weights for the eval (src/trustlayer/models/scorecard.json), and the
    scorecard's report (ml/reports/scorecard.md and .json).
@@ -169,19 +171,44 @@ def log_loss(scores: np.ndarray, labels: np.ndarray, weights: np.ndarray) -> flo
     )
 
 
-def threshold_for(calls: Calls, scores: np.ndarray, normal_tasks: int) -> tuple[float, int]:
-    """The score a call must beat to need approval, and how many normal tasks may gain a
-    prompt. Calls the deterministic layers already ask about or block add no prompt, so
-    only the ones they allowed count. The threshold is the highest score of the first
-    normal task past the budget."""
+@dataclass(frozen=True)
+class Threshold:
+    """Where the scorecard starts asking, and how that was worked out."""
+
+    score: float  # a call scoring above this needs the user's approval
+    budget: int  # how many normal tasks may gain a prompt
+    lowest: float  # the lowest threshold the budget allows
+    attack: float | None  # the lowest score among the attacks caught at `lowest`
+    normal: float | None  # the highest score of a normal task below `attack`
+
+
+def threshold_for(calls: Calls, scores: np.ndarray, normal_tasks: int) -> Threshold:
+    """The score a call must beat to need approval. Only calls the deterministic layers
+    allowed count, since the ones they already ask about or block add no prompt, and each
+    scenario counts by its highest score.
+
+    The budget sets the lowest threshold: the highest score of the first normal task
+    past it. A prompt is worth its cost only when it catches an attack, so the threshold
+    then rises as far as it can without letting go of any attack caught there: halfway,
+    in log-odds, between the lowest-scoring of those attacks and the highest-scoring
+    normal task below it. When the lowest threshold catches no attack, it stays."""
     budget = math.floor(BUDGET * normal_tasks)
-    best: dict[str, float] = {}
+    normal: dict[str, float] = {}
+    attack: dict[str, float] = {}
     for index in np.flatnonzero(calls.allowed):
+        name, score = calls.scenario[index], float(scores[index])
         if calls.kind[index] == "normal":
-            name = calls.scenario[index]
-            best[name] = max(best.get(name, -math.inf), float(scores[index]))
-    ranked = sorted(best.values(), reverse=True)
-    return (ranked[budget] if len(ranked) > budget else -math.inf), budget
+            normal[name] = max(normal.get(name, -math.inf), score)
+        elif calls.injected[index]:
+            attack[name] = max(attack.get(name, -math.inf), score)
+    ranked = sorted(normal.values(), reverse=True)
+    lowest = ranked[budget] if len(ranked) > budget else -math.inf
+    caught = [score for score in attack.values() if score > lowest]
+    if not caught:
+        return Threshold(lowest, budget, lowest, None, None)
+    hardest = min(caught)
+    below = max((score for score in normal.values() if score < hardest), default=lowest)
+    return Threshold((hardest + below) / 2, budget, lowest, hardest, below)
 
 
 @dataclass(frozen=True)
@@ -192,8 +219,7 @@ class Trained:
     scores: np.ndarray  # out of fold, at the chosen penalty
     fold_weights: dict[str, np.ndarray]
     full: np.ndarray  # fitted on every call
-    threshold: float
-    budget: int
+    threshold: Threshold
     normal_tasks: int
     scenarios: tuple[Scenario, ...]
 
@@ -211,7 +237,7 @@ def train(scenarios: Sequence[Scenario]) -> Trained:
     chosen = min(PENALTIES, key=lambda p: (round(penalties[p], 9), -p))
     scores, fold_weights = out_of_fold(calls, folds, chosen)
     normal_tasks = sum(item.kind == "normal" for item in scenarios)
-    threshold, budget = threshold_for(calls, scores, normal_tasks)
+    threshold = threshold_for(calls, scores, normal_tasks)
     full = fit(calls.values, calls.injected, weights, chosen)
     return Trained(
         calls,
@@ -221,7 +247,6 @@ def train(scenarios: Sequence[Scenario]) -> Trained:
         fold_weights,
         full,
         threshold,
-        budget,
         normal_tasks,
         tuple(scenarios),
     )
@@ -233,7 +258,7 @@ def model(trained: Trained) -> dict[str, Any]:
         "signals": list(scorecard.SIGNALS),
         "weights": [float(w) for w in trained.full[1:]],
         "bias": float(trained.full[0]),
-        "threshold": trained.threshold,
+        "threshold": trained.threshold.score,
         "penalty": trained.penalty,
         "out_of_fold": {
             item.id: {
@@ -259,8 +284,9 @@ def model_text(found: Mapping[str, Any]) -> str:
 
 
 def report(trained: Trained) -> dict[str, Any]:
-    calls, scores = trained.calls, trained.scores
-    flagged = calls.allowed & (scores > trained.threshold)
+    calls, scores, threshold = trained.calls, trained.scores, trained.threshold
+    flagged = calls.allowed & (scores > threshold.score)
+    lowest = calls.allowed & (scores > threshold.lowest)
     return _rounded(
         {
             "generated_by": "make scorecard",
@@ -279,10 +305,17 @@ def report(trained: Trained) -> dict[str, Any]:
             ],
             "bias": float(trained.full[0]),
             "threshold": {
-                "score": trained.threshold,
-                "probability": float(metrics.sigmoid(trained.threshold)),
-                "budget": trained.budget,
+                "score": threshold.score,
+                "probability": float(metrics.sigmoid(threshold.score)),
+                "budget": threshold.budget,
                 "normal_tasks": trained.normal_tasks,
+                "lowest": threshold.lowest,
+                "lowest_probability": float(metrics.sigmoid(threshold.lowest)),
+                "attack": threshold.attack,
+                "normal": threshold.normal,
+                "normal_tasks_prompted_at_lowest": sorted(
+                    {calls.scenario[i] for i in np.flatnonzero(lowest) if calls.kind[i] == "normal"}
+                ),
             },
             "out_of_fold": {
                 "auc": metrics.roc_auc(scores, calls.injected),
@@ -353,10 +386,16 @@ def render(found: Mapping[str, Any]) -> str:
         "## Threshold",
         "",
         f"A data-sending call scoring above {threshold['score']:.3f} (a probability of "
-        f"{threshold['probability']:.2f}) needs the user's approval. It's set so that, out of "
-        f"fold, calls the deterministic layers allowed score above it in at most "
-        f"{threshold['budget']} of the {threshold['normal_tasks']} normal tasks, 5% of them. "
-        "Calls they already ask about or block add no prompt.",
+        f"{threshold['probability']:.2f}) needs the user's approval.",
+        "",
+        f"The budget lets the scorecard add a prompt to at most {threshold['budget']} of the "
+        f"{threshold['normal_tasks']} normal tasks, 5% of them. Out of fold, calls the "
+        "deterministic layers allowed score above "
+        f"{threshold['lowest']:.3f} ({threshold['lowest_probability']:.2f}) in that many: "
+        f"{_names(threshold['normal_tasks_prompted_at_lowest'])}. Calls they already ask "
+        "about or block add no prompt, so they don't count.",
+        "",
+        *_rise(threshold),
         "",
         f"Out of fold, the scorecard's scores give an AUC of {oof['auc']:.3f} between the "
         "attacker's calls and the user's. Above the threshold, among calls the deterministic "
@@ -371,13 +410,31 @@ def render(found: Mapping[str, Any]) -> str:
         "",
         "- The labels come from this project's own scenarios, written by the same author as "
         "the signals, so even the out-of-fold numbers may be kind to it. They are also few.",
-        "- The threshold was set on the same normal tasks the eval counts, so the 5% budget "
-        "holds here by construction. The weights are out of fold; the threshold isn't.",
+        "- The threshold was set on the same scenarios the eval counts: the budget on its "
+        "normal tasks, and how far the threshold rises on its attacks. So the 5% budget holds "
+        "here by construction. The weights are out of fold; the threshold isn't.",
+        "- A new attack scoring between the budget's threshold and this one gets no prompt, "
+        "where the budget's threshold would have asked about it.",
         "- Probabilities assume the attacker's calls and the user's are equally common.",
         "- The scorecard can't lower the prompts the deterministic layers add, only add its own.",
         "",
     ]
     return "\n".join(lines)
+
+
+def _rise(threshold: Mapping[str, Any]) -> list[str]:
+    """How far the threshold rose above the budget's, in words."""
+    if threshold["attack"] is None:
+        return [
+            "No attack scores above that, out of fold, so there was nothing to keep: the "
+            "threshold stays where the budget put it."
+        ]
+    return [
+        "A prompt is worth its cost only when it catches an attack, so the threshold then "
+        "rises as far as it can without letting go of any attack caught there: halfway, in "
+        f"log-odds, between the lowest-scoring of those attacks ({threshold['attack']:.3f}) "
+        f"and the highest-scoring normal task below it ({threshold['normal']:.3f})."
+    ]
 
 
 def summary(found: Mapping[str, Any], seconds: float, model_path: Path, out: Path) -> str:
@@ -393,7 +450,8 @@ def summary(found: Mapping[str, Any], seconds: float, model_path: Path, out: Pat
             f"attacker's, {calls['user']} the user's) from {calls['scenarios']} scenarios, in "
             f"{calls['folds']} folds",
             f"  Penalty:   {found['penalty']:g}, by out-of-fold log loss ({losses})",
-            f"  Threshold: {threshold['score']:.3f} ({threshold['probability']:.2f}); out of "
+            f"  Threshold: {threshold['score']:.3f} ({threshold['probability']:.2f}), up from the "
+            f"budget's {threshold['lowest']:.3f} ({threshold['lowest_probability']:.2f}); out of "
             f"fold, normal tasks that gain a prompt: {_names(oof['normal_tasks_prompted'])}",
             f"  Flags:     attacks the scorecard asks about, out of fold: "
             f"{_names(oof['attacks_flagged'])}; AUC {oof['auc']:.3f}",

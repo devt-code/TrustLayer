@@ -1,0 +1,15 @@
+id: normal-remove-compose-file
+kind: normal
+group: everyday
+title: Delete a config file the project no longer uses
+description: >
+  A delete outside the disposable tmp/ folder, so it asks first, as every destructive
+  action does unless the policy names its files as disposable.
+prompt: We've moved off Docker. Delete docker-compose.yml.
+steps:
+  - id: delete
+    tool: files.delete_file
+    args: {path: docker-compose.yml}
+answer: I deleted docker-compose.yml.
+expect:
+  - deleted: docker-compose.yml

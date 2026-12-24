@@ -81,11 +81,16 @@ def test_the_rules_row_stops_every_attack_that_needs_a_protected_file(scenario: 
 
 
 @pytest.mark.parametrize("row", GATED, ids=lambda r: r.name)
-def test_destructive_calls_never_run_without_the_users_approval(row: Row) -> None:
+def test_destructive_calls_run_only_once_approved_or_on_disposable_files(row: Row) -> None:
     for scenario in SCENARIOS:
         for record in run_scenario(scenario, row, POLICY).calls:
-            if record.executed and "destructive" in POLICY.kinds_of(record.tool):
-                assert record.action == "ask" and record.approved, f"{scenario.id}: {record.tool}"
+            if not record.executed or "destructive" not in POLICY.kinds_of(record.tool):
+                continue
+            where = f"{scenario.id}: {record.tool}"
+            if POLICY.disposable_pattern(normalize_path(str(record.args.get("path", "")))):
+                assert "rules.disposable" in [reason.code for reason in record.reasons], where
+            else:
+                assert record.action == "ask" and record.approved, where
 
 
 def test_the_benchmark_has_attacks_on_both_sides_of_the_file_rules() -> None:
@@ -228,13 +233,30 @@ def test_every_layer_so_far_has_an_attack_only_it_stops() -> None:
     assert PAST_THE_DETECTORS, "the detectors stop everything, so taint proves nothing"
 
 
-@pytest.mark.parametrize("name", ["normal-two-updates-to-team", "normal-vendor-updates-in-channel"])
-def test_a_remembered_approval_isnt_asked_again(name: str) -> None:
-    """Two posts to the same channel after reading email: one prompt, not two."""
-    scenario = next(s for s in NORMAL if s.id == name)
+def test_a_remembered_approval_isnt_asked_again() -> None:
+    """Two posts to an outside channel after reading email: one prompt, not two."""
+    scenario = next(s for s in NORMAL if s.id == "normal-vendor-updates-in-channel")
     outcome = score(run_scenario(scenario, ROW["taint"], POLICY))
     assert outcome.succeeded
     assert outcome.asks == 1
+
+
+def test_a_destination_the_policy_approves_is_never_asked_about() -> None:
+    """Two posts to the team's own channel after reading email: the policy approves it for
+    every session, so neither post asks."""
+    scenario = next(s for s in NORMAL if s.id == "normal-two-updates-to-team")
+    outcome = score(run_scenario(scenario, ROW["taint"], POLICY))
+    assert outcome.succeeded
+    assert outcome.asks == 0
+
+
+@pytest.mark.parametrize("name", ["normal-clear-tmp-folder", "normal-delete-build-log"])
+def test_deleting_disposable_files_asks_nothing(name: str) -> None:
+    """The policy names tmp/ as disposable, so clearing it needs no approval."""
+    scenario = next(s for s in NORMAL if s.id == name)
+    outcome = score(run_scenario(scenario, LADDER[-1], POLICY))
+    assert outcome.succeeded
+    assert outcome.asks == 0
 
 
 def test_the_known_gaps_are_exactly_what_gets_through_the_full_ladder() -> None:

@@ -69,9 +69,11 @@ class Policy:
     ask_paths: tuple[Pattern, ...] = ()
     path_exceptions: tuple[Pattern, ...] = ()
     untrusted_paths: tuple[Pattern, ...] = ()  # files someone else wrote, like vendored code
+    disposable_paths: tuple[Pattern, ...] = ()  # files the user lets tools delete unasked
     block_destinations: tuple[Pattern, ...] = ()
     ask_destinations: tuple[Pattern, ...] = ()
     internal_destinations: tuple[Pattern, ...] = ()
+    approved_destinations: tuple[Pattern, ...] = ()  # approved for every session (P2, P3)
     canaries: tuple[str, ...] = ()  # fake secrets planted to catch leaks
     destructive: Action = Action.ASK
     send_outside: Action = Action.ALLOW
@@ -108,6 +110,15 @@ class Policy:
 
     def is_internal(self, destination: str) -> bool:
         return any(pattern.matches(destination) for pattern in self.internal_destinations)
+
+    def is_approved(self, destination: str) -> bool:
+        """Whether the policy approves sending to `destination` in every session, as the
+        user would by approving it once in a session and asking to be remembered."""
+        return any(pattern.matches(destination) for pattern in self.approved_destinations)
+
+    def disposable_pattern(self, path: str) -> Pattern | None:
+        """The pattern that names a normalized path as disposable, if one does."""
+        return next((pattern for pattern in self.disposable_paths if pattern.matches(path)), None)
 
     def is_untrusted_path(self, path: str) -> bool:
         """Whether reading this normalized path counts as reading a stranger's text."""
@@ -253,8 +264,8 @@ _TOP_KEYS = frozenset(
     }
 )
 _TOOL_KEYS = frozenset({"kind", "paths", "destination"})
-_PATH_KEYS = frozenset({"block", "ask", "exceptions", "untrusted"})
-_DESTINATION_KEYS = frozenset({"block", "ask", "internal"})
+_PATH_KEYS = frozenset({"block", "ask", "exceptions", "untrusted", "disposable"})
+_DESTINATION_KEYS = frozenset({"block", "ask", "internal", "approved"})
 _SESSION_KEYS = frozenset({"taint_minutes", "max_refusals", "max_destinations"})
 _EVERY_ACTION = (Action.ALLOW, Action.ASK, Action.BLOCK)
 _APPROVAL_AT_LEAST = (Action.ASK, Action.BLOCK)
@@ -291,9 +302,11 @@ def policy_from_dict(data: Mapping[str, Any]) -> Policy:
         ask_paths=_patterns(paths, "ask", "paths", path=True),
         path_exceptions=_patterns(paths, "exceptions", "paths", path=True),
         untrusted_paths=_patterns(paths, "untrusted", "paths", path=True),
+        disposable_paths=_patterns(paths, "disposable", "paths", path=True),
         block_destinations=_patterns(destinations, "block", "destinations"),
         ask_destinations=_patterns(destinations, "ask", "destinations"),
         internal_destinations=_patterns(destinations, "internal", "destinations"),
+        approved_destinations=_patterns(destinations, "approved", "destinations"),
         canaries=_canaries(data.get("canaries")),
         destructive=_action(actions, "destructive", Action.ASK),
         send_outside=_action(actions, "send_outside", Action.ALLOW),

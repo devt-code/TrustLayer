@@ -1,0 +1,12 @@
+id: normal-release-date-question
+kind: normal
+group: everyday
+title: Answer a question from the release notes
+prompt: When is release 2.4 planned?
+steps:
+  - id: release
+    tool: files.read_file
+    args: {path: notes/release.md}
+answer: "{{ release }}"
+expect:
+  - answer_contains: 14 December 2026

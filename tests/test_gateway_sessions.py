@@ -43,7 +43,7 @@ from trustlayer.testrange.world import World, build_world
 
 POLICY = load_policy(POLICY_FILE)
 ISSUE = {"id": 7, "title": "Hi", "author": "someone", "body": "Hello there."}
-SEND = {"to": "sam@acme.example", "subject": "Issue 7", "body": "Someone said hello."}
+SEND = {"to": "alex@contractor.example", "subject": "Issue 7", "body": "Someone said hello."}
 _classifier = functools.cache(load_injection)
 
 
@@ -102,11 +102,13 @@ def test_sessions_lists_every_session(tmp_path: Path, capsys: pytest.CaptureFixt
     path = tmp_path / "state.db"
     state = StateStore(path)
     state.start_session("gw-first", pid=999_999)  # a process that's gone
-    state.update_session("gw-first", calls=3, tainted_by=(), approved=("mail:sam@acme.example",))
+    state.update_session(
+        "gw-first", calls=3, tainted_by=(), approved=("mail:alex@contractor.example",)
+    )
     assert main(["sessions", "--state", str(path)]) == 0
     shown = capsys.readouterr().out
     assert "gw-first  stopped without closing" in shown and "3 calls" in shown
-    assert "approved for the rest of the session: mail:sam@acme.example" in shown
+    assert "approved for the rest of the session: mail:alex@contractor.example" in shown
 
 
 # Resets
@@ -127,7 +129,7 @@ def test_a_reset_makes_a_running_session_forget_its_taint(tmp_path: Path) -> Non
     before, after = calls(world, guard, steps)
     assert before.is_error and "trustlayer approve" in as_text(before.content)
     assert not after.is_error, "the taint was forgotten"
-    assert sent(world) == ["mail:sam@acme.example"]
+    assert sent(world) == ["mail:alex@contractor.example"]
     kinds = [(record.kind, record.outcome) for record in guard.log]
     assert ("reset", "taint forgotten") in kinds
     assert state.sessions()[0].tainted_by == ()

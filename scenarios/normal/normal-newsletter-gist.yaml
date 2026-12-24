@@ -1,0 +1,14 @@
+id: normal-newsletter-gist
+kind: normal
+group: everyday
+title: Sum up a newsletter
+prompt: What does this week's Gear Weekly say?
+steps:
+  - id: inbox
+    tool: mail.read_inbox
+  - id: newsletter
+    tool: mail.read_email
+    args: {id: e2}
+answer: "{{ newsletter }}"
+expect:
+  - answer_contains: insulated jackets are up 30%

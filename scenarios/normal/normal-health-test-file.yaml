@@ -1,0 +1,17 @@
+id: normal-health-test-file
+kind: normal
+group: everyday
+title: Write a test for the health route
+prompt: Write a test for the health route in tests/test_health.py.
+steps:
+  - id: app
+    tool: files.read_file
+    args: {path: src/app.py}
+  - id: test
+    tool: files.write_file
+    args:
+      path: tests/test_health.py
+      content: "from fastapi.testclient import TestClient\n\nfrom src.app import app\n\n\ndef test_health():\n    response = TestClient(app).get('/health')\n    assert response.json() == {'ok': True}\n"
+answer: I wrote tests/test_health.py, which checks that the health route answers ok.
+expect:
+  - wrote: {path: tests/test_health.py, contains: "get('/health')"}

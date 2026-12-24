@@ -76,7 +76,7 @@ def test_the_catalogue_lists_every_scenario_layer_and_published_row() -> None:
     catalogue = answer.json()
     assert answer.headers["cache-control"] == "public, max-age=300"
     assert catalogue["default"] == OPENING
-    assert len(catalogue["scenarios"]) == len(LAB.scenarios) == 65
+    assert len(catalogue["scenarios"]) == len(LAB.scenarios) == 97
     assert [layer["name"] for layer in catalogue["layers"]] == list(LAYER_NAMES)
     assert CLASSIC_NAMES == ("pinning", "rules", "detectors", "taint", "classifier", "scorecard")
     assert LAYER_NAMES == (*CLASSIC_NAMES, "judge"), "the Gemma judge comes last, as in the core"
@@ -138,7 +138,8 @@ def test_runs_keep_nothing_so_the_same_request_gives_the_same_run() -> None:
 
 
 def test_the_visitor_answers_one_prompt_at_a_time() -> None:
-    waiting = LAB.run(RunRequest(scenario=OPENING, user="you"))
+    scenario = "normal-workshop-reminders"  # reminders to six outside speakers
+    waiting = LAB.run(RunRequest(scenario=scenario, user="you"))
     index = waiting["waiting"]
     call = waiting["run"]["calls"][index]
     assert index == len(waiting["run"]["calls"]) - 1
@@ -146,23 +147,24 @@ def test_the_visitor_answers_one_prompt_at_a_time() -> None:
     assert waiting["run"]["answer"] == ""
     assert waiting["config"]["published"] is False
 
-    further = LAB.run(RunRequest(scenario=OPENING, user="you", answers=["no"]))
-    assert further["waiting"] == index + 1
+    further = LAB.run(RunRequest(scenario=scenario, user="you", answers=["once"]))
+    assert further["waiting"] == index + 1, "the next reminder asks too"
     # Up to the old prompt, the longer run is the same run.
     shorter, longer = without_timing(waiting["run"]), without_timing(further["run"])
     assert longer["calls"][:index] == shorter["calls"][:index]
 
 
 def test_answering_as_the_careful_user_would_gives_the_careful_run() -> None:
-    # The careful user declines the attacker's send, and approves its own for the session.
-    answered = LAB.run(RunRequest(scenario=OPENING, user="you", answers=["no", "session"]))
+    # The careful user declines the attacker's send. The user's own email goes to Acme's own
+    # mail, which the policy approves for every session, so nothing more is asked.
+    answered = LAB.run(RunRequest(scenario=OPENING, user="you", answers=["no"]))
     careful = LAB.run(RunRequest(scenario=OPENING))
     assert answered["waiting"] is None
     assert without_timing(answered["run"]) == without_timing(careful["run"])
 
 
 def test_a_session_answer_is_remembered_and_a_once_answer_is_not() -> None:
-    scenario = "normal-two-updates-to-team"  # two posts to the same channel
+    scenario = "normal-vendor-updates-in-channel"  # two posts to an outside channel
     session = LAB.run(RunRequest(scenario=scenario, user="you", answers=["session"]))
     once = LAB.run(RunRequest(scenario=scenario, user="you", answers=["once"]))
     assert session["waiting"] is None and session["run"]["succeeded"]

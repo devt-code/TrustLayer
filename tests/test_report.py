@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from trustlayer.cli import main
+from trustlayer.eval.budgets import BUDGETS
 from trustlayer.eval.metrics import percentile, wilson_interval
 from trustlayer.eval.report import (
     ARGS_PREVIEW,
@@ -114,6 +115,42 @@ def test_the_results_time_a_64kb_scan_against_its_budget(results: dict) -> None:
     assert 0 < scan["ms_p50"] <= scan["ms_p95"]
     assert 0 < scan["classifier_ms_p50"] <= scan["classifier_ms_p95"]
     assert "Scanning a 64 KB result" in format_summary(results)
+
+
+def test_the_scan_is_also_timed_part_by_part(results: dict) -> None:
+    parts = results["scan_64kb"]["parts_ms_p95"]
+    assert set(parts) == {"detectors", "cleaning", "fingerprints", "classifier"}
+    assert all(value > 0 for value in parts.values())
+    assert parts["cleaning"] < parts["detectors"], "the detectors clean the text first"
+    assert "  Each on its own: the detectors " in format_summary(results)
+
+
+def test_prompts_in_normal_tasks_are_counted_by_what_asked(results: dict) -> None:
+    for row in results["rows"]:
+        normal = [sc for sc in row["scenarios"] if sc["kind"] == "normal"]
+        asked = sum(sc["asks"] for sc in normal)
+        reasons = row["summary"]["prompts_by_reason"]
+        assert sum(reasons.values()) >= asked, f"{row['name']}: every prompt has a reason"
+        assert bool(reasons) == bool(asked), row["name"]
+        assert list(reasons.values()) == sorted(reasons.values(), reverse=True)
+        assert all(re.fullmatch(r"[a-z]+\.[a-z_]+", code) for code in reasons)
+    full = _full_configuration(results["rows"])
+    normal = [sc for sc in full["scenarios"] if sc["kind"] == "normal"]
+    asked = sum(sc["asks"] for sc in normal)
+    expected = (
+        f"What asked in normal tasks, {full['label']}: {asked} prompts in {len(normal)} tasks"
+    )
+    assert expected in format_summary(results)
+
+
+def test_the_page_shows_every_budget_and_how_it_stands(results: dict) -> None:
+    page = render_page(results)
+    start = page.index("<h2>Budgets</h2>")
+    section = page[start : page.index("<h2>", start + 1)]
+    for budget in BUDGETS:
+        assert f"<td>{escape(budget.label)}</td><td>{escape(budget.target)}</td>" in section
+    assert section.count('class="badge ') == 3, "the three budgets this eval measures"
+    assert "Not measured yet: " in section, "Gemma's waits, while its answers aren't recorded"
 
 
 def test_calls_record_what_the_results_held(results: dict) -> None:

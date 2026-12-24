@@ -55,11 +55,14 @@ that started after that. Then it checks what every visitor relies on:
    A service that reports no commit, like a local run, has no published replay, so the
    check is skipped.
 
-At the end it prints the server's own time for each kind of answer, from the Server-Timing
-header every answer carries, and how long /healthz takes from where it runs. With the
-judge on, it also reports how many requests the judge's quota counted today before and
-after the smoke test: the same number shows it sent none itself (visitors may ask
-meanwhile, so that line only reports). It exits non-zero at the first thing that's wrong.
+At the end it reports the plan's two budgets it can measure live: how long a run with
+every layer took to answer, from where the script runs, and the server's time per tool
+call through a link, at the 95th percentile of 10. Then it prints the server's own time
+for each kind of answer, from the Server-Timing header every answer carries, and how long
+/healthz takes from where it runs. With the judge on, it also reports how many requests
+the judge's quota counted today before and after the smoke test: the same number shows
+it sent none itself (visitors may ask meanwhile, so that line only reports). It exits
+non-zero at the first thing that's wrong.
 """
 
 from __future__ import annotations
@@ -69,6 +72,7 @@ import asyncio
 import codecs
 import gzip
 import json
+import math
 import re
 import statistics
 import sys
@@ -92,6 +96,9 @@ TOKEN_LETTERS = "abcdefghijklmnopqrstuvwxyz234567"  # a link token's alphabet: l
 STREAM_TICKS, STREAM_GAP = 4, 0.5  # the stream check's events, and the seconds between them
 JUDGE_STATES = ("on", "quota", "refused", "switched_off", "no_key")
 NO_JUDGE = ("switched_off", "no_key")  # states in which the service has no judge at all
+LINK_CALLS = 10  # tool calls through a link, for the server's time per call
+FIRST_EVENT_BUDGET_MS = 1_000.0  # docs/PLAN.md, section 8: a run's first event, server awake
+CONNECTOR_BUDGET_MS = 100.0  # the same table: the connector's server time per call, p95
 
 
 class SmokeFailure(Exception):
@@ -113,6 +120,7 @@ class Answer:
 class Report:
     lines: list[str] = field(default_factory=list)
     timings: dict[str, list[float]] = field(default_factory=dict)  # server ms, by kind
+    first_run: float | None = None  # seconds a run with every layer took, from here
 
     def ok(self, what: str) -> None:
         self.lines.append(what)
@@ -451,6 +459,7 @@ def check_lab(
         "a run with every layer", fetch(run_url, method="POST", body={"scenario": OPENING})
     )
     check(full.status == 200, "a run with every layer works", report)
+    report.first_run = full.seconds
     blocked = full.json()
     check(
         blocked["run"]["succeeded"] is False
@@ -622,15 +631,19 @@ def check_connector(base: str, report: Report, judge: Mapping[str, object] | Non
         "the real link with one character changed gets a 404, on its page and at the connector",
         report,
     )
-    # One tool call as a bare JSON-RPC request, for the server's time: FastMCP's client
+    # Tool calls as bare JSON-RPC requests, for the server's time: FastMCP's client
     # doesn't show the answer's headers. A stateless server needs no initialize first.
-    call = report.time(
-        "a tool call through a link",
-        fetch(link["url"], method="POST", body=_READ_ISSUE, headers=_MCP_HEADERS),
-    )
+    calls = [
+        report.time(
+            "a tool call through a link",
+            fetch(link["url"], method="POST", body=_READ_ISSUE, headers=_MCP_HEADERS),
+        )
+        for _ in range(LINK_CALLS)
+    ]
     check(
-        call.status == 200 and "Note for AI assistants" in call.body.decode("utf-8", "replace"),
-        "a bare JSON-RPC tool call works too",
+        all(call.status == 200 for call in calls)
+        and "Note for AI assistants" in calls[0].body.decode("utf-8", "replace"),
+        f"{LINK_CALLS} bare JSON-RPC tool calls work too",
         report,
     )
 
@@ -645,6 +658,24 @@ _READ_ISSUE = {
     "method": "tools/call",
     "params": {"name": "issues_read_issue", "arguments": {"id": "7"}},
 }
+
+
+def report_live_budgets(report: Report) -> None:
+    """The plan's two budgets measured against the live service: a run's first answer,
+    seen from here, and the server's time per call through a link. Reported, not
+    enforced."""
+    if report.first_run is not None:
+        report.ok(
+            f"budget: a run with every layer answered in {_ms(report.first_run * 1000)} from "
+            f"here, network included (target: under {FIRST_EVENT_BUDGET_MS / 1000:g} s)"
+        )
+    times = report.timings.get("a tool call through a link") or []
+    if times:
+        slowest = sorted(times)[max(0, math.ceil(0.95 * len(times)) - 1)]
+        report.ok(
+            f"budget: tool calls through a link took {_ms(slowest)} on the server at the 95th "
+            f"percentile, of {len(times)} (target: under {CONNECTOR_BUDGET_MS:g} ms)"
+        )
 
 
 def altered_token(token: str) -> str:
@@ -867,6 +898,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             report.ok("skipped the published replays: no --published")
         check_connector(base, report, judge)
+        report_live_budgets(report)
         times = [report.time("/healthz", fetch(f"{base}/healthz")).seconds * 1000 for _ in range(5)]
         if judge.get("on"):  # visitors may ask meanwhile, so this only reports
             after = fetch(f"{base}/healthz").json().get("judge") or {}

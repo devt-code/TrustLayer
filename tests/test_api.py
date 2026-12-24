@@ -356,6 +356,11 @@ def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_comm
         assert "ok: the ndjson stream check sends every event" in out
         assert "sent 1.5 s apart: as they were sent (uncompressed" in out
         assert "ok: the real link with one character changed gets a 404" in out
+        assert "ok: 10 bare JSON-RPC tool calls work too" in out
+        assert "ok: budget: a run with every layer answered in " in out
+        assert "from here, network included (target: under 1 s)" in out
+        assert "ok: budget: tool calls through a link took " in out
+        assert "at the 95th percentile, of 10 (target: under 100 ms)" in out
         assert "Server time per answer (median): /healthz " in out
         assert ", a tool call through a link " in out
         assert smoke.main(["--url", url, "--commit", "c0ffee", "--wait", "0.3"]) == 1

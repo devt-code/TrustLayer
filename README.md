@@ -63,6 +63,7 @@ You need [uv](https://docs.astral.sh/uv/). It installs Python 3.12 for the proje
 uv sync        # create .venv and install everything
 make test      # run the tests
 make eval      # run every scenario and write results/results.json
+make budgets   # check those results against the plan's latency and prompt budgets
 make site      # build the results page into _site/
 make bench     # time calls through the gateway, end to end, and the judge's waits with a stand-in model
 make package   # build the package, install it into a clean environment and smoke-test it

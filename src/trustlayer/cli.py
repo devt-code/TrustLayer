@@ -28,6 +28,7 @@ from typing import Any
 
 from trustlayer import __version__
 from trustlayer.core import PolicyError
+from trustlayer.eval import budgets as budget_checks
 from trustlayer.eval.report import evaluate, format_summary, write_results
 from trustlayer.eval.site import build_site, read_judge_report, read_reports
 from trustlayer.gateway.setup import CLIENTS
@@ -62,6 +63,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     site.add_argument("--out", default="_site", help="folder to write the page into")
     site.add_argument(
         "--reports", default="ml/reports", help="folder of model reports for the Classic ML section"
+    )
+
+    budgets = commands.add_parser(
+        "budgets", help="check the results against the plan's latency and prompt budgets"
+    )
+    budgets.add_argument("--results", default="results/results.json", help="results file to read")
+    budgets.add_argument(
+        "--enforce", action="store_true", help="exit 1 when a budget the eval measures is over"
     )
 
     serve = commands.add_parser(
@@ -189,6 +198,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _undo(target, force=args.force, yes=args.yes)
     if args.command == "demo":
         return _demo(args.host, args.port)
+    if args.command == "budgets":
+        return _budgets(args.results, enforce=args.enforce)
     return _site(args.results, args.out, args.reports)
 
 
@@ -588,6 +599,21 @@ def _ask_yes(question: str) -> bool:
     except EOFError:
         return False
     return reply.strip().lower() in {"y", "yes"}
+
+
+def _budgets(results_path: str, *, enforce: bool) -> int:
+    path = Path(results_path)
+    if not path.exists():
+        print(f"error: {path} not found. Run `make eval` first.", file=sys.stderr)
+        return 2
+    try:
+        results = json.loads(path.read_text(encoding="utf-8"))
+        checks = budget_checks.check(results)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"error: {path} isn't a results file this version can read: {error}", file=sys.stderr)
+        return 2
+    print(budget_checks.format_checks(checks, enforce=enforce))
+    return 1 if enforce and budget_checks.over(checks) else 0
 
 
 def _site(results_path: str, out: str, reports_dir: str) -> int:

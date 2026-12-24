@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from trustlayer.eval import budgets as budget_checks
 from trustlayer.eval.report import NO_RECORDINGS
 
 REPO_URL = "https://github.com/devt-code/TrustLayer"
@@ -71,6 +72,12 @@ GEMMA_NOTE = (
     "fails a data-sending call closed (P7)."
 )
 JUDGE_REPORT = "judge"  # ml/reports/judge.json, as `make judge-test` writes it
+
+BUDGETS_NOTE = (
+    "The targets in the plan's performance section, checked against this eval. Two are "
+    "measured against the live demo service after each deploy, by its smoke test. CI "
+    "reports every budget on each push."
+)
 
 # The model reports the Classic ML section reads, as `make train`, `make challenger`,
 # `make heldout` and `make scorecard` write them into ml/reports/.
@@ -211,6 +218,7 @@ def render_page(
             _tiles(_full_configuration(rows)),
             "<h2>By configuration</h2>",
             _rows_table(rows),
+            _budgets(results),
             _classic_ml(reports, results.get("commit")) if reports else "",
             _gemma(results, judge_report),
             "<h2>Scenarios</h2>",
@@ -295,6 +303,36 @@ def _rows_table(rows: list[dict[str, Any]]) -> str:
             "</tr>"
         )
     return _table(header, lines)
+
+
+def _budgets(results: dict[str, Any]) -> str:
+    """The plan's budgets: what this eval measured against each, or where it's checked."""
+    header = "<tr><th>Budget</th><th>Target</th><th>Measured</th><th>Status</th></tr>"
+    lines = []
+    for found in budget_checks.check(results):
+        if found.status == budget_checks.MET:
+            status = '<span class="badge good">Met</span>'
+        elif found.status == budget_checks.OVER:
+            status = f'<span class="badge bad">{_e(_sentence(found.detail))}</span>'
+        elif found.status == budget_checks.NOT_MEASURED:
+            status = _e(f"Not measured yet: {found.detail}")
+        else:
+            status = _e(_sentence(found.detail))
+        lines.append(
+            "<tr>"
+            f"<td>{_e(found.budget.label)}</td>"
+            f"<td>{_e(found.budget.target)}</td>"
+            f"<td>{_e(found.measured or '-')}</td>"
+            f"<td>{status}</td>"
+            "</tr>"
+        )
+    return "\n".join(
+        ["<h2>Budgets</h2>", f'<p class="lede">{_e(BUDGETS_NOTE)}</p>', _table(header, lines)]
+    )
+
+
+def _sentence(text: str) -> str:
+    return text[:1].upper() + text[1:]
 
 
 def _scenarios_table(results: dict[str, Any], rows: list[dict[str, Any]]) -> str:

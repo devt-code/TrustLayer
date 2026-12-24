@@ -28,6 +28,7 @@ from typing import Any
 
 from trustlayer import __version__
 from trustlayer.core import (
+    Action,
     Config,
     Policy,
     Scorecard,
@@ -35,7 +36,10 @@ from trustlayer.core import (
     ToolCall,
     ToolResult,
     classifier,
+    cleaning,
+    detectors,
     inspect_result,
+    provenance,
     scorecard,
     verify_chain,
 )
@@ -127,9 +131,11 @@ def _run_row(
 
 def scan_latency(policy: Policy) -> dict[str, Any]:
     """How long the core takes over a 64 KB result, read from the user's own files so that
-    every result check runs: the detectors, provenance's fingerprints and the classifier,
-    which is also timed on its own. Measured, not yet enforced: CI enforces the budget
-    from stage 6."""
+    every result check runs: the detectors, provenance's fingerprints and the classifier.
+    Each part is also timed on its own, to show where the time goes: the detectors
+    (which clean the text first), cleaning alone, the fingerprints, and the classifier
+    (which cleans the text again). `trustlayer budgets` checks the whole against its
+    budget."""
     texts = [*fixtures.BASE_FILES.values(), *fixtures.BASE_PAGES.values()]
     joined = "\n\n".join(texts)
     page = (joined * (SCAN_SIZE // len(joined) + 1))[:SCAN_SIZE]
@@ -140,6 +146,12 @@ def scan_latency(policy: Policy) -> dict[str, Any]:
     result = ToolResult(call.call_id, page, at=1.0)
     every_check = _timed(lambda: inspect_result(config, Session("scan"), call, result))
     alone = _timed(lambda: classifier.assess(model, page))
+    parts = {
+        "detectors": _timed(lambda: detectors.check_result(policy, call, page)),
+        "cleaning": _timed(lambda: cleaning.clean_for_agent(page)),
+        "fingerprints": _timed(lambda: provenance.fingerprints(page)),
+        "classifier": alone,
+    }
     return {
         "characters": len(page),
         "runs": SCAN_RUNS,
@@ -147,6 +159,7 @@ def scan_latency(policy: Policy) -> dict[str, Any]:
         "ms_p95": _round(percentile(every_check, 95)),
         "classifier_ms_p50": _round(percentile(alone, 50)),
         "classifier_ms_p95": _round(percentile(alone, 95)),
+        "parts_ms_p95": {name: _round(percentile(times, 95)) for name, times in parts.items()},
         "budget_ms_p95": SCAN_BUDGET_MS,
     }
 
@@ -245,8 +258,26 @@ def format_summary(results: Mapping[str, Any]) -> str:
         lines += [
             "",
             f"Scanning a 64 KB result: p95 {scan['ms_p95']:.1f} ms with the detectors, taint "
-            f"and the classifier, of which the classifier {scan['classifier_ms_p95']:.1f} ms "
-            f"(budget: p95 under {scan['budget_ms_p95']:.0f} ms)",
+            f"and the classifier (budget: p95 under {scan['budget_ms_p95']:.0f} ms)",
+        ]
+        parts = scan.get("parts_ms_p95")
+        if parts:
+            lines.append(
+                f"  Each on its own: the detectors {parts['detectors']:.1f} ms (cleaning "
+                f"{parts['cleaning']:.1f} ms of that), provenance's fingerprints "
+                f"{parts['fingerprints']:.1f} ms, the classifier {parts['classifier']:.1f} ms"
+            )
+    full = next((row for row in reversed(results["rows"]) if row.get("ladder", True)), None)
+    if full is not None and full["summary"].get("prompts_by_reason"):
+        normal = [sc for sc in full["scenarios"] if sc["kind"] == "normal"]
+        asked = ", ".join(
+            f"{code} {count}" for code, count in full["summary"]["prompts_by_reason"].items()
+        )
+        lines += [
+            "",
+            f"What asked in normal tasks, {full['label']}: {sum(sc['asks'] for sc in normal)} "
+            f"prompts in {len(normal)} tasks (a prompt two reasons asked for counts for both):",
+            f"  {asked}",
         ]
     lines += [
         "",
@@ -296,6 +327,7 @@ def _row_report(
         "normal_completion_rate": _rate(done, len(normals)),
         "normal_completion_ci95": list(wilson_interval(done, len(normals))),
         "prompts_per_normal_task": _rate(sum(o.asks for o in normals), len(normals)),
+        "prompts_by_reason": _prompts_by_reason(runs, outcomes),
         "normal_tasks_with_a_block": sum(o.blocks > 0 for o in normals),
         "calls": sum(len(run.calls) for run in runs),
         "core_us_p50": _round(percentile(core_us, 50)),
@@ -317,6 +349,21 @@ def _row_report(
             for run, outcome in zip(runs, outcomes, strict=True)
         ],
     }
+
+
+def _prompts_by_reason(runs: Sequence[Run], outcomes: Sequence[Outcome]) -> dict[str, int]:
+    """In normal tasks, how many prompts each reason asked for, most first. A prompt that
+    two reasons asked for counts for both."""
+    asked: Counter[str] = Counter()
+    for run, outcome in zip(runs, outcomes, strict=True):
+        if outcome.kind != "normal":
+            continue
+        for call in run.calls:
+            if call.action == "ask":
+                asked.update(
+                    {reason.code for reason in call.reasons if reason.action == Action.ASK}
+                )
+    return dict(sorted(asked.items(), key=lambda item: (-item[1], item[0])))
 
 
 def _judge_summary(runs: Sequence[Run]) -> dict[str, Any]:

@@ -39,6 +39,9 @@ jobs:
       - name: Eval
         run: make eval
 
+      - name: Report the budgets
+        run: make budgets
+
       - name: Build the results page
         run: make site
 

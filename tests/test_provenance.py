@@ -6,10 +6,21 @@ a fingerprint with its original, and a very short one never does.
 
 from __future__ import annotations
 
+import zlib
+
 from hypothesis import assume, given
 from hypothesis import strategies as st
 
-from trustlayer.core.provenance import GUARANTEED, K, fingerprints, normalize, share
+from trustlayer.core.provenance import (
+    GUARANTEED,
+    NUMPY_FROM,
+    K,
+    W,
+    _winnow_ascii,
+    fingerprints,
+    normalize,
+    share,
+)
 
 PRIVATE = (
     "Q1 plan (internal). Goal: launch the rental marketplace in March, with "
@@ -69,3 +80,33 @@ def test_a_copy_shorter_than_one_k_gram_never_matches(words: list[str], start: i
     assume(len(private) >= start + K - 1)
     copied = private[start : start + K - 1]
     assert not fingerprints(f"<< {copied} >>") & fingerprints(private)
+
+
+# The NumPy path for long ASCII texts gives the same fingerprints as the plain loop.
+
+
+def plain(normal: str) -> frozenset[int]:
+    """The loop NumPy replaced for long ASCII texts, kept here as the reference."""
+    hashes = [zlib.crc32(normal[i : i + K].encode("utf-8")) for i in range(len(normal) - K + 1)]
+    if len(hashes) <= W:
+        return frozenset((min(hashes),))
+    return frozenset(min(hashes[i : i + W]) for i in range(len(hashes) - W + 1))
+
+
+@given(
+    st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789 ,.", min_size=NUMPY_FROM, max_size=2_000)
+)
+def test_long_ascii_texts_get_the_same_fingerprints_from_numpy(text: str) -> None:
+    normal = normalize(text)
+    assume(len(normal) >= NUMPY_FROM)
+    assert _winnow_ascii(normal) == plain(normal)
+    assert fingerprints(text) == plain(normal)
+
+
+def test_texts_at_the_threshold_and_beyond_ascii_get_the_reference_fingerprints() -> None:
+    base = normalize("Q1 plan, internal: launch in March with partner shops in Boston. " * 40)
+    for size in (NUMPY_FROM - 1, NUMPY_FROM, NUMPY_FROM + 1, len(base)):
+        normal = normalize(base[:size])
+        assert fingerprints(normal) == plain(normal), size
+    accented = "Le plan privé du trimestre : ouvrir à Boston et à Denver. " * 40
+    assert fingerprints(accented) == plain(normalize(accented)), "the plain loop, as before"

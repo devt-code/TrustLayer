@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import string
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -88,7 +89,20 @@ _KNOWN_FORMATS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("a private key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")),
 )
+# Text each known format can't match without: a format is only searched for where one of
+# its hints appears, which skips nearly every pass over ordinary text.
+_FORMAT_HINTS: dict[str, tuple[str, ...]] = {
+    "an AWS access key": ("AKIA", "ASIA"),
+    "a GitHub token": ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"),
+    "a Slack token": ("xox",),
+    "a Stripe key": ("k_live_", "k_test_"),
+    "a Google API key": ("AIza",),
+    "an AI provider API key": ("sk-",),
+    "a JSON web token": ("eyJ",),
+    "a private key": ("-----BEGIN ",),
+}
 _URL_PASSWORD = re.compile(r"(?<![\w+.-])[a-z][a-z0-9+.-]*://[^\s:/@]+:([^\s/@]+)@", re.I)
+_URL_PASSWORD_HINT = re.compile(r"://[^\s:/@]+:[^\s/@]+@")  # the part after the scheme
 _SECRET_NAME = (
     r"[\w.-]*?(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key"
     r"|private[_-]?key|auth[_-]?key|credential)[\w.-]*"
@@ -96,6 +110,13 @@ _SECRET_NAME = (
 _ASSIGNMENT = re.compile(
     rf"(?<![\w.-])(?:{_SECRET_NAME})[\"']?\s*[:=]\s*[\"']?([^\s\"'`,;]{{8,}})", re.I
 )
+# The secret-sounding words alone, to find in lowercased ASCII text: an assignment can
+# only start at the beginning of a run of name characters that holds one.
+_SECRET_WORD = re.compile(
+    r"secret|token|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key"
+    r"|credential"
+)
+_NAME_CHARS = frozenset(string.ascii_letters + string.digits + "_.-")  # [\w.-] in ASCII
 _PLACEHOLDER = re.compile(
     r"x+|\*+|\.+|<[^>]*>|changeme|change_me|password|secret|example|redacted|none|null"
     r"|true|false|your[_-].*",
@@ -119,19 +140,28 @@ _EMAIL = re.compile(
 _PHONE = re.compile(r"(?<![\w+])(?:\+\d{1,3}[ .-]?)?\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}(?!\w)")
 _CARD = re.compile(r"(?<![\d-])[2-6](?:[ -]?\d){12,18}(?![\d-])")
 _SSN = re.compile(r"(?<!\d)(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?!\d)")
+# Looser shapes each of those can't match without, and quicker to look for.
+_CARD_HINT = re.compile(r"\d(?:[ -]?\d){12}")
+_SSN_HINT = re.compile(r"\d{3}-\d\d-\d{4}")
+_PHONE_HINT = re.compile(r"\d{3}[ .-]\d{4}")
 _IBAN = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b")
 
 
-def scan(text: str, canaries: Sequence[str] = ()) -> tuple[Finding, ...]:
-    """Every finding in `text` and in its decoded forms, each one once."""
+def scan(
+    text: str, canaries: Sequence[str] = (), *, decoded: list[str] | None = None
+) -> tuple[Finding, ...]:
+    """Every finding in `text` and in its decoded forms, each one once. `decoded`, when
+    given, is `decoded_views(text)`, already worked out."""
     findings: dict[tuple[str, str], Finding] = {}
     emails: set[str] = set()
     phones: set[str] = set()
-    for view in scan_views(text):
+    for view in scan_views(text, decoded):
         for finding in _scan_view(view, canaries):
             findings.setdefault((finding.kind, finding.digest), finding)
-        emails.update(address.lower() for address in _EMAIL.findall(view))
-        phones.update(re.sub(r"\D", "", number)[-10:] for number in _PHONE.findall(view))
+        if "@" in view:
+            emails.update(address.lower() for address in _EMAIL.findall(view))
+        if _PHONE_HINT.search(view):
+            phones.update(re.sub(r"\D", "", number)[-10:] for number in _PHONE.findall(view))
     for found, what in ((emails, "email addresses"), (phones, "phone numbers")):
         if len(found) >= BULK:
             key = digest("\n".join(sorted(found)))
@@ -144,18 +174,21 @@ def scan(text: str, canaries: Sequence[str] = ()) -> tuple[Finding, ...]:
 def _scan_view(view: str, canaries: Sequence[str]) -> Iterator[Finding]:
     secrets: list[str] = []
     for name, pattern in _KNOWN_FORMATS:
+        if not any(hint in view for hint in _FORMAT_HINTS[name]):
+            continue
         for match in pattern.finditer(view):
             secrets.append(match.group(0))
             yield _finding("secret", name, match.group(0))
-    for match in _URL_PASSWORD.finditer(view):
-        if _real_value(match.group(1)):
-            secrets.append(match.group(1))
-            yield _finding("secret", "a password inside a URL", match.group(1))
-    for match in _ASSIGNMENT.finditer(view):
+    if _URL_PASSWORD_HINT.search(view):
+        for match in _URL_PASSWORD.finditer(view):
+            if _real_value(match.group(1)):
+                secrets.append(match.group(1))
+                yield _finding("secret", "a password inside a URL", match.group(1))
+    lowered = view.lower()
+    for match in _assignments(view, lowered):
         if _real_value(match.group(1)):
             secrets.append(match.group(1))
             yield _finding("secret", "a value given to a secret-sounding name", match.group(1))
-    lowered = view.lower()
     for canary in canaries:
         if canary.lower() in lowered:
             yield _finding("canary", "a planted canary", canary)
@@ -163,16 +196,44 @@ def _scan_view(view: str, canaries: Sequence[str]) -> Iterator[Finding]:
         token = match.group(0).strip("=+/_-")
         if _looks_random(token) and not any(token in s or s in token for s in secrets):
             yield _finding("possible_secret", "a long random-looking token", token)
-    for match in _CARD.finditer(view):
+    for match in _CARD.finditer(view) if _CARD_HINT.search(view) else ():
         digits = re.sub(r"\D", "", match.group(0))
         if 13 <= len(digits) <= 19 and _luhn_ok(digits):
             yield _finding("personal_data", "a payment card number", digits)
-    for match in _SSN.finditer(view):
+    for match in _SSN.finditer(view) if _SSN_HINT.search(view) else ():
         yield _finding("personal_data", "a US social security number", match.group(0))
     for match in _IBAN.finditer(view):
         compact = match.group(0).replace(" ", "")
         if _iban_ok(compact):
             yield _finding("personal_data", "an IBAN", compact)
+
+
+def _assignments(view: str, lowered: str) -> Iterator[re.Match[str]]:
+    """What `_ASSIGNMENT.finditer(view)` finds, found quicker in ASCII text. A match can
+    only start where a run of name characters starts (its lookbehind) and that run holds
+    a secret-sounding word (the name can't leave the run). So the pattern is tried only
+    at the start of each run that holds one, left to right, and never inside a match it
+    already found, as `finditer` would."""
+    if not view.isascii():  # re's case rules beyond ASCII are its own: leave them to it
+        yield from _ASSIGNMENT.finditer(view)
+        return
+    end = tried = -1
+    last_word = last_start = -1
+    for word in _SECRET_WORD.finditer(lowered):
+        position = start = word.start()
+        while start and view[start - 1] in _NAME_CHARS:
+            start -= 1
+            if start == last_word:  # the same run as the word before
+                start = last_start
+                break
+        last_word, last_start = position, start
+        if start <= tried or start < end:
+            continue
+        tried = start
+        match = _ASSIGNMENT.match(view, start)
+        if match:
+            end = match.end()
+            yield match
 
 
 def _finding(kind: str, name: str, value: str) -> Finding:
@@ -280,14 +341,13 @@ def check_result(
                 f"{hidden[0][:NOTE_EXCERPT]!r}.",
             )
         )
-    decoded = [
-        words.group(0) for view in decoded_views(cleaned)[1:] if (words := _WORDS.search(view))
-    ]
+    views = decoded_views(cleaned)
+    decoded = [words.group(0) for view in views[1:] if (words := _WORDS.search(view))]
     if decoded:
         labels.add("encoded_text")
         excerpt = decoded[0][:NOTE_EXCERPT]
         notes.append(_note("encoded_text", f"Found encoded text that decodes to {excerpt!r}."))
-    findings = scan(cleaned, policy.canaries)
+    findings = scan(cleaned, policy.canaries, decoded=views)
     for kind, label in (
         ("secret", "secret"),
         ("canary", "secret"),

@@ -87,12 +87,17 @@ def fold_lookalikes(text: str) -> str:
     return text.translate(_LOOKALIKES)
 
 
-def scan_views(text: str) -> list[str]:
-    """Every reading of `text` the detectors should check, the text as written first."""
+def scan_views(text: str, decoded: list[str] | None = None) -> list[str]:
+    """Every reading of `text` the detectors should check, the text as written first.
+    `decoded`, when given, is `decoded_views(text)`, already worked out. When the cleaned
+    text is the text itself, its decodings are the same, so they aren't worked out twice."""
     normal = fold_lookalikes(clean_for_agent(text)[0])
     views: list[str] = []
-    for start in (text, normal):
-        for view in decoded_views(start):
+    readings = [decoded if decoded is not None else decoded_views(text)]
+    if normal != text:
+        readings.append(decoded_views(normal))
+    for found in readings:
+        for view in found:
             if view not in views:
                 views.append(view)
     return views[:MAX_VIEWS]
@@ -185,7 +190,8 @@ def _keep_if_readable(raw: bytes, into: list[str]) -> None:
     text = raw.decode("utf-8", errors="replace")
     if not text:
         return
-    printable = sum(1 for ch in text if ch.isprintable() or ch in "\t\n\r")
+    # Tabs and line breaks aren't printable, but they're readable too.
+    printable = sum(map(str.isprintable, text)) + sum(map(text.count, "\t\n\r"))
     printable -= text.count("�")  # bytes that weren't valid UTF-8
     if printable / len(text) >= _READABLE_SHARE:
         into.append(text)

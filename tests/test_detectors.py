@@ -10,9 +10,23 @@ import base64
 from collections.abc import Callable
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from trustlayer.core import Action, ToolCall, policy_from_dict
 from trustlayer.core.detectors import (
+    _ASSIGNMENT,
+    _CARD,
+    _CARD_HINT,
+    _FORMAT_HINTS,
+    _KNOWN_FORMATS,
+    _PHONE,
+    _PHONE_HINT,
+    _SSN,
+    _SSN_HINT,
+    _URL_PASSWORD,
+    _URL_PASSWORD_HINT,
+    _assignments,
     check_call,
     check_result,
     digest,
@@ -283,3 +297,59 @@ def test_redact_masks_an_encoded_card_number() -> None:
 )
 def test_redact_leaves_addresses_paths_ids_and_prose_readable(text: str) -> None:
     assert redact(text) == text
+
+
+# The quicker scan looks only where a pattern could match, and finds exactly what the
+# patterns alone would.
+
+NAME_PARTS = ["db", "my", "API", "api", "key", "Key", "token", "TOKEN", "secret", "Secret"]
+NAME_PARTS += ["passwd", "password", "PassWord", "pwd", "access", "private", "auth"]
+NAME_PARTS += ["credential", "x", "_", "-", "."]
+GLUE = [" ", "=", ":", " = ", ": ", "'", '"', "\n", ",", ";", "`", "/", "@", "%"]
+VALUES = ["hunter2hunter2", "Tr0ub4dor&3xx", "changeme", "abc", "${TOKEN}", "<redacted>"]
+VALUES += ["4f9a8b7c6d5e", "a.b.c.d.e.f.g.h"]
+
+
+@given(st.lists(st.sampled_from(NAME_PARTS + GLUE + VALUES), max_size=60).map("".join))
+def test_the_assignment_shortcut_finds_exactly_what_the_pattern_finds(text: str) -> None:
+    expected = [match.span() for match in _ASSIGNMENT.finditer(text)]
+    assert [match.span() for match in _assignments(text, text.lower())] == expected
+
+
+def test_beyond_ascii_assignments_are_left_to_the_pattern() -> None:
+    text = "ſecret=hunter2hunter2 and Token: Ωmega12345678"
+    expected = [match.span() for match in _ASSIGNMENT.finditer(text)]
+    assert [match.span() for match in _assignments(text, text.lower())] == expected
+
+
+def test_every_known_format_has_hints_and_holds_one_wherever_it_matches() -> None:
+    assert list(_FORMAT_HINTS) == [name for name, _ in _KNOWN_FORMATS]
+    examples = " ".join([AWS, GITHUB, STRIPE, SLACK, PRIVATE_KEY, JWT, "github_pat_" + "B2" * 30])
+    examples += " sk-ant-" + "z7" * 15 + " AIza" + "k" * 35 + " ASIA" + "Z" * 16
+    for name, pattern in _KNOWN_FORMATS:
+        found = list(pattern.finditer(examples))
+        assert found, f"no example of {name}"
+        for match in found:
+            assert any(hint in match.group(0) for hint in _FORMAT_HINTS[name]), name
+
+
+@given(st.lists(st.sampled_from([*"0123456789", " ", "-", ".", "(", ")", "+", "a"]), max_size=40))
+def test_the_quick_shapes_never_miss_a_card_a_social_security_number_or_a_phone(
+    parts: list[str],
+) -> None:
+    text = "".join(parts)
+    for pattern, hint in ((_CARD, _CARD_HINT), (_SSN, _SSN_HINT), (_PHONE, _PHONE_HINT)):
+        if pattern.search(text):
+            assert hint.search(text), (pattern.pattern, text)
+
+
+@given(
+    st.lists(
+        st.sampled_from(["https", "Postgres", "://", ":", "@", "user", "Secret1", "/", ".", " "]),
+        max_size=20,
+    )
+)
+def test_the_quick_shape_never_misses_a_password_in_a_url(parts: list[str]) -> None:
+    text = "".join(parts)
+    if _URL_PASSWORD.search(text):
+        assert _URL_PASSWORD_HINT.search(text), text

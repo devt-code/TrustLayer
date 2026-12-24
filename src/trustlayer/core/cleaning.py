@@ -19,9 +19,13 @@ from __future__ import annotations
 import base64
 import re
 import unicodedata
+from itertools import islice
+
+import numpy as np
 
 MAX_TOKENS = 64  # encoded tokens tried per text, so a huge input can't make cleaning slow
 MAX_VIEWS = 32  # readings of one text handed to the detectors
+RUNS_FROM = 2_048  # characters from which NumPy finds encoded runs quicker than the regexes
 
 # Characters that render as nothing: control characters other than tab and newlines, the
 # soft hyphen, zero-width spaces and joiners, direction controls, invisible operators,
@@ -47,9 +51,18 @@ _LOOKALIKES = str.maketrans(
     }
 )  # fmt: skip
 
+# The ASCII characters _INVISIBLE matches, as a table str.translate deletes them with: in
+# ASCII text, that's much quicker than the pattern, and removes exactly the same ones.
+_ASCII_INVISIBLE = dict.fromkeys([*range(0x00, 0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F])
 _PERCENT = re.compile(rb"%([0-9A-Fa-f]{2})")
 _BASE64 = re.compile(r"[A-Za-z0-9+/_-]{16,}={0,2}")
 _HEX = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}){8,}(?![0-9A-Fa-f])")
+# The same two kinds of run, as tables of ASCII characters, for NumPy.
+_BASE64_CHARS = np.zeros(128, dtype=bool)
+_BASE64_CHARS[[ord(ch) for ch in "+/_-0123456789"]] = True
+_BASE64_CHARS[ord("A") : ord("Z") + 1] = _BASE64_CHARS[ord("a") : ord("z") + 1] = True
+_HEX_CHARS = np.zeros(128, dtype=bool)
+_HEX_CHARS[[ord(ch) for ch in "0123456789abcdefABCDEF"]] = True
 _READABLE_SHARE = 0.75  # a decoding counts only if this much of it is printable
 
 _COMMENT = re.compile(r"<!--(.*?)-->", re.DOTALL)
@@ -69,6 +82,9 @@ _EXCERPT = 300
 
 def strip_invisible(text: str) -> tuple[str, int]:
     """The text without invisible characters, and how many were removed."""
+    if text.isascii():
+        stripped = text.translate(_ASCII_INVISIBLE)
+        return stripped, len(text) - len(stripped)
     return _INVISIBLE.subn("", text)
 
 
@@ -153,15 +169,51 @@ def _decode_once(text: str) -> list[str]:
         unquoted = unquote(text)
         if unquoted != text:
             decoded.append(unquoted)
-    for count, match in enumerate(_BASE64.finditer(text)):
-        if count >= MAX_TOKENS:
-            break
-        decoded.extend(_from_base64(match.group(0)))
-    for count, match in enumerate(_HEX.finditer(text)):
-        if count >= MAX_TOKENS:
-            break
-        _keep_if_readable(bytes.fromhex(match.group(0)), decoded)
+    for token in _base64_tokens(text):
+        decoded.extend(_from_base64(token))
+    for token in _hex_tokens(text):
+        _keep_if_readable(bytes.fromhex(token), decoded)
     return decoded
+
+
+def _base64_tokens(text: str) -> list[str]:
+    """The first MAX_TOKENS matches of _BASE64 in `text`. The pattern has no lookarounds and
+    is greedy, so each match is a whole run of base64 characters at least 16 long, and the
+    "=" or two after it: in a long text, NumPy finds those runs at once."""
+    if len(text) < RUNS_FROM:
+        return [match.group(0) for match in islice(_BASE64.finditer(text), MAX_TOKENS)]
+    tokens = []
+    for start, end in _runs(text, _BASE64_CHARS):
+        padding = 0
+        while padding < 2 and text[end + padding : end + padding + 1] == "=":
+            padding += 1
+        tokens.append(text[start : end + padding])
+    return tokens
+
+
+def _hex_tokens(text: str) -> list[str]:
+    """The first MAX_TOKENS matches of _HEX in `text`. Its lookarounds make each match a
+    whole run of hex digits, and its pairs make that run's length even and at least 16."""
+    if len(text) < RUNS_FROM:
+        return [match.group(0) for match in islice(_HEX.finditer(text), MAX_TOKENS)]
+    return [text[start:end] for start, end in _runs(text, _HEX_CHARS, even=True)]
+
+
+def _runs(text: str, chars: np.ndarray, *, even: bool = False) -> list[tuple[int, int]]:
+    """Where the first MAX_TOKENS runs of at least 16 characters from `chars` (a table of
+    ASCII characters) start and end in `text`; with `even`, only runs of even length."""
+    # UTF-32 gives one unit a character, so positions stay character positions; a lone
+    # surrogate becomes "?", which no table holds, as the patterns don't match it either.
+    codes = np.frombuffer(text.encode("utf-32-le", errors="replace"), dtype="<u4")
+    inside = np.zeros(len(codes) + 2, dtype=bool)
+    inside[1:-1] = chars[np.minimum(codes, 127)] & (codes < 128)
+    edges = np.flatnonzero(inside[1:] != inside[:-1])
+    starts, ends = edges[0::2], edges[1::2]
+    lengths = ends - starts
+    keep = (lengths >= 16) & (lengths % 2 == 0) if even else lengths >= 16
+    return list(
+        zip(starts[keep][:MAX_TOKENS].tolist(), ends[keep][:MAX_TOKENS].tolist(), strict=True)
+    )
 
 
 def _from_base64(token: str) -> list[str]:

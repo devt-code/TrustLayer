@@ -8,14 +8,17 @@ from __future__ import annotations
 
 import zlib
 
+import numpy as np
 from hypothesis import assume, given
 from hypothesis import strategies as st
 
 from trustlayer.core.provenance import (
+    _SEPARATORS,
     GUARANTEED,
     NUMPY_FROM,
     K,
     W,
+    _window_minima,
     _winnow_ascii,
     fingerprints,
     normalize,
@@ -110,3 +113,15 @@ def test_texts_at_the_threshold_and_beyond_ascii_get_the_reference_fingerprints(
         assert fingerprints(normal) == plain(normal), size
     accented = "Le plan privé du trimestre : ouvrir à Boston et à Denver. " * 40
     assert fingerprints(accented) == plain(normalize(accented)), "the plain loop, as before"
+
+
+@given(st.text(alphabet=st.characters(max_codepoint=127), max_size=300))
+def test_ascii_text_normalizes_as_the_pattern_does(text: str) -> None:
+    assert normalize(text) == _SEPARATORS.sub(" ", text.casefold()).strip()
+
+
+@given(st.lists(st.integers(0, 2**32 - 1), min_size=1, max_size=80), st.integers(1, 12))
+def test_window_minima_are_the_smallest_of_each_window(values: list[int], width: int) -> None:
+    assume(len(values) >= width)
+    expected = [min(values[i : i + width]) for i in range(len(values) - width + 1)]
+    assert _window_minima(np.array(values, dtype=np.uint32), width).tolist() == expected

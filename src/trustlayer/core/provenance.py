@@ -38,10 +38,15 @@ MAX_CHARS = 1_000_000  # normalized characters fingerprinted per text
 NUMPY_FROM = 512  # normalized characters from which NumPy beats the plain loop
 
 _SEPARATORS = re.compile(r"[\W_]+")
+# In ASCII, [\W_] is every character but a letter or a digit: this table turns each of
+# them into a space, and splitting on spaces then joins each run of them into one.
+_ASCII_WORDS = bytes(byte if chr(byte).isalnum() else 0x20 for byte in range(128)) + b" " * 128
 
 
 def normalize(text: str) -> str:
     """Lowercase, with each run of characters other than letters and digits as one space."""
+    if text.isascii():  # where casefolding is lowercasing
+        return " ".join(text.lower().encode("ascii").translate(_ASCII_WORDS).decode().split())
     return _SEPARATORS.sub(" ", text.casefold()).strip()
 
 
@@ -70,23 +75,46 @@ def _crc_table() -> np.ndarray:
 
 
 _CRC_TABLE = _crc_table()
+# Two bytes a step: the table for a register that starts as the two bytes, after both of
+# zlib's byte steps, so each 16-bit step does what two 8-bit ones would.
+_PAIRS = np.arange(1 << 16, dtype=np.uint32)
+_PAIRS = _CRC_TABLE[_PAIRS & 0xFF] ^ (_PAIRS >> 8)
+_CRC_PAIR_TABLE = _CRC_TABLE[_PAIRS & 0xFF] ^ (_PAIRS >> 8)
+del _PAIRS
 
 
 def _winnow_ascii(normal: str) -> frozenset[int]:
     """`fingerprints` for an ASCII text at least NUMPY_FROM characters long: the CRC-32 of
-    every K-byte window, one byte position at a time for all windows together, then the
+    every K-byte window, two byte positions a step for all windows together, then the
     smallest of every W in a row."""
     data = np.frombuffer(normal.encode("ascii"), dtype=np.uint8)
     grams = np.lib.stride_tricks.sliding_window_view(data, K)
     crc = np.full(len(grams), 0xFFFFFFFF, dtype=np.uint32)
-    for position in range(K):
-        crc = _CRC_TABLE[(crc ^ grams[:, position]) & 0xFF] ^ (crc >> 8)
+    for position in range(0, K - 1, 2):
+        pair = grams[:, position].astype(np.uint32) | (
+            grams[:, position + 1].astype(np.uint32) << 8
+        )
+        crc = _CRC_PAIR_TABLE[(crc ^ pair) & 0xFFFF] ^ (crc >> 16)
+    if K % 2:
+        crc = _CRC_TABLE[(crc ^ grams[:, K - 1]) & 0xFF] ^ (crc >> 8)
     hashes = crc ^ np.uint32(0xFFFFFFFF)
-    smallest = np.lib.stride_tricks.sliding_window_view(hashes, W).min(axis=1)
+    smallest = _window_minima(hashes, W)
     changed = np.empty(len(smallest), dtype=bool)  # neighbouring windows often agree
     changed[0] = True
     np.not_equal(smallest[1:], smallest[:-1], out=changed[1:])
     return frozenset(smallest[changed].tolist())
+
+
+def _window_minima(values: np.ndarray, width: int) -> np.ndarray:
+    """The smallest of every `width` values in a row: minima of 2, 4, 8 and so on in a row,
+    built from each other, then the two (overlapping) halves of each window."""
+    span, minima = 1, values
+    while span * 2 <= width:
+        minima = np.minimum(minima[:-span], minima[span:])
+        span *= 2
+    if span == width:
+        return minima
+    return np.minimum(minima[: len(values) - width + 1], minima[width - span :])
 
 
 def share(part: frozenset[int], whole: frozenset[int]) -> float:

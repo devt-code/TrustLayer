@@ -7,13 +7,23 @@ trained model is wrong, and FEATURES must be bumped.
 
 from __future__ import annotations
 
+import unicodedata
+
 import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from trustlayer.core import features
+from trustlayer.core.cleaning import clean_for_agent, fold_lookalikes
 from trustlayer.core.features import (
+    _BLANKS,
+    _BREAKS,
+    _MARK_HINTS,
+    _MARKS,
+    _MULTIPLIER,
+    _SALTS,
+    _SHIFT,
     BUCKETS,
     NGRAMS,
     SIGNALS,
@@ -240,3 +250,56 @@ REVIEWED = [
 @pytest.mark.parametrize(("text", "signal", "fires"), REVIEWED)
 def test_a_rule_changed_after_the_review(text: str, signal: str, fires: bool) -> None:
     assert (signal in _signals(text)) is fires
+
+
+# The quicker paths give exactly what the old ones gave.
+
+
+def prepared_before(text: str) -> str:
+    folded = unicodedata.normalize("NFKC", fold_lookalikes(clean_for_agent(text)[0]))
+    return _BREAKS.sub("\n", _BLANKS.sub(" ", folded)).strip()
+
+
+SPACES = ["a", "bc", " ", "  ", "   ", "\n", " \n ", "\n\n", "\t", "\r", "x y", "é", "\x0b"]
+
+
+@given(st.lists(st.sampled_from(SPACES), max_size=60).map("".join))
+def test_prepare_squeezes_spaces_as_the_patterns_did(text: str) -> None:
+    assert prepare(text) == prepared_before(text)
+
+
+def buckets_before(text: str) -> dict[int, np.ndarray]:
+    codes = features._lowercase(features._code_points(text)).astype(np.uint64)
+    found = {}
+    for size in NGRAMS:
+        count = len(codes) - size + 1
+        if count <= 0:
+            found[size] = np.zeros(0, dtype=np.intp)
+            continue
+        hashed = np.zeros(count, dtype=np.uint64)
+        for offset in range(size):
+            hashed *= _MULTIPLIER
+            hashed += codes[offset : offset + count]
+        hashed += _SALTS[size]
+        found[size] = (features._mix(hashed) >> _SHIFT).astype(np.intp)
+    return found
+
+
+@given(st.text(max_size=40))
+def test_each_ngram_size_built_on_the_last_hashes_as_from_scratch(text: str) -> None:
+    now, before = ngram_buckets(text), buckets_before(text)
+    assert list(now) == list(before)
+    for size in NGRAMS:
+        assert now[size].tolist() == before[size].tolist()
+
+
+MARKUP = ["system", "[", "]", "(", ")", " ", "<", ">", "|", "/", "#", "##", "inst", "sys", "<<"]
+MARKUP += [">>", "user", "assistant", "im_start", "prompt", "instructions", "x", "\n"]
+
+
+@given(st.lists(st.sampled_from(MARKUP), max_size=30).map("".join))
+def test_the_mark_hints_hold_wherever_their_patterns_match(text: str) -> None:
+    for column, pattern in _MARKS:
+        hint = _MARK_HINTS.get(column)
+        if hint is not None and pattern.search(text):
+            assert hint(text), pattern.pattern

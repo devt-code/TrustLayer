@@ -10,7 +10,7 @@ import base64
 from collections.abc import Callable
 
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from trustlayer.core import Action, ToolCall, policy_from_dict
@@ -18,15 +18,25 @@ from trustlayer.core.detectors import (
     _ASSIGNMENT,
     _CARD,
     _CARD_HINT,
+    _EMAIL,
     _FORMAT_HINTS,
+    _HASH_OR_ID,
+    _IBAN,
     _KNOWN_FORMATS,
     _PHONE,
     _PHONE_HINT,
     _SSN,
     _SSN_HINT,
+    _TOKEN_PARTS,
     _URL_PASSWORD,
     _URL_PASSWORD_HINT,
+    POSSIBLE_SECRET_BITS,
+    POSSIBLE_SECRET_LENGTH,
+    SHAPES_FROM,
     _assignments,
+    _emails,
+    _looks_random,
+    _Shapes,
     check_call,
     check_result,
     digest,
@@ -353,3 +363,52 @@ def test_the_quick_shape_never_misses_a_password_in_a_url(parts: list[str]) -> N
     text = "".join(parts)
     if _URL_PASSWORD.search(text):
         assert _URL_PASSWORD_HINT.search(text), text
+
+
+EMAIL_PARTS = ["ana", "b.c", "x+y", "%", "_", "-", "@", "example", ".com", ".io", ".", "co"]
+EMAIL_PARTS += [" ", ",", "<", ">", "9", "Z"]
+
+
+@given(st.lists(st.sampled_from(EMAIL_PARTS), max_size=40).map("".join))
+def test_addresses_found_from_their_at_are_the_pattern_s(text: str) -> None:
+    assert _emails(text) == _EMAIL.findall(text)
+
+
+def looked_random_before(token: str) -> bool:
+    """The tests in the order they used to run: the answer can't depend on the order."""
+    if len(token) < POSSIBLE_SECRET_LENGTH or _HASH_OR_ID.fullmatch(token):
+        return False
+    if not (any(c.isdigit() for c in token) and any(c.isalpha() for c in token)):
+        return False
+    parts = [part for part in _TOKEN_PARTS.split(token) if part]
+    if all(part.isalpha() or part.isdigit() for part in parts):
+        return False
+    if token.count("/") >= 2 and not any(c in token for c in "+="):
+        return False
+    return entropy(token) >= POSSIBLE_SECRET_BITS
+
+
+@given(st.text(alphabet="abcXYZ0129/+=-_", min_size=15, max_size=60))
+def test_a_token_looks_random_whatever_order_its_tests_run_in(token: str) -> None:
+    assert _looks_random(token) == looked_random_before(token)
+
+
+NUMBER_PARTS = ["4111 1111 1111 1111", "123-45-6789", "555-123-4567", "GB82WEST", "DE89 3704"]
+NUMBER_PARTS += ["12", "-", " ", ".", "(", ")", "+", "a", "AB", "7"]
+NO_NUMBERS = "Plain notes about the release, with no numbers in them at all. " * 40
+
+
+@settings(max_examples=60)
+@given(st.lists(st.sampled_from(NUMBER_PARTS), max_size=60).map("".join))
+def test_the_number_shapes_hold_wherever_the_patterns_match(text: str) -> None:
+    view = NO_NUMBERS + text
+    assert len(view) >= SHAPES_FROM and view.isascii(), "so NumPy checks the shapes"
+    shapes = _Shapes.of(view)
+    for holds, pattern in (
+        (shapes.card, _CARD),
+        (shapes.ssn, _SSN),
+        (shapes.phone, _PHONE),
+        (shapes.iban, _IBAN),
+    ):
+        if pattern.search(view):
+            assert holds, pattern.pattern

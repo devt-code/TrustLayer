@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import base64
 
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from trustlayer.core.cleaning import (
+    _BASE64,
+    _HEX,
+    _INVISIBLE,
     _READABLE_SHARE,
+    MAX_TOKENS,
+    RUNS_FROM,
+    _base64_tokens,
+    _hex_tokens,
     _keep_if_readable,
     clean_for_agent,
     decoded_views,
@@ -107,3 +114,22 @@ def test_a_decoding_is_readable_by_the_same_count_as_before(raw: bytes) -> None:
     found: list[str] = []
     _keep_if_readable(raw, found)
     assert found == expected
+
+
+@given(st.text(alphabet=st.characters(max_codepoint=127), max_size=200))
+def test_ascii_text_loses_the_same_invisible_characters_without_the_pattern(text: str) -> None:
+    assert strip_invisible(text) == _INVISIBLE.subn("", text)
+
+
+ENCODED = ["QUJDREVGR0hJSktMTU5PUA==", "aGVsbG8gd29ybGQ", "deadbeefdeadbeef", "0123456789abcdef"]
+ENCODED += ["ABCDEF", "=", "==", " ", "\n", "-", "_", "/", "+", "x", "é", "%41", "zz", "g"]
+FILLER = "Plain notes about the release, nothing encoded here. " * 40  # longer than RUNS_FROM
+
+
+@settings(max_examples=60)
+@given(st.lists(st.sampled_from(ENCODED), max_size=200))
+def test_long_texts_find_the_same_encoded_runs_with_numpy(parts: list[str]) -> None:
+    text = FILLER + "".join(parts)
+    assert len(text) >= RUNS_FROM
+    assert _base64_tokens(text) == [match.group(0) for match in _BASE64.finditer(text)][:MAX_TOKENS]
+    assert _hex_tokens(text) == [match.group(0) for match in _HEX.finditer(text)][:MAX_TOKENS]

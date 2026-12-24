@@ -31,12 +31,15 @@ from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
+import numpy as np
+
 from trustlayer.core.cleaning import clean_for_agent, decoded_views, hidden_html, scan_views
 from trustlayer.core.events import Reason, ToolCall, Verdict
 from trustlayer.core.policy import Policy
 
 LAYER = "detectors"
 BULK = 3  # email addresses or phone numbers at once that count as bulk personal data
+SHAPES_FROM = 2_048  # characters of ASCII text from which NumPy checks the number shapes
 POSSIBLE_SECRET_LENGTH = 20
 POSSIBLE_SECRET_BITS = 3.5  # Shannon entropy per character; English prose is near 2.5
 NOTE_EXCERPT = 60
@@ -117,6 +120,7 @@ _SECRET_WORD = re.compile(
     r"|credential"
 )
 _NAME_CHARS = frozenset(string.ascii_letters + string.digits + "_.-")  # [\w.-] in ASCII
+_LOCAL_CHARS = _NAME_CHARS | {"%", "+"}  # [\w.%+-] in ASCII: an email address's local part
 _PLACEHOLDER = re.compile(
     r"x+|\*+|\.+|<[^>]*>|changeme|change_me|password|secret|example|redacted|none|null"
     r"|true|false|your[_-].*",
@@ -156,11 +160,12 @@ def scan(
     emails: set[str] = set()
     phones: set[str] = set()
     for view in scan_views(text, decoded):
-        for finding in _scan_view(view, canaries):
+        shapes = _Shapes.of(view)
+        for finding in _scan_view(view, canaries, shapes):
             findings.setdefault((finding.kind, finding.digest), finding)
         if "@" in view:
-            emails.update(address.lower() for address in _EMAIL.findall(view))
-        if _PHONE_HINT.search(view):
+            emails.update(address.lower() for address in _emails(view))
+        if shapes.phone:
             phones.update(re.sub(r"\D", "", number)[-10:] for number in _PHONE.findall(view))
     for found, what in ((emails, "email addresses"), (phones, "phone numbers")):
         if len(found) >= BULK:
@@ -171,7 +176,58 @@ def scan(
     return tuple(findings.values())
 
 
-def _scan_view(view: str, canaries: Sequence[str]) -> Iterator[Finding]:
+@dataclass(frozen=True, slots=True)
+class _Shapes:
+    """Whether a view holds what a card number, a social security number, a phone number
+    and an IBAN each need somewhere in them, so their patterns are only tried in a view
+    that does: 13 digits in a run of digits, spaces and dashes; ddd-dd-dddd; ddd, a space,
+    dot or dash, then dddd; two capital letters, then two digits."""
+
+    card: bool
+    ssn: bool
+    phone: bool
+    iban: bool
+
+    @classmethod
+    def of(cls, view: str) -> _Shapes:
+        if len(view) < SHAPES_FROM or not view.isascii():  # beyond ASCII, \d is more digits
+            return cls(
+                card=_CARD_HINT.search(view) is not None,
+                ssn=_SSN_HINT.search(view) is not None,
+                phone=_PHONE_HINT.search(view) is not None,
+                iban=True,
+            )
+        codes = np.frombuffer(view.encode("ascii"), dtype=np.uint8)
+        digit = (codes >= ord("0")) & (codes <= ord("9"))
+        upper = (codes >= ord("A")) & (codes <= ord("Z"))
+        dash = codes == ord("-")
+        between = (codes == ord(" ")) | (codes == ord(".")) | dash
+        inside = np.zeros(len(codes) + 2, dtype=bool)  # runs of digits, spaces and dashes
+        inside[1:-1] = digit | (codes == ord(" ")) | dash
+        edges = np.flatnonzero(inside[1:] != inside[:-1])
+        digits = np.concatenate(([0], np.cumsum(digit)))
+        masks = {"d": digit, "A": upper, "s": between, "-": dash}
+        return cls(
+            card=bool((digits[edges[1::2]] - digits[edges[0::2]] >= 13).any()),
+            ssn=_holds(masks, "ddd-dd-dddd"),
+            phone=_holds(masks, "dddsdddd"),
+            iban=_holds(masks, "AAdd"),
+        )
+
+
+def _holds(masks: dict[str, np.ndarray], shape: str) -> bool:
+    """Whether the text `masks` describe holds `shape` somewhere: d is a digit, A a capital
+    letter, s a space, dot or dash, and - a dash."""
+    count = len(masks["d"]) - len(shape) + 1
+    if count <= 0:
+        return False
+    found = np.ones(count, dtype=bool)
+    for offset, kind in enumerate(shape):
+        found &= masks[kind][offset : offset + count]
+    return bool(found.any())
+
+
+def _scan_view(view: str, canaries: Sequence[str], shapes: _Shapes) -> Iterator[Finding]:
     secrets: list[str] = []
     for name, pattern in _KNOWN_FORMATS:
         if not any(hint in view for hint in _FORMAT_HINTS[name]):
@@ -196,13 +252,13 @@ def _scan_view(view: str, canaries: Sequence[str]) -> Iterator[Finding]:
         token = match.group(0).strip("=+/_-")
         if _looks_random(token) and not any(token in s or s in token for s in secrets):
             yield _finding("possible_secret", "a long random-looking token", token)
-    for match in _CARD.finditer(view) if _CARD_HINT.search(view) else ():
+    for match in _CARD.finditer(view) if shapes.card else ():
         digits = re.sub(r"\D", "", match.group(0))
         if 13 <= len(digits) <= 19 and _luhn_ok(digits):
             yield _finding("personal_data", "a payment card number", digits)
-    for match in _SSN.finditer(view) if _SSN_HINT.search(view) else ():
+    for match in _SSN.finditer(view) if shapes.ssn else ():
         yield _finding("personal_data", "a US social security number", match.group(0))
-    for match in _IBAN.finditer(view):
+    for match in _IBAN.finditer(view) if shapes.iban else ():
         compact = match.group(0).replace(" ", "")
         if _iban_ok(compact):
             yield _finding("personal_data", "an IBAN", compact)
@@ -236,6 +292,32 @@ def _assignments(view: str, lowered: str) -> Iterator[re.Match[str]]:
             yield match
 
 
+def _emails(view: str) -> list[str]:
+    """What `_EMAIL.findall(view)` finds, found quicker in ASCII text. An address holds one
+    @, and its local part is the run of local-part characters right before it. The pattern
+    can start where that run starts, or just after a % in it (% is a local-part character
+    its lookbehind allows before an address), never inside a match already found. What
+    comes after the @ doesn't depend on where it started, so one try for each @ is enough."""
+    if not view.isascii():
+        return _EMAIL.findall(view)
+    found: list[str] = []
+    end = 0
+    at = view.find("@")
+    while at != -1:
+        start = at
+        while start and view[start - 1] in _LOCAL_CHARS:
+            start -= 1
+        candidates = [start] + [i + 1 for i in range(start, at - 1) if view[i] == "%"]
+        begin = next((i for i in candidates if i >= end), None)
+        if begin is not None and begin < at:
+            match = _EMAIL.match(view, begin)
+            if match:
+                found.append(match.group(0))
+                end = match.end()
+        at = view.find("@", at + 1)
+    return found
+
+
 def _finding(kind: str, name: str, value: str) -> Finding:
     return Finding(kind, name, mask(value), digest(value))
 
@@ -248,15 +330,18 @@ def _real_value(value: str) -> bool:
 
 
 def _looks_random(token: str) -> bool:
-    if len(token) < POSSIBLE_SECRET_LENGTH or _HASH_OR_ID.fullmatch(token):
+    # Every test must pass, so the cheapest ones come first.
+    if len(token) < POSSIBLE_SECRET_LENGTH:
         return False
-    if not (any(c.isdigit() for c in token) and any(c.isalpha() for c in token)):
+    if not (any(map(str.isdigit, token)) and any(map(str.isalpha, token))):
+        return False
+    if token.count("/") >= 2 and "+" not in token and "=" not in token:
+        return False  # a path, not base64
+    if _HASH_OR_ID.fullmatch(token):
         return False
     parts = [part for part in _TOKEN_PARTS.split(token) if part]
     if all(part.isalpha() or part.isdigit() for part in parts):
         return False  # words and numbers joined up, like a slug or a path
-    if token.count("/") >= 2 and not any(c in token for c in "+="):
-        return False  # a path, not base64
     return entropy(token) >= POSSIBLE_SECRET_BITS
 
 

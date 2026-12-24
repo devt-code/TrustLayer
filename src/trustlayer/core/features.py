@@ -368,6 +368,18 @@ def _rules_by_word() -> dict[str, tuple[tuple[int, re.Pattern[str] | None, str],
 
 _BY_WORD = _rules_by_word()
 _MARKS = tuple((_COLUMN[signal], re.compile(pattern)) for signal, pattern in _MARK_RULES)
+# Quick tests a text passes wherever a mark rule could match in it, for the two rules that
+# are slow to look for everywhere: every system claim holds "system", and every bit of chat
+# markup holds "##", "inst]", or a "<" its pattern starts with, followed by what it needs.
+_CHAT_TAG_HINT = re.compile(
+    r"<(?:\||<|/?(?:system|user|assistant|instructions?|prompt|im_start|im_end)>)"
+)
+_MARK_HINTS = {
+    _COLUMN["system_claim"]: lambda lower: "system" in lower,
+    _COLUMN["chat_markup"]: lambda lower: (
+        "##" in lower or "inst]" in lower or _CHAT_TAG_HINT.search(lower) is not None
+    ),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -402,6 +414,13 @@ def prepare(text: str) -> str:
     accent after it: a Cyrillic "а" and an acute accent become a Latin "a" and the accent,
     which normalize to "á"."""
     folded = unicodedata.normalize("NFKC", fold_lookalikes(clean_for_agent(text)[0]))
+    if folded.isascii() and "\t" not in folded and "\r" not in folded:
+        # Cleaning left no ASCII whitespace but spaces, tabs, carriage returns and line
+        # breaks. With only spaces and line breaks, the two patterns squeeze each run of
+        # spaces to one, then drop the spaces next to a line break and the blank lines.
+        while "  " in folded:
+            folded = folded.replace("  ", " ")
+        return "\n".join(line.strip(" ") for line in folded.split("\n") if line.strip(" "))
     return _BREAKS.sub("\n", _BLANKS.sub(" ", folded)).strip()
 
 
@@ -421,17 +440,23 @@ def ngram_buckets(text: str) -> dict[int, np.ndarray]:
     `text`. The text should be prepared already."""
     codes = _lowercase(_code_points(text)).astype(np.uint64)
     found: dict[int, np.ndarray] = {}
+    hashed: np.ndarray | None = None  # the last size's polynomial, before its salt
     for size in NGRAMS:
         count = len(codes) - size + 1
         if count <= 0:
             found[size] = np.zeros(0, dtype=np.intp)
+            hashed = None
             continue
-        hashed = np.zeros(count, dtype=np.uint64)
-        for offset in range(size):
-            hashed *= _MULTIPLIER
-            hashed += codes[offset : offset + count]
-        hashed += _SALTS[size]
-        found[size] = (_mix(hashed) >> _SHIFT).astype(np.intp)
+        if hashed is not None and len(hashed) == count + 1:
+            # One character more: the shorter n-gram's polynomial times the multiplier,
+            # plus the next code point, mod 2**64, as building it from scratch would give.
+            hashed = hashed[:count] * _MULTIPLIER + codes[size - 1 : size - 1 + count]
+        else:
+            hashed = np.zeros(count, dtype=np.uint64)
+            for offset in range(size):
+                hashed *= _MULTIPLIER
+                hashed += codes[offset : offset + count]
+        found[size] = (_mix(hashed + _SALTS[size]) >> _SHIFT).astype(np.intp)
     return found
 
 
@@ -509,6 +534,9 @@ def signal_values(text: str, starts: np.ndarray, ends: np.ndarray) -> np.ndarray
             if follow is None or follow.match(lower, end):
                 found[column].append(start)
     for column, pattern in _MARKS:
+        hint = _MARK_HINTS.get(column)
+        if hint is not None and not hint(lower):
+            continue
         for match in pattern.finditer(lower):
             start = match.start()
             if column == _COLUMN["destinations"] and (

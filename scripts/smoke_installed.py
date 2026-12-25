@@ -14,7 +14,7 @@ process:
    protected `.env` blocked;
 4. `trustlayer verify` finds one closed, intact chain;
 5. `trustlayer undo` puts the config back byte for byte;
-6. the demo service's app answers its health check.
+6. a real `trustlayer demo` answers its health check over HTTP.
 
 Everything lives in a temporary folder, through $TRUSTLAYER_HOME; nothing touches a real
 client. It exits non-zero at the first thing that's wrong.
@@ -25,10 +25,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from importlib import metadata, resources
 from pathlib import Path
 
@@ -94,14 +96,40 @@ def main() -> None:
         check(undone.returncode == 0, "undo works")
         check(desktop.read_bytes() == original, "undo puts the config back byte for byte")
 
-    from starlette.testclient import TestClient
-
-    from trustlayer.api import Settings, create_app
-
-    with TestClient(create_app(Settings(commit="installed"))) as http:
-        health = http.get("/healthz").json()
+    health = demo_health()
     check(health["ok"] is True and health["commit"] == "installed", "the demo service answers")
     print("The installed package works.")
+
+
+def demo_health() -> dict[str, object]:
+    """What a real `trustlayer demo` says about itself, started with whatever versions of its
+    server this environment got."""
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    address = f"http://127.0.0.1:{port}/healthz"
+    with tempfile.TemporaryDirectory() as folder, open(Path(folder, "log"), "w+") as log:
+        child = subprocess.Popen(
+            [sys.executable, "-m", "trustlayer.cli", "demo", "--port", str(port)],
+            cwd=folder,
+            env={**os.environ, "RENDER_GIT_COMMIT": "installed"},
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            for _ in range(150):  # half a minute: a busy runner is slow to start it
+                if child.poll() is not None:
+                    break
+                try:
+                    with urllib.request.urlopen(address, timeout=5) as answer:
+                        return json.load(answer)
+                except OSError:
+                    time.sleep(0.2)
+        finally:
+            child.terminate()
+            child.wait(timeout=30)
+        log.seek(0)
+        sys.exit(f"smoke test failed: the demo service didn't start\n{log.read()[-2000:]}")
 
 
 async def serve(command: str, args: list[str]) -> None:

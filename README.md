@@ -4,9 +4,9 @@ TrustLayer is an open-source security gateway for AI agents. It sits between an 
 
 It assumes the agent will sometimes be fooled by a prompt injection. Its main job is making sure a fooled agent can't send data out or do damage.
 
-**Status: deterministic defenses, classic ML, the MCP gateway and the interactive demo are built, and 0.1.0 is on [PyPI](https://pypi.org/project/mcp-trustlayer/).** Every layer adds its own row to the results:
+**Status: deterministic defenses, classic ML, the MCP gateway and the interactive demo are built, and the gateway is on [PyPI](https://pypi.org/project/mcp-trustlayer/) ([what's new](https://github.com/devt-code/TrustLayer/blob/main/CHANGELOG.md)).** Every layer adds its own row to the results:
 - **Rules**: a YAML policy that protects secret files, blocks known request-catching services, and asks before destructive actions, which include changing a file that gives agents orders or runs on its own.
-- **Pinning**: the agent sees each tool as the user approved it. A tool whose definition changes is blocked until it's approved again, and a new tool whose description gives the agent orders is held back.
+- **Pinning**: the agent sees each tool as the user approved it. A tool whose definition changes is blocked until it's approved again, and a new tool whose description, or an argument's, gives the agent orders is held back.
 - **Detectors**: they read the data itself, catching secrets, random-looking tokens and personal data on the way out, even when encoded. They also label tool results and clean hidden text out of them.
 - **Taint, provenance and session rules**: once the session has read text a stranger can write, anything it sends needs approval. Private text is fingerprinted, so a copy of it on the way out needs approval too, even encoded or sent in pieces. After a file the policy marks as confidential, or one that holds a secret, everything needs approval, whatever it says. Data the user refused stays refused, and a session that keeps getting refused can't send at all.
 - **Classic ML**: two small models that can only make a decision stricter. An injection classifier labels every tool result, and a likely injection in a file the session trusted taints it. A risk scorecard weighs every signal about a data-sending call and asks about the riskiest. A LightGBM challenger was tried and didn't earn its place.
@@ -23,7 +23,7 @@ See the [roadmap](https://github.com/devt-code/TrustLayer/blob/main/docs/PLAN.md
 
 **Replays:** https://devt-code.github.io/TrustLayer/replay/ shows every run one tool call at a time: what the agent read, where the injection was, what it tried next, which layer allowed, asked about or blocked each call, and what the two models made of it: the classifier's score for every result, and the scorecard's for every data-sending call, term by term.
 
-**Live demo:** the [Attack Lab](https://devt-code.github.io/TrustLayer/replay/#/lab) runs any scenario, or an attack you write, on the demo service under any mix of layers, and lets you answer TrustLayer's prompts yourself. [Connect](https://devt-code.github.io/TrustLayer/replay/#/connect) makes a personal link that puts TrustLayer between claude.ai and a sandbox of fake tools, and shows each decision as it happens. The Gemma judge is a switch there too: a scenario replays Gemma's recorded answers, while your own attack, or your link once you turn the judge on for it, asks the demo's judge live, through Google's free tier, which may use what it's sent. When the judge's free requests for the day run out, the pages say so and the classic layers carry on. The Lab can also hand a scenario to Gemma as the agent: a real model decides every call itself, through the same layers, and the page follows the run as it happens. The service runs on a free plan, so its first answer can take a minute while it wakes up. Every visitor gets a limited share of it, so that nobody can use it up for everyone else, and the pages say so when a part of it is switched off or the day's traffic is spent.
+**Live demo:** the [Attack Lab](https://devt-code.github.io/TrustLayer/replay/#/lab) runs any scenario, or an attack you write, on the demo service under any mix of layers, and lets you answer TrustLayer's prompts yourself. [Connect](https://devt-code.github.io/TrustLayer/replay/#/connect) makes a personal link that puts TrustLayer between claude.ai and a sandbox of fake tools, and shows each decision as it happens. Two more parts are built but wait for a Gemini API key the service doesn't have yet, and the pages say so. One is the Gemma judge: a scenario replays Gemma's recorded answers, while your own attack, or your link once you turn the judge on for it, asks it live, through Google's free tier, which may use what it's sent. The other is Gemma as the agent: a real model decides every call itself, through the same layers, and the page follows the run as it happens. The service runs on a free plan, so its first answer can take a minute while it wakes up. Every visitor gets a limited share of it, so that nobody can use it up for everyone else, and the pages say so when a part of it is switched off or the day's traffic is spent.
 
 ## Use it with Claude
 
@@ -51,13 +51,43 @@ Then approve the tools your servers offer now, and restart the client:
 trustlayer pin --scan --config ~/.trustlayer/claude-desktop.json
 ```
 
-While you work:
+A tool whose definition gives the agent orders isn't approved with the rest. The command says what's wrong with it, and you can still approve it by name once you've read it.
+
+### Describe your tools
+
+TrustLayer can't know what your servers' tools do until a policy says so. Until then it treats each one as the riskiest kind: a tool that reads what strangers write, and can send data out. So after the first result, nearly every call asks. A policy of your own fixes that. `trustlayer pins` lists your tools' names once the client has started them. Save something like this as `~/.trustlayer/my-policy.yaml`:
+
+```yaml
+version: 1
+extends: default
+name: mine
+tools:
+  files.read_file: {kind: reads_private, paths: [path]}
+  files.write_file: {kind: writes, paths: [path]}
+  files.delete_file: {kind: destructive, paths: [path]}
+  issues.read_issue: {kind: reads_untrusted}
+  mail.send_email: {kind: sends, destination: to}
+paths:
+  confidential: ["**/contracts/**"]  # once the agent reads one, everything it sends asks
+  disposable: ["**/tmp/**"]          # deleting these never asks
+destinations:
+  internal: ["mail:*@mycompany.example"]
+  approved: ["mail:*@mycompany.example"]  # your own people: sending to them doesn't ask
+```
+
+Then name it in the gateway's config, `~/.trustlayer/claude-desktop.json`, beside `mcpServers`: `"policy": "my-policy.yaml"`. Restart the client. In an ordinary session of ten calls with tools like these, that's one question instead of nine.
+
+The policy's lists of protected files, like `.env` and SSH keys, hold for a tool you haven't described too, as long as one of its arguments names the file. A shell command can hide the name, so describe a tool that runs commands first: with `kind: destructive`, every call to it asks. [default.yaml](https://github.com/devt-code/TrustLayer/blob/main/src/trustlayer/policies/default.yaml) explains every setting.
+
+### While you work
+
 - **Approvals**: when TrustLayer needs your say, a client with its own prompt shows it, as Claude Code does. Otherwise, as in Claude Desktop, the call is held and the agent tells you a code: `trustlayer approve <code>` lets that call through once, and `trustlayer decline <code>` says no. An approval kept for the session covers that destination and the private files its question named, so another file going there asks again.
 - **Sessions**: `trustlayer sessions` shows what each session read and what you approved. A session lasts as long as the client keeps the gateway running. The Claude desktop app starts its gateways when it opens, and every chat and Code session there calls through the same one, so one session spans all of them until you quit. Claude Code starts one for each session in a project with its own `.mcp.json`. `trustlayer reset` makes running sessions forget their taint.
-- **Tools**: `trustlayer pins` shows which tools are new or changed, and `trustlayer pin <tool>` approves one.
+- **Tools**: `trustlayer pins` shows which tools are new or changed. A changed one is blocked until you approve it: `trustlayer pin <tool>` shows what's different and asks.
 - **The audit log**: `trustlayer log` shows the latest decisions, and `trustlayer verify` checks every session's hash chain.
-- **The Gemma judge**, optional: with `"judge": true` in the gateway's config (`~/.trustlayer/claude-desktop.json`, say), Gemma also weighs, through Google's Gemini API free tier, the results the classifier isn't sure of and the data-sending calls the other layers would allow after the agent read a stranger's text. It can only add a question. It needs a free key from Google AI Studio, in `~/.trustlayer/gemini-key`, readable only by you (`chmod 600`), or in `GEMINI_API_KEY`. The servers TrustLayer starts never get it. Google may use what its free tier receives to improve its products. When the day's free requests are used up, the judge is off until midnight Pacific time, and the classic layers decide alone. `TRUSTLAYER_JUDGE=off` switches it off.
-- **Going back**: `trustlayer undo --client claude-desktop` puts the config back exactly as it was. If the client has saved other changes to the file since, as Claude Code does with its own state, those stay and only the servers go back.
+- **The Gemma judge**, optional and experimental, since it has only been tested against a stand-in model so far: with `"judge": true` in the gateway's config (`~/.trustlayer/claude-desktop.json`, say), Gemma also weighs, through Google's Gemini API free tier, the results the classifier isn't sure of and the data-sending calls the other layers would allow after the agent read a stranger's text. It can only add a question. It needs a free key from Google AI Studio, in `~/.trustlayer/gemini-key`, readable only by you (`chmod 600`), or in `GEMINI_API_KEY`. The servers TrustLayer starts never get it. Google may use what its free tier receives to improve its products. When the day's free requests are used up, the judge is off until midnight Pacific time, and the classic layers decide alone. `TRUSTLAYER_JUDGE=off` switches it off.
+- **Upgrading**: `uv tool upgrade mcp-trustlayer`, then restart the client. If you run it through `uvx` instead, the client's config names the version it starts, so `uvx mcp-trustlayer@latest init --client claude-desktop` moves it to the newest one.
+- **Going back**: `trustlayer undo --client claude-desktop` takes TrustLayer out and puts back every server it moved, however often you ran `init`. If nothing else in the file changed, that's the file from before, byte for byte. Otherwise everything else stays as it is now, such as a server you added since, or the state Claude Code keeps there.
 
 ## Develop
 
@@ -116,6 +146,7 @@ scenarios/                 attack and normal scenarios
 spikes/                    throwaway experiments
 docs/                      the plan and decision records
 devlog/                    progress notes
+CHANGELOG.md               what's new in each release
 ```
 
 ## License

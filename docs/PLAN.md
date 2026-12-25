@@ -1,6 +1,6 @@
 # TrustLayer: project plan
 
-*Status: stages 0 to 4 are done, and stage 5 (Gemma) is next. Last updated 2026-12-15.*
+*Status: stages 0 to 4 are done. Stage 5 (Gemma) is built and waits for an API key to run it with, and stage 6 (hardening) is under way. Last updated 2026-12-25.*
 
 ## 1. Summary
 
@@ -75,7 +75,7 @@ Its main defense is not spotting prompt injections. It assumes the agent will so
 **Known weak spots.** These are measured rather than hidden:
 - a user who approves without reading;
 - private text put in other words. A fingerprint finds a copy, not a meaning, so a policy names the files whose content mustn't leave however it's worded (P9);
-- a tool assigned to the wrong class. Unknown tools are treated as untrusted sources that send data out until they're classified.
+- a tool assigned to the wrong class. Unknown tools are treated as untrusted sources that send data out until they're classified. They're kept from the files the policy protects as far as their arguments show which files they touch, and a shell command doesn't always show it.
 
 ## 4. The idea in plain words
 

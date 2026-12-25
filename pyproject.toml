@@ -1,6 +1,6 @@
 [project]
 name = "mcp-trustlayer"
-version = "0.1.0"
+version = "0.2.0"
 description = "A security gateway for AI agents that use MCP tools: a tricked agent can't send your data out."
 readme = "README.md"
 license = "MIT"
@@ -35,6 +35,7 @@ dependencies = [
 Homepage = "https://devt-code.github.io/TrustLayer/"
 Source = "https://github.com/devt-code/TrustLayer"
 Issues = "https://github.com/devt-code/TrustLayer/issues"
+Changelog = "https://github.com/devt-code/TrustLayer/blob/main/CHANGELOG.md"
 
 [project.scripts]
 trustlayer = "trustlayer.cli:main"
@@ -71,7 +72,7 @@ packages = ["src/trustlayer"]
 # The source distribution holds the package and what describes it. The tests, the
 # benchmark and the training code need the whole repository, which is on GitHub.
 [tool.hatch.build.targets.sdist]
-include = ["/src/trustlayer", "/README.md", "/LICENSE"]
+include = ["/src/trustlayer", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

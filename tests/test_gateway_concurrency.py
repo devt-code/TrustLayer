@@ -431,9 +431,25 @@ def test_child_servers_stop_when_the_gateway_does(tmp_path: Path) -> None:
     pytest.fail(f"the child server {pid} was still running after the gateway stopped")
 
 
-def test_the_bench_times_every_case() -> None:
+def test_the_bench_times_every_case(monkeypatch: pytest.MonkeyPatch) -> None:
+    guards: list[Guard] = []
+    make_guard = bench._guard
+
+    def noting(*args: Any, **kwargs: Any) -> Guard:
+        guards.append(make_guard(*args, **kwargs))
+        return guards[-1]
+
+    monkeypatch.setattr(bench, "_guard", noting)
     times = asyncio.run(bench.measure(runs=2, warmup=1))
     assert set(times) == set(bench.CASES)
     assert all(len(found) == 2 and min(found) > 0 for found in times.values())
     assert "TrustLayer adds" in bench.summary(times)
     assert "a send right after it takes" in bench.summary(times)
+    # Every send, the warm-up's too, ran in a session of its own and was allowed. In one
+    # session the scorecard would weigh the text the earlier sends took to the same
+    # address, and in a long enough run it would start to ask.
+    sends = [
+        [r.outcome for r in guard.log if r.kind == "decision" and r.tool == "mail.send_email"]
+        for guard in guards
+    ]
+    assert sends == [[], ["allow"], ["allow"], ["allow"], []]

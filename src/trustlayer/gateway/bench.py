@@ -14,7 +14,9 @@ runs servers. Each way, it times:
   pages, so every check of a result runs on it. The agent gets it once it's cleaned, and
   its scan runs behind it;
 - in memory, a send right after that 64 KB read, which waits for the read's scan to reach
-  the session before it's decided.
+  the session before it's decided. Each send gets a session of its own, opened and closed
+  outside the timing: in one session, the risk scorecard would weigh all the text the
+  earlier sends had taken to the same address, and after enough of them it would ask.
 
 Between timed calls the gateway finishes checking the last result, as it would while an
 agent writes its next call, so each call is timed on its own.
@@ -43,7 +45,8 @@ import os
 import sys
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -131,13 +134,13 @@ async def measure(runs: int = 50, warmup: int = 5) -> dict[tuple[str, str], list
         times[CASES[2]] = await _timed(
             lambda: call("files_read_file", big), runs, warmup, after=settle
         )
-        times[CASES[3]] = await _timed(
-            lambda: call("mail_send_email", SEND),
-            runs,
-            warmup,
-            before=lambda: call("files_read_file", big),
-            after=settle,
-        )
+    times[CASES[3]] = await _timed_fresh(
+        servers,
+        lambda client: client.call_tool("mail_send_email", SEND),
+        runs,
+        warmup,
+        before=lambda client: client.call_tool("files_read_file", big),
+    )
 
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "fixtures.json"
@@ -326,6 +329,39 @@ async def _timed(
         if number >= warmup:
             found.append(took)
     return found
+
+
+async def _timed_fresh(
+    servers: Mapping[str, Any],
+    call: Callable[[Client], Awaitable[Any]],
+    runs: int,
+    warmup: int,
+    *,
+    before: Callable[[Client], Awaitable[Any]] | None = None,
+) -> list[float]:
+    """Like `_timed`, but each call gets a gateway session of its own in front of
+    `servers`, so the calls before it can't change how it's decided. Opening and closing
+    the session, and `before`, aren't timed."""
+    found: list[float] = []
+    for number in range(warmup + runs):
+        async with _fresh_session(servers) as client:
+            if before is not None:
+                await before(client)
+            start = time.perf_counter()
+            await call(client)
+            took = (time.perf_counter() - start) * 1000
+        if number >= warmup:
+            found.append(took)
+    return found
+
+
+@asynccontextmanager
+async def _fresh_session(servers: Mapping[str, Any]) -> AsyncIterator[Client]:
+    """A client of a new gateway in front of `servers`, with a guard and a session of its
+    own, its tools already listed."""
+    async with Client(build_gateway(servers, _guard(servers))) as client:
+        await client.list_tools()
+        yield client
 
 
 def _guard(servers: Iterable[str], judge: JudgeService | None = None) -> Guard:

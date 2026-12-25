@@ -201,24 +201,25 @@ TrustLayer/
 1. **The quick path comes first.** Most calls are reads, and rules settle them in microseconds.
 2. **NumPy instead of Python loops.** Text features are computed in one pass, and both models are dot products.
 3. **Gemma is off the critical path.** It works in the background, and only the exit waits for it. The agent's own thinking time hides most of the delay.
-4. **Gemma requests are small:**
+4. **So is the scan of a result.** The agent gets a result as soon as it's cleaned, in a fraction of a millisecond. The detectors, fingerprints and classifier finish behind it, and a data-sending call waits for them, as the exit waits for Gemma. Any other call that comes while a result is still being checked waits the few milliseconds that takes, so every decision is the same as if each result had been checked at once.
+5. **Gemma requests are small:**
    - the verdict comes first, in about 12 tokens;
    - the fixed instructions are cached;
    - unclear chunks are batched;
    - verdicts are cached by content.
-5. **Explanations are nearly free.** Weight × value costs nothing, and Gemma's sentence is written only afterwards, only for blocks and prompts.
-6. **The log never blocks.** Decisions on data-sending calls are written immediately (about 50 µs, using SQLite in WAL mode). Everything else is batched in the background.
-7. **Everything stays warm:**
+6. **Explanations are nearly free.** Weight × value costs nothing, and Gemma's sentence is written only afterwards, only for blocks and prompts.
+7. **The log never blocks.** Decisions on data-sending calls are written immediately (about 50 µs, using SQLite in WAL mode). Everything else is batched in the background.
+8. **Everything stays warm:**
    - tools start in parallel;
    - the tool list is served from the pins;
    - connections stay open;
    - models load once.
-8. **The site loads instantly.** It's static and served from a CDN. It wakes the demo server on arrival, and runs stream live.
+9. **The site loads instantly.** It's static and served from a CDN. It wakes the demo server on arrival, and runs stream live.
 
 | Budget, checked in CI | Target |
 |---|---|
 | TrustLayer time per call, without Gemma | 95th percentile under 2 ms |
-| Scanning a 64 KB tool result | 95th percentile under 20 ms |
+| Passing a 64 KB tool result to the agent | 95th percentile under 20 ms |
 | Data-sending calls that wait on Gemma | Under 10% |
 | Approval prompts per normal task | Under 0.2 |
 | Site: first content on screen | Instant |

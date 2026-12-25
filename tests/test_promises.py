@@ -666,13 +666,14 @@ def test_p7_a_tool_list_that_cant_be_checked_shows_only_approved_copies(
         assert decision.action == (Action.BLOCK if _risky(tool) else Action.ALLOW), tool
 
 
+@pytest.mark.parametrize("step", ["result_prints", "note_result"])
 def test_p7_a_result_that_cant_be_checked_counts_as_a_strangers_text(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
     def broken(*_args: object) -> None:
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(taint, "observe_result", broken)
+    monkeypatch.setattr(taint, step, broken)  # in the scan, or once it reaches the session
     config = Config(BASE, frozenset({"rules", "taint"}))
     session = _after_reading(config, "files.read_file", "quarterly notes", path="notes/a.md")
     send = _call("mail.send_email", "c2", 2.0, to="alex@contractor.example", body="the notes")

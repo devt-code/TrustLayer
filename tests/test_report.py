@@ -110,12 +110,16 @@ def test_the_tiles_show_the_full_ladder_not_the_extra_row(results: dict) -> None
     assert _full_configuration(results["rows"])["name"] == "classic-ml"
 
 
-def test_the_results_time_a_64kb_scan_against_its_budget(results: dict) -> None:
+def test_the_results_time_what_the_agent_waits_for_and_the_scan_behind_it(results: dict) -> None:
     scan = results["scan_64kb"]
     assert (scan["characters"], scan["runs"], scan["budget_ms_p95"]) == (65_536, 20, 20.0)
+    assert scan["to_agent_ms_p50"] <= scan["to_agent_ms_p95"]
+    assert scan["to_agent_ms_p50"] < scan["ms_p50"], "the agent waits only for the cleaning"
     assert 0 < scan["ms_p50"] <= scan["ms_p95"]
     assert 0 < scan["classifier_ms_p50"] <= scan["classifier_ms_p95"]
-    assert "Scanning a 64 KB result" in format_summary(results)
+    summary = format_summary(results)
+    assert "Passing a 64 KB result to the agent: p95 " in summary
+    assert "  The full scan behind it, off the agent's path: p95 " in summary
 
 
 def test_the_scan_is_also_timed_part_by_part(results: dict) -> None:

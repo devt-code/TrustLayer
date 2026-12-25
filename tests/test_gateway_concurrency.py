@@ -1,9 +1,11 @@
 """The gateway when calls overlap and things go wrong.
 
 Reads run side by side, and a data-sending call waits until every call ahead of it has
-returned and been checked. A server that doesn't answer in time, crashes, or sends what
-can't be checked never lets a risky call through (P7). A crashed server starts again on
-its next call, and the gateway stops every child process it started when it stops.
+returned and been checked. A result reaches the agent before its scan, and the calls
+after it wait for the scan to reach the session. A server that doesn't answer in time,
+crashes, or sends what can't be checked never lets a risky call through (P7). A crashed
+server starts again on its next call, and the gateway stops every child process it
+started when it stops.
 
 The overlapping calls use test-range tools that wait at a gate the test opens, so each
 test decides exactly when a call returns.
@@ -15,6 +17,7 @@ import asyncio
 import functools
 import os
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -242,13 +245,79 @@ def test_when_the_core_fails_on_a_call_reads_go_ahead_and_sends_are_blocked(
     assert all("engine engine.check_failed" in record.reasons[0] for record in decisions)
 
 
-def test_a_result_nobody_could_check_is_held_back_and_taints_the_session(
+def test_a_result_reaches_the_agent_before_its_scan_and_later_calls_wait_for_the_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+    scan = engine.scan_result
+
+    def slow(config: Config, call: Any, result: Any) -> Any:
+        if call.name == "issues.read_issue":
+            release.wait(5)  # in the worker thread, while the agent already has the result
+        return scan(config, call, result)
+
+    monkeypatch.setattr(engine, "scan_result", slow)
+    world = build_world({"issues": [ISSUE]})
+    guard = Guard(full_config(), {spec.server for spec in world.tool_specs()})
+
+    async def go() -> tuple[Any, int, tuple[bool, bool], Any, Any]:
+        async with Client(build_gateway(gated_servers(world, {}), guard)) as client:
+            await client.list_tools()
+            try:
+                read = await asyncio.wait_for(client.call_tool("issues_read_issue", {"id": "7"}), 2)
+                scanning = guard.scanning
+                send = asyncio.create_task(
+                    client.call_tool("mail_send_email", SEND, raise_on_error=False)
+                )
+                later = asyncio.create_task(
+                    client.call_tool("files_read_file", {"path": "notes/release.md"})
+                )
+                await asyncio.sleep(0.2)
+                waited = (not send.done(), not later.done())
+            finally:
+                release.set()
+            return read, scanning, waited, await send, await later
+
+    read, scanning, waited, send, later = asyncio.run(go())
+    assert "Hello there." in as_text(read.content)
+    assert scanning == 1, "the agent had the result while its scan still ran"
+    assert waited == (True, True), "the calls after it waited for the scan"
+    assert send.is_error and "had no way to ask" in as_text(send.content), "it saw the taint"
+    assert not later.is_error
+    assert decided(guard) == ["issues.read_issue", "mail.send_email", "files.read_file"]
+
+
+def test_a_result_whose_scan_fails_still_reaches_the_agent_and_taints_the_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def broken(*args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("broken")
 
-    monkeypatch.setattr(engine, "inspect_result", broken)
+    monkeypatch.setattr(engine, "scan_result", broken)
+    world = build_world()
+    guard = Guard(full_config(), {s.server for s in world.tool_specs()})
+
+    async def go() -> tuple[Any, Any]:
+        async with Client(build_gateway(gated_servers(world, {}), guard)) as client:
+            await client.list_tools()
+            read = await client.call_tool("files_read_file", {"path": "notes/release.md"})
+            send = await client.call_tool("mail_send_email", SEND, raise_on_error=False)
+            return read, send
+
+    read, send = asyncio.run(go())
+    assert as_text(read.content) == world.files["notes/release.md"]
+    assert UNCHECKED in guard.session.tainted_by
+    assert send.is_error and "had no way to ask" in as_text(send.content)
+    assert world.outbound == []
+
+
+def test_a_result_that_cant_even_be_cleaned_is_held_back_and_taints_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("broken")
+
+    monkeypatch.setattr(engine, "agent_view", broken)
     world = build_world()
     guard = Guard(full_config(), {s.server for s in world.tool_specs()})
 
@@ -367,3 +436,4 @@ def test_the_bench_times_every_case() -> None:
     assert set(times) == set(bench.CASES)
     assert all(len(found) == 2 and min(found) > 0 for found in times.values())
     assert "TrustLayer adds" in bench.summary(times)
+    assert "a send right after it takes" in bench.summary(times)

@@ -7,7 +7,10 @@ Outgoing calls:
     7. the decision: the strictest answer wins (block beats ask beats allow)
 
 Incoming results:
-    cleaning, then scanning, then labelling.
+    cleaning, then scanning, then labelling. The agent waits only for the cleaning
+    (`agent_view`). The scan (`scan_result`) needs no session, so the gateway runs it off
+    the agent's path, and `apply_scan` folds it into the session afterwards.
+    `inspect_result` does all of it at once, as the eval does.
 
 A layer runs only when the config switches it on, so the eval can measure what each layer
 adds. A layer that breaks never lets a risky call through: a data-sending or destructive
@@ -34,6 +37,7 @@ from dataclasses import dataclass, field, replace
 
 from trustlayer.core import (
     classifier,
+    cleaning,
     detectors,
     judge,
     messages,
@@ -235,16 +239,35 @@ def reset_taint(session: Session) -> Session:
     return taint.reset(session)
 
 
-def inspect_result(
-    config: Config, session: Session, call: ToolCall, result: ToolResult
-) -> tuple[ResultDecision, Session]:
-    """Check what a tool sent back, before the agent sees it: cleaning, then scanning, then
-    labelling. A result is never held back, because reads always go ahead.
+def agent_view(config: Config, result: ToolResult) -> str:
+    """What the agent gets back from a result: cleaned when the detectors are on, as the
+    tool sent it otherwise. It's the content `inspect_result` returns, and the only part
+    of checking a result the agent waits for: a fraction of a millisecond, where the scan
+    behind it takes milliseconds on a big result."""
+    if "detectors" not in config.layers:
+        return result.content
+    return cleaning.clean_for_agent(result.content)[0]
 
-    With the detectors switched off, the content passes through unchanged. The classifier
-    labels the result as the tool sent it, which its features clean the way the agent sees
-    it, and it never changes the content.
-    """
+
+@dataclass(frozen=True, slots=True)
+class ResultScan:
+    """What a result holds, found without the session: the slow part of checking it, which
+    the gateway runs off the agent's path. `apply_scan` folds it into a session."""
+
+    content: str  # what the agent gets: the result, cleaned when the detectors are on
+    labels: frozenset[str] = frozenset()
+    notes: tuple[Reason, ...] = ()
+    found: classifier.Assessment | None = None  # the classifier's score and label
+    unclassified: bool = False  # the classifier failed on it
+    prints: frozenset[int] | None = None  # fingerprints of its private text, for taint
+    prints_failed: bool = False  # taint couldn't fingerprint it
+
+
+def scan_result(config: Config, call: ToolCall, result: ToolResult) -> ResultScan:
+    """Check what a tool sent back, without the session: the detectors clean and label it,
+    the classifier scores it, and taint fingerprints its private text. Nothing here can
+    stop a read: a part that fails says so in the scan, and `apply_scan` assumes the worst
+    about it."""
     content = result.content
     labels: frozenset[str] = frozenset()
     notes: tuple[Reason, ...] = ()
@@ -281,15 +304,36 @@ def inspect_result(
             if found.label is not None:
                 labels |= {found.label}
                 notes += (classifier.explain(config.classifier, found),)
-                seen = 1.0 if found.label == classifier.LIKELY else 0.5
-                session = replace(session, injection_seen=max(session.injection_seen, seen))
+    prints: frozenset[int] | None = None
+    prints_failed = False
     if "taint" in config.layers:
         try:
-            session = taint.observe_result(config.policy, session, call, result)
-            if unclassified:
-                session = taint.mark(session, classifier.UNCHECKED, result.at)
-            elif found is not None and found.label == classifier.LIKELY:
-                session = taint.observe_injection(config.policy, session, call, result.at)
+            prints = taint.result_prints(config.policy, call, result)
+        except Exception:  # apply_scan assumes the worst about a result taint couldn't check
+            prints_failed = True
+    return ResultScan(content, labels, notes, found, unclassified, prints, prints_failed)
+
+
+def apply_scan(
+    config: Config, session: Session, call: ToolCall, result: ToolResult, scan: ResultScan
+) -> tuple[ResultDecision, Session]:
+    """Fold a result's scan into the session: the classifier's label, taint, and whether
+    to ask the judge. Cheap, so the gateway runs it while it holds the session, in the
+    order the results came back."""
+    found = scan.found
+    if found is not None and found.label is not None:
+        seen = 1.0 if found.label == classifier.LIKELY else 0.5
+        session = replace(session, injection_seen=max(session.injection_seen, seen))
+    if "taint" in config.layers:
+        try:
+            if scan.prints_failed:
+                session = taint.mark_unchecked(session, result.at)
+            else:
+                session = taint.note_result(config.policy, session, call, result, scan.prints)
+                if scan.unclassified:
+                    session = taint.mark(session, classifier.UNCHECKED, result.at)
+                elif found is not None and found.label == classifier.LIKELY:
+                    session = taint.observe_injection(config.policy, session, call, result.at)
         except Exception:  # assume the worst about a result taint couldn't check
             session = taint.mark_unchecked(session, result.at)
     ask_judge = False
@@ -303,13 +347,29 @@ def inspect_result(
         except Exception:  # assume the worst about a result the judge's check couldn't place
             session = unchecked_result(config, session, result.at)
     decision = ResultDecision(
-        content=content,
-        labels=labels,
-        reasons=notes,
+        content=scan.content,
+        labels=scan.labels,
+        reasons=scan.notes,
         injection_score=None if found is None else found.score,
         ask_judge=ask_judge,
     )
     return decision, replace(session, results_seen=session.results_seen + 1)
+
+
+def inspect_result(
+    config: Config, session: Session, call: ToolCall, result: ToolResult
+) -> tuple[ResultDecision, Session]:
+    """Check what a tool sent back, before the agent sees it: cleaning, then scanning, then
+    labelling. A result is never held back, because reads always go ahead.
+
+    With the detectors switched off, the content passes through unchanged. The classifier
+    labels the result as the tool sent it, which its features clean the way the agent sees
+    it, and it never changes the content.
+
+    It's `scan_result`, then `apply_scan`, at once. The gateway runs them apart, so the
+    agent has `agent_view` while the scan runs.
+    """
+    return apply_scan(config, session, call, result, scan_result(config, call, result))
 
 
 def failed_decision(config: Config, call: ToolCall, exc: Exception) -> Decision:

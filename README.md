@@ -65,7 +65,7 @@ make test      # run the tests
 make eval      # run every scenario and write results/results.json
 make budgets   # check those results against the plan's latency and prompt budgets
 make site      # build the results page into _site/
-make bench     # time calls through the gateway, end to end, and the judge's waits with a stand-in model
+make bench     # time calls through the gateway, end to end, a send's wait for a big result's scan, and the judge's waits with a stand-in model
 make package   # build the package, install it into a clean environment and smoke-test it
 make demo      # run the demo service locally, on http://127.0.0.1:8000
 ```

@@ -422,8 +422,11 @@ def create_app(
     async def link_state(token: str) -> dict[str, Any]:
         """A link, and what its sandbox has seen: who called, on which protocol, how many
         calls, what tainted the session, and the calls it holds for the user. A link that
-        hasn't been used has no sandbox."""
-        linked(token)
+        hasn't been used has no sandbox. Results still being checked reach the session
+        first, so the state includes them."""
+        _, sandbox = linked(token)
+        if sandbox is not None:
+            await sandbox.guard.settle()
         return state_of(token)
 
     @app.get("/api/links/{token}/events")

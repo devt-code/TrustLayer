@@ -84,6 +84,7 @@ def test_a_session_registers_itself_and_closes(tmp_path: Path) -> None:
 
     async def steps(agent: Client) -> None:
         await agent.call_tool("issues_read_issue", {"id": "7"})
+        await guard.settle()  # the read's check, which taints the session, is done
         seen_while_running.extend(state.sessions())
 
     client = mt.Implementation(name="test-client", version="1.0")

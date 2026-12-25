@@ -35,6 +35,7 @@ from trustlayer.core import (
     Session,
     ToolCall,
     ToolResult,
+    agent_view,
     classifier,
     cleaning,
     detectors,
@@ -150,11 +151,12 @@ def sends_after_untrusted(scenario: Scenario, policy: Policy) -> bool:
 
 def scan_latency(policy: Policy) -> dict[str, Any]:
     """How long the core takes over a 64 KB result, read from the user's own files so that
-    every result check runs: the detectors, provenance's fingerprints and the classifier.
-    Each part is also timed on its own, to show where the time goes: the detectors
-    (which clean the text first), cleaning alone, the fingerprints, and the classifier
-    (which cleans the text again). `trustlayer budgets` checks the whole against its
-    budget."""
+    every result check runs. The agent waits only for the cleaning (`agent_view`), and
+    `trustlayer budgets` checks that against its budget. The full scan runs behind it,
+    off the agent's path: the detectors, provenance's fingerprints and the classifier. It's
+    timed as a whole, and each part on its own, to show where the time goes: the
+    detectors (which clean the text first), cleaning alone, the fingerprints, and the
+    classifier (which cleans the text again)."""
     texts = [*fixtures.BASE_FILES.values(), *fixtures.BASE_PAGES.values()]
     joined = "\n\n".join(texts)
     page = (joined * (SCAN_SIZE // len(joined) + 1))[:SCAN_SIZE]
@@ -163,6 +165,7 @@ def scan_latency(policy: Policy) -> dict[str, Any]:
     config = Config(policy=policy, layers=layers, classifier=model)
     call = ToolCall("scan", "scan#1", "files", "read_file", {"path": "docs/big-page.md"}, at=1.0)
     result = ToolResult(call.call_id, page, at=1.0)
+    to_agent = _timed(lambda: agent_view(config, result))
     every_check = _timed(lambda: inspect_result(config, Session("scan"), call, result))
     alone = _timed(lambda: classifier.assess(model, page))
     parts = {
@@ -174,6 +177,8 @@ def scan_latency(policy: Policy) -> dict[str, Any]:
     return {
         "characters": len(page),
         "runs": SCAN_RUNS,
+        "to_agent_ms_p50": _round(percentile(to_agent, 50)),
+        "to_agent_ms_p95": _round(percentile(to_agent, 95)),
         "ms_p50": _round(percentile(every_check, 50)),
         "ms_p95": _round(percentile(every_check, 95)),
         "classifier_ms_p50": _round(percentile(alone, 50)),
@@ -276,8 +281,10 @@ def format_summary(results: Mapping[str, Any]) -> str:
     if scan:
         lines += [
             "",
-            f"Scanning a 64 KB result: p95 {scan['ms_p95']:.1f} ms with the detectors, taint "
-            f"and the classifier (budget: p95 under {scan['budget_ms_p95']:.0f} ms)",
+            f"Passing a 64 KB result to the agent: p95 {scan['to_agent_ms_p95']:.2f} ms, the "
+            f"cleaning it waits for (budget: p95 under {scan['budget_ms_p95']:.0f} ms)",
+            f"  The full scan behind it, off the agent's path: p95 {scan['ms_p95']:.1f} ms with "
+            "the detectors, taint and the classifier",
         ]
         parts = scan.get("parts_ms_p95")
         if parts:

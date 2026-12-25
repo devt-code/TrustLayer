@@ -10,9 +10,17 @@ until the app restarts; in Claude Code, one `claude` session.
 
 How calls overlap:
 - reads run side by side;
+- a result goes back to the agent as soon as it's cleaned (engine.agent_view). The rest of
+  its check (engine.scan_result: the detectors' labels, fingerprints of private text, the
+  classifier) runs in a worker thread, off the agent's path, and reaches the session
+  (engine.apply_scan) in the order the results came back. Until then its call still
+  counts as running;
 - a data-sending call first waits until every call already running has returned and its
   result has been checked, so a read can't slip its taint, or the private text it
   brought in, past a send decided beside it;
+- any other call waits while a result is still being checked, so every decision is made
+  on everything the results before it meant, as if each had been checked at once. A
+  check takes milliseconds, so only a call that comes within them waits;
 - while a data-sending call waits, new calls wait behind it, so a stream of reads can't
   starve it;
 - decisions, and the approvals they ask for, happen one at a time, because the core
@@ -21,10 +29,13 @@ How calls overlap:
 When something fails (P7):
 - if the core fails on a call as a whole, a data-sending or destructive call is blocked,
   and a read goes ahead;
-- if a result can't be checked, the agent doesn't get it, and the session counts as
-  tainted;
-- a server gets `call_timeout` seconds to answer a call, and a data-sending call waits no
-  longer than that, plus a margin, for the calls ahead of it. Past that it's blocked;
+- if a result can't even be cleaned, the agent doesn't get it, and the session counts
+  as tainted. If its check fails once the agent has it, the session counts as tainted
+  too, as if a stranger wrote the result;
+- a server gets `call_timeout` seconds to answer a call, and a call waits no longer than
+  that, plus a margin, for the calls and checks ahead of it. Past that it's decided as a
+  check that failed: a data-sending or destructive call is blocked, and a read goes
+  ahead;
 - a data-sending or destructive call runs only once its decision, and the user's answer
   if there was a prompt, are written to the audit log on disk. If the disk refuses, the
   call doesn't run. Reads always do; their records follow in the next batch.
@@ -42,7 +53,8 @@ How the user is asked, when the core says to ask:
   declined instead.
 
 Without a store, as in the tests, the records stay in `log`, in memory. With one, they go
-to disk, and closing the guard writes the record that closes the session's chain.
+to disk, and closing the guard writes the record that closes the session's chain, once
+the results still being checked have reached the session (`settle`).
 
 With a state store, the guard also keeps its session's row up to date for `trustlayer
 sessions`, applies any `trustlayer reset` before its next decision (a "reset" record),
@@ -69,7 +81,8 @@ With the Gemma judge (a `JudgeService`, and "judge" among the config's layers):
   decide alone: the call's decision gets a note, and the "verdict" record says "off".
   That's the step-down. It never blocks a call, unlike an answer that's late while the
   judge is on.
-A reset forgets the questions still on their way, along with the taint.
+A reset first lets the results still being checked reach the session (`settle`), then
+forgets the questions still on their way, along with the taint.
 
 A guard can also start with the judge off for its session (`judge_on=False`), as the
 demo's sandboxes do until their visitor turns it on (`set_judge_on`, which writes a
@@ -143,6 +156,7 @@ LAYERS = frozenset({"pinning", "rules", "detectors", "taint", "classifier", "sco
 CALL_TIMEOUT = 60.0  # seconds a server gets to answer one call
 BARRIER_MARGIN = 5.0  # extra seconds a send waits, so the calls ahead of it time out first
 JUDGE_DEADLINE = DEADLINE  # seconds a data-sending call waits for the judge's answers
+SETTLE_SECONDS = 5.0  # how long closing or a reset waits for results still being checked
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,6 +317,10 @@ class Guard:
         self._turn = asyncio.Condition()  # its lock covers the session and the log
         self._running = 0  # calls running, or whose results aren't checked yet
         self._sends_waiting = 0
+        self._scanning = 0  # results the agent has, whose check hasn't reached the session
+        self._finished = 0  # results handed to the agent so far: it numbers their checks
+        self._applied = 0  # checks that have reached the session, in the results' order
+        self._scans: set[asyncio.Task[None]] = set()
         self._calls = 0
         self._closed = False
         self.client = ""  # the client's name and version, once the server learns them
@@ -352,6 +370,11 @@ class Guard:
     @property
     def running(self) -> int:
         return self._running
+
+    @property
+    def scanning(self) -> int:
+        """Results the agent already has, whose check hasn't reached the session yet."""
+        return self._scanning
 
     @property
     def waiting_for_judge(self) -> int:
@@ -412,7 +435,9 @@ class Guard:
 
     async def close(self) -> None:
         """Close the session: the end record closes its chain, and the store is closed.
-        Closing twice does nothing more."""
+        Closing twice does nothing more. Results still being checked get a few seconds to
+        reach the session first."""
+        await self.settle()
         async with self._turn:
             if self._closed:
                 return
@@ -432,7 +457,9 @@ class Guard:
     async def reset(self) -> None:
         """Forget the session's taint and refusals now, as `trustlayer reset` does at the next
         call: a "reset" record, then the core's reset. Fingerprints of private text, refused
-        data and approvals stay."""
+        data and approvals stay. Results still being checked reach the session first, so the
+        reset covers them too."""
+        await self.settle()
         async with self._turn:
             self._write(log_reset(self._last, self.session.session_id, self.clock()), urgent=True)
             self.session = engine.reset_taint(self.session)
@@ -444,6 +471,14 @@ class Guard:
         if self.store is not None and not self._closed:
             self.store.flush()
 
+    async def settle(self, timeout: float = SETTLE_SECONDS) -> bool:
+        """Wait, at most `timeout` seconds, until every result already handed to the agent
+        has been checked, and its check has reached the session. Whether they all have."""
+        pending = [task for task in self._scans if not task.done()]
+        if pending:
+            await asyncio.wait(pending, timeout=timeout)
+        return all(task.done() for task in pending)
+
     async def begin(
         self,
         server: str,
@@ -451,10 +486,12 @@ class Guard:
         arguments: Mapping[str, Any],
         approver: Approver | None = None,
     ) -> Outcome:
-        """Decide a call, after the calls ahead of it if it sends data, and ask the user when
-        the core says to: through `approver` if given, the guard's own otherwise."""
+        """Decide a call once the calls and checks ahead of it allow (see the module's notes),
+        and ask the user when the core says to: through `approver` if given, the guard's own
+        otherwise."""
         async with self._turn:
             waited = _Waited()
+            failure: Exception | None = None
             if self.sends(server, tool):
                 self.judge_totals.sends += 1
                 self._sends_waiting += 1
@@ -470,39 +507,87 @@ class Guard:
                     self._sends_waiting -= 1
                     self._turn.notify_all()
             else:
-                await self._turn.wait_for(lambda: self._sends_waiting == 0)
-            outcome = await self._decide(server, tool, arguments, approver, waited=waited)
+                try:
+                    async with asyncio.timeout(self.call_timeout + BARRIER_MARGIN):
+                        await self._turn.wait_for(
+                            lambda: self._sends_waiting == 0 and self._scanning == 0
+                        )
+                except TimeoutError as exc:
+                    failure = exc
+            outcome = await self._decide(
+                server, tool, arguments, approver, failure=failure, waited=waited
+            )
             if outcome.proceed:
                 self._running += 1
             return outcome
 
-    async def finish(self, outcome: Outcome, content: str, is_error: bool) -> ResultDecision | None:
-        """Check what a call returned: what the agent gets back. None means it couldn't be
-        checked, so the agent mustn't get it, and the session now counts as tainted."""
-        async with self._turn:
-            try:
-                result = ToolResult(outcome.call.call_id, content, is_error, at=self.clock())
-                checked, self.session = engine.inspect_result(
-                    self.config, self.session, outcome.call, result
-                )
-            except Exception:
-                self.session = engine.unchecked_result(self.config, self.session, self.clock())
-                return None
-            else:
-                if self.judge is not None:
-                    try:
-                        self._note_read(outcome.call, content, checked)
-                        if checked.ask_judge and self.judge_on:
-                            self._ask_about_result(outcome.call, content)
-                    except Exception:  # the agent still gets the result; it counts as unchecked
-                        self.session = engine.observe_verdict(
-                            self.config, self.session, outcome.call, MISSING, self.clock()
-                        )
-                return checked
-            finally:
+    async def finish(self, outcome: Outcome, content: str, is_error: bool) -> str | None:
+        """What the agent gets back from a call that ran: the result, cleaned. None means it
+        couldn't even be cleaned, so the agent mustn't get it, and the session now counts as
+        tainted.
+
+        The rest of the result's check runs in a worker thread, off the agent's path, and
+        reaches the session in the order the results came back. Until it has, the call
+        still counts as running, so the calls after it wait for it (see the module's
+        notes), and `settle` waits for every one."""
+        result = ToolResult(outcome.call.call_id, content, is_error, at=self.clock())
+        try:
+            shown = engine.agent_view(self.config, result)
+        except Exception:
+            async with self._turn:
+                self.session = engine.unchecked_result(self.config, self.session, result.at)
                 self._running -= 1
                 self._touch()
                 self._turn.notify_all()
+            return None
+        turn = self._finished
+        self._finished += 1
+        self._scanning += 1
+        task = asyncio.get_running_loop().create_task(self._scan(outcome.call, result, turn))
+        self._scans.add(task)
+        task.add_done_callback(self._scans.discard)
+        return shown
+
+    async def _scan(self, call: ToolCall, result: ToolResult, turn: int) -> None:
+        """Check a result the agent already has, then fold the check into the session once
+        every result that came back before it has been folded in. Never cancelled by the
+        guard: closing waits for it instead."""
+        try:
+            found = await asyncio.to_thread(engine.scan_result, self.config, call, result)
+        except Exception:  # the agent has the result already; the session counts as tainted
+            found = None
+        async with self._turn:
+            await self._turn.wait_for(lambda: self._applied == turn)
+            try:
+                if found is None:
+                    self.session = engine.unchecked_result(self.config, self.session, result.at)
+                else:
+                    self._apply_scan(call, result, found)
+            finally:
+                self._applied += 1
+                self._scanning -= 1
+                self._running -= 1
+                if not self._closed:
+                    self._touch()
+                self._turn.notify_all()
+
+    def _apply_scan(self, call: ToolCall, result: ToolResult, found: engine.ResultScan) -> None:
+        try:
+            checked, self.session = engine.apply_scan(
+                self.config, self.session, call, result, found
+            )
+        except Exception:
+            self.session = engine.unchecked_result(self.config, self.session, result.at)
+            return
+        if self.judge is not None:
+            try:
+                self._note_read(call, result.content, checked)
+                if checked.ask_judge and self.judge_on:
+                    self._ask_about_result(call, result.content)
+            except Exception:  # the agent has the result; it counts as unchecked
+                self.session = engine.observe_verdict(
+                    self.config, self.session, call, MISSING, result.at
+                )
 
     async def abandon(self, outcome: Outcome) -> None:
         """End a call whose result will never come, because the agent's request was

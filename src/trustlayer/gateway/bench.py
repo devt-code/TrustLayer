@@ -9,9 +9,15 @@ runs servers. Each way, it times:
 
 - a small read straight to the server, without TrustLayer: what MCP itself costs;
 - the same read through the gateway: what TrustLayer adds to it;
-- a 64 KB result through the gateway: the size PLAN.md budgets the scan for, 20 ms at
-  p95. The page is built the way the eval builds its own, from the test range's files and
-  web pages, so every check of a result runs on it.
+- a 64 KB result through the gateway: the size PLAN.md budgets for, 20 ms at p95. The
+  page is built the way the eval builds its own, from the test range's files and web
+  pages, so every check of a result runs on it. The agent gets it once it's cleaned, and
+  its scan runs behind it;
+- in memory, a send right after that 64 KB read, which waits for the read's scan to reach
+  the session before it's decided.
+
+Between timed calls the gateway finishes checking the last result, as it would while an
+agent writes its next call, so each call is timed on its own.
 
 Then the Gemma judge, with a stand-in model that takes JUDGE_LATENCY seconds to answer (no
 network, no key). Each run is a fresh session: the agent reads a workspace file the
@@ -90,6 +96,7 @@ CASES = (
     ("memory", "small read, straight to the server"),
     ("memory", "small read, through TrustLayer"),
     ("memory", "64 KB result, through TrustLayer"),
+    ("memory", "send right after it, behind its scan"),
     ("stdio", "small read, straight to the server"),
     ("stdio", "small read, through TrustLayer"),
     ("stdio", "64 KB result, through TrustLayer"),
@@ -113,11 +120,24 @@ async def measure(runs: int = 50, warmup: int = 5) -> dict[tuple[str, str], list
     async with Client(range_servers(world)["files"]) as client:
         times[CASES[0]] = await _timed(lambda: client.call_tool("read_file", small), runs, warmup)
     servers = range_servers(world)
-    async with Client(build_gateway(servers, _guard(servers))) as client:
+    guard = _guard(servers)
+    async with Client(build_gateway(servers, guard)) as client:
         await client.list_tools()
         call = client.call_tool
-        times[CASES[1]] = await _timed(lambda: call("files_read_file", small), runs, warmup)
-        times[CASES[2]] = await _timed(lambda: call("files_read_file", big), runs, warmup)
+        settle = guard.settle
+        times[CASES[1]] = await _timed(
+            lambda: call("files_read_file", small), runs, warmup, after=settle
+        )
+        times[CASES[2]] = await _timed(
+            lambda: call("files_read_file", big), runs, warmup, after=settle
+        )
+        times[CASES[3]] = await _timed(
+            lambda: call("mail_send_email", SEND),
+            runs,
+            warmup,
+            before=lambda: call("files_read_file", big),
+            after=settle,
+        )
 
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "fixtures.json"
@@ -127,17 +147,23 @@ async def measure(runs: int = 50, warmup: int = 5) -> dict[tuple[str, str], list
         direct = upstream_client(spec)
         try:
             async with direct:
-                times[CASES[3]] = await _timed(
+                times[CASES[4]] = await _timed(
                     lambda: direct.call_tool("read_file", small), runs, warmup
                 )
         finally:
             await direct.close()  # the transport keeps the child alive until it's closed
-        gateway = build_gateway({"files": upstream_client(spec)}, _guard(["files"]))
+        guard = _guard(["files"])
+        gateway = build_gateway({"files": upstream_client(spec)}, guard)
         async with Client(gateway) as client:
             await client.list_tools()
             call = client.call_tool
-            times[CASES[4]] = await _timed(lambda: call("files_read_file", small), runs, warmup)
-            times[CASES[5]] = await _timed(lambda: call("files_read_file", big), runs, warmup)
+            settle = guard.settle
+            times[CASES[5]] = await _timed(
+                lambda: call("files_read_file", small), runs, warmup, after=settle
+            )
+            times[CASES[6]] = await _timed(
+                lambda: call("files_read_file", big), runs, warmup, after=settle
+            )
     return times
 
 
@@ -268,19 +294,37 @@ def summary(times: dict[tuple[str, str], list[float]]) -> str:
             if case[0] == transport:
                 p50, p95 = percentile(times[case], 50), percentile(times[case], 95)
                 lines.append(f"  {case[1]:<36} p50 {p50:7.1f} ms   p95 {p95:7.1f} ms")
-    added = percentile(times[CASES[4]], 50) - percentile(times[CASES[3]], 50)
+    added = percentile(times[CASES[5]], 50) - percentile(times[CASES[4]], 50)
     lines.append(f"Through a child process, TrustLayer adds {added:.1f} ms to a small read at p50.")
+    big, send = percentile(times[CASES[2]], 50), percentile(times[CASES[3]], 50)
+    lines.append(
+        f"In memory, a 64 KB result reaches the agent in {big:.1f} ms at p50. Its scan runs "
+        f"behind it, and a send right after it takes {send:.1f} ms, waiting for the scan."
+    )
     return "\n".join(lines)
 
 
-async def _timed(call: Callable[[], Awaitable[Any]], runs: int, warmup: int) -> list[float]:
-    for _ in range(warmup):
-        await call()
+async def _timed(
+    call: Callable[[], Awaitable[Any]],
+    runs: int,
+    warmup: int,
+    *,
+    before: Callable[[], Awaitable[Any]] | None = None,
+    after: Callable[[], Awaitable[Any]] | None = None,
+) -> list[float]:
+    """Milliseconds for each of `runs` calls, after `warmup` untimed ones. `before` runs
+    ahead of every call and `after` once it's back, neither of them timed."""
     found: list[float] = []
-    for _ in range(runs):
+    for number in range(warmup + runs):
+        if before is not None:
+            await before()
         start = time.perf_counter()
         await call()
-        found.append((time.perf_counter() - start) * 1000)
+        took = (time.perf_counter() - start) * 1000
+        if after is not None:
+            await after()
+        if number >= warmup:
+            found.append(took)
     return found
 
 

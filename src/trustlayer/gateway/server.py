@@ -137,10 +137,10 @@ class GuardMiddleware(Middleware):
         except BaseException:  # the agent's request was cancelled: no result will come
             await self.guard.abandon(outcome)
             raise
-        checked = await self.guard.finish(outcome, content, is_error)
-        if checked is None:
+        shown = await self.guard.finish(outcome, content, is_error)
+        if shown is None:
             raise ToolError(messages.withheld(outcome.call))
-        return ToolResult(content=checked.content, is_error=is_error)
+        return ToolResult(content=shown, is_error=is_error)
 
     def _approver(self, ctx: Context | None) -> Approver:
         """Asks the user through the client's own prompt, if it has one. On the 2026-07-28

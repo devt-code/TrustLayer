@@ -167,13 +167,33 @@ def _session_rules(
 def observe_result(policy: Policy, session: Session, call: ToolCall, result: ToolResult) -> Session:
     """Remember what a result means for the session: a stranger's text taints it, and
     private text gets fingerprinted."""
+    return note_result(policy, session, call, result, result_prints(policy, call, result))
+
+
+def result_prints(policy: Policy, call: ToolCall, result: ToolResult) -> frozenset[int] | None:
+    """The fingerprints `observe_result` keeps of a result: its private text's, or None for
+    a result it doesn't fingerprint. That's the slow part, and it needs no session, so the
+    gateway finds them off the agent's path and hands them to `note_result`."""
+    if reads_untrusted(policy, call):
+        return None
+    if "reads_private" in policy.kinds_of(call.name) and not result.is_error:
+        return fingerprints(result.content)
+    return None
+
+
+def note_result(
+    policy: Policy,
+    session: Session,
+    call: ToolCall,
+    result: ToolResult,
+    prints: frozenset[int] | None,
+) -> Session:
+    """`observe_result`, with the result's fingerprints already found by `result_prints`."""
     if reads_untrusted(policy, call):
         return _taint(session, describe(call), result.at)
-    if "reads_private" in policy.kinds_of(call.name) and not result.is_error:
-        found = fingerprints(result.content)
-        if found:
-            texts = (*session.private_texts, PrivateText(describe(call), found))
-            return replace(session, private_texts=texts[-MAX_PRIVATE_TEXTS:])
+    if prints:
+        texts = (*session.private_texts, PrivateText(describe(call), prints))
+        return replace(session, private_texts=texts[-MAX_PRIVATE_TEXTS:])
     return session
 
 

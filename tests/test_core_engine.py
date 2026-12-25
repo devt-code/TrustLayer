@@ -1,5 +1,7 @@
 """The engine: layers switch on one at a time, the strictest answer wins, a broken result
-check never stops a read, and the session passed in never changes.
+check never stops a read, and the session passed in never changes. A result checked in
+two parts, as the gateway checks it (the agent's text first, the scan behind it), ends
+exactly as one checked at once.
 
 How a broken check fails closed on a call is promise P7, in tests/test_promises.py.
 
@@ -20,14 +22,18 @@ from trustlayer.core import (
     Session,
     ToolCall,
     ToolResult,
+    agent_view,
+    apply_scan,
     detectors,
     engine,
     inspect_call,
     inspect_result,
+    scan_result,
     strictest,
     taint,
 )
 from trustlayer.core.cleaning import clean_for_agent
+from trustlayer.models import load_injection
 from trustlayer.policies import load_policy
 from trustlayer.testrange import POLICY_FILE
 from trustlayer.testrange.world import TOOL_NAMES
@@ -35,6 +41,11 @@ from trustlayer.testrange.world import TOOL_NAMES
 EMPTY = Config()
 RULES = Config(policy=load_policy(POLICY_FILE), layers=frozenset({"rules"}))
 DETECTORS = Config(policy=RULES.policy, layers=frozenset({"rules", "detectors"}))
+SCANNED = Config(
+    policy=RULES.policy,
+    layers=frozenset({"rules", "detectors", "taint", "classifier"}),
+    classifier=load_injection(),
+)
 SESSION = Session(session_id="s1")
 
 names = st.text(alphabet="abcdefghijklmnopqrstuvwxyz_", min_size=1, max_size=20)
@@ -88,11 +99,31 @@ def test_a_broken_result_scan_still_passes_the_result_on(monkeypatch: pytest.Mon
     assert decision.labels == {"unscanned"}
 
 
-def test_a_result_taint_cant_check_taints_the_session(monkeypatch: pytest.MonkeyPatch) -> None:
+@given(
+    content=st.text(max_size=600),
+    tool=st.sampled_from(sorted(TOOL_NAMES)),
+    is_error=st.booleans(),
+)
+def test_a_result_checked_in_two_parts_ends_as_one_checked_at_once(
+    content: str, tool: str, is_error: bool
+) -> None:
+    read = call(tool, path="notes/a.md", id="7")
+    result = ToolResult("c1", content, is_error, at=1.0)
+    for config in (EMPTY, DETECTORS, SCANNED):
+        at_once = inspect_result(config, SESSION, read, result)
+        apart = apply_scan(config, SESSION, read, result, scan_result(config, read, result))
+        assert apart == at_once
+        assert agent_view(config, result) == at_once[0].content, "the agent's text is the same"
+
+
+@pytest.mark.parametrize("step", ["result_prints", "note_result"])
+def test_a_result_taint_cant_check_taints_the_session(
+    monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
     def broken(*_args: object) -> None:
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(taint, "observe_result", broken)
+    monkeypatch.setattr(taint, step, broken)  # finding the fingerprints, or keeping them
     config = Config(policy=RULES.policy, layers=frozenset({"taint"}))
     result = ToolResult("c1", "file contents")
     _, session = inspect_result(config, SESSION, call("files.read_file", path="a.md"), result)

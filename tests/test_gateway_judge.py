@@ -115,6 +115,7 @@ def test_a_read_never_waits_for_the_judge() -> None:
             read = await asyncio.wait_for(agent.call_tool("files_read_file", {"path": FILE}), 2)
             other = agent.call_tool("files_read_file", {"path": "notes/release.md"})
             other = await asyncio.wait_for(other, 2)
+            await guard.settle()  # the reads' checks, which put the question, are done
             waiting = guard.waiting_for_judge
             assert model.gate is not None
             model.gate.set()
@@ -626,6 +627,7 @@ def test_turning_the_judge_off_forgets_the_questions_on_their_way() -> None:
         async with Client(build_gateway(range_servers(world), guard)) as agent:
             await agent.list_tools()
             await agent.call_tool("files_read_file", {"path": FILE})
+            await guard.settle()  # the read's check, which puts the question, is done
             assert guard.waiting_for_judge == 1
             assert await guard.set_judge_on(False, "Off for the test.")
             assert guard.waiting_for_judge == 0

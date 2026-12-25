@@ -3,7 +3,8 @@
 Four of the plan's eight budgets come out of the eval itself:
 - TrustLayer's time per call without Gemma: the 95th percentile of the slowest gateway
   row that doesn't ask Gemma;
-- scanning a 64 KB result: the eval times it on the user's own files;
+- passing a 64 KB result to the agent: the eval times the cleaning the agent waits
+  for, on the user's own files, and reports the full scan that runs behind it;
 - the share of data-sending calls that wait on Gemma: the + Gemma row's, once its
   recorded answers let it run;
 - approval prompts per normal task: the full ladder's row, the one the site's tiles show.
@@ -51,7 +52,14 @@ BUDGETS: tuple[Budget, ...] = (
         2.0,
         "ms",
     ),
-    Budget("scan", "Scanning a 64 KB tool result", "95th percentile under 20 ms", EVAL, 20.0, "ms"),
+    Budget(
+        "scan",
+        "Passing a 64 KB tool result to the agent",
+        "95th percentile under 20 ms",
+        EVAL,
+        20.0,
+        "ms",
+    ),
     Budget("gemma", "Data-sending calls that wait on Gemma", "Under 10%", EVAL, 0.10, "share"),
     Budget("prompts", "Approval prompts per normal task", "Under 0.2", EVAL, 0.2, "prompts"),
     Budget("site", "Site: first content on screen", "Instant", DESIGN),
@@ -149,7 +157,14 @@ def _scan(budget: Budget, results: Mapping[str, Any]) -> Check:
     scan = results.get("scan_64kb")
     if not scan:
         return Check(budget, NOT_MEASURED, detail="the eval didn't time it")
-    return _against(budget, scan["ms_p95"], _ms(scan["ms_p95"]))
+    full = scan["ms_p95"]
+    if "to_agent_ms_p95" not in scan:  # from before results reached the agent ahead of their scan
+        return _against(
+            budget, full, f"{_ms(full)}, the whole scan, which the agent then waited for"
+        )
+    to_agent = scan["to_agent_ms_p95"]
+    behind = f"{_ms(to_agent)}, then the full scan behind it, off the agent's path: {_ms(full)}"
+    return _against(budget, to_agent, behind)
 
 
 def _gemma(budget: Budget, results: Mapping[str, Any]) -> Check:

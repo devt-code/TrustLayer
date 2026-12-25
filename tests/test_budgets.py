@@ -64,7 +64,7 @@ def results(**changes: Any) -> dict[str, Any]:
             row("flow-control", "Flow control only", core=150.8, prompts=0.5, ladder=False),
         ],
         "skipped_rows": [{"name": "gemma", "label": "+ Gemma", "why": NO_RECORDINGS}],
-        "scan_64kb": {"ms_p95": 12.5},
+        "scan_64kb": {"to_agent_ms_p95": 0.12, "ms_p95": 12.5},
     }
     found.update(changes)
     return found
@@ -83,7 +83,10 @@ def test_each_budget_the_eval_measures_is_checked_against_its_results() -> None:
     core = checks["core"]
     assert (core.status, core.value) == (budgets.MET, 0.5609)
     assert core.measured == "0.56 ms in the slowest row, + Classic ML"
-    assert (checks["scan"].status, checks["scan"].measured) == (budgets.MET, "12.5 ms")
+    assert (checks["scan"].status, checks["scan"].measured) == (
+        budgets.MET,
+        "0.12 ms, then the full scan behind it, off the agent's path: 12.5 ms",
+    )
     prompts = checks["prompts"]
     assert prompts.status == budgets.MET
     assert prompts.measured == "0.15 in the full ladder's row, + Classic ML", "not the extra row"
@@ -103,10 +106,10 @@ def test_each_budget_the_eval_measures_is_checked_against_its_results() -> None:
 
 
 def test_a_budget_over_its_target_says_by_how_much() -> None:
-    slow = results(scan_64kb={"ms_p95": 47.6})
+    slow = results(scan_64kb={"to_agent_ms_p95": 21.5, "ms_p95": 47.6})
     slow["rows"][2]["summary"].update(prompts_per_normal_task=0.5938, core_us_p95=2_000.0)
     checks = by_name(slow)
-    assert (checks["scan"].status, checks["scan"].detail) == (budgets.OVER, "over by 27.6 ms")
+    assert (checks["scan"].status, checks["scan"].detail) == (budgets.OVER, "over by 1.50 ms")
     assert (checks["prompts"].status, checks["prompts"].detail) == (budgets.OVER, "over by 0.39")
     assert checks["core"].status == budgets.OVER, "the plan says under: the limit itself is over"
     assert [check.budget.name for check in budgets.over(budgets.check(slow))] == [
@@ -114,6 +117,12 @@ def test_a_budget_over_its_target_says_by_how_much() -> None:
         "scan",
         "prompts",
     ]
+
+
+def test_an_older_results_file_is_checked_on_the_whole_scan_the_agent_waited_for() -> None:
+    scan = by_name(results(scan_64kb={"ms_p95": 47.6}))["scan"]
+    assert (scan.status, scan.detail) == (budgets.OVER, "over by 27.6 ms")
+    assert scan.measured == "47.6 ms, the whole scan, which the agent then waited for"
 
 
 def test_gemma_s_waits_count_once_its_row_has_run() -> None:
@@ -142,11 +151,15 @@ def test_the_command_reports_and_fails_only_when_told_to(
     out = capsys.readouterr().out
     assert out.startswith("Budgets, from docs/PLAN.md (section 8):\n")
     assert (
-        "  over         Scanning a 64 KB tool result; target: 95th percentile under 20 ms\n" in out
+        "  over         Passing a 64 KB tool result to the agent; target: 95th percentile "
+        "under 20 ms\n" in out
     )
-    assert "\n               47.6 ms, over by 27.6 ms\n" in out
+    assert (
+        "\n               47.6 ms, the whole scan, which the agent then waited for, "
+        "over by 27.6 ms\n" in out
+    )
     assert out.rstrip().endswith(
-        "1 over: Scanning a 64 KB tool result. Reporting only: --enforce fails on them."
+        "1 over: Passing a 64 KB tool result to the agent. Reporting only: --enforce fails on them."
     )
     assert main(["budgets", "--results", str(path), "--enforce"]) == 1
     assert "Reporting only" not in capsys.readouterr().out

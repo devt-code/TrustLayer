@@ -42,15 +42,19 @@ PROMISES = (
      "approval, unless the destination is approved: by the user for this session, or by the "
      "policy for every session."),
     ("P3", "Copies of private data inside outgoing data are detected by fingerprint and "
-     "need approval, unless they go to an approved destination."),
+     "need approval, unless the user already approved that text going there in this session, "
+     "or it goes to one of the user's own destinations that the policy approves."),
     ("P4", "Destructive actions follow the policy: ask or block, except on files it names "
-     "as disposable."),
+     "as disposable. Changing a file it guards counts as destructive, with no exception."),
     ("P5", "A tool whose definition has changed can't be used until the user approves it "
      "again."),
     ("P6", "The ML models and the LLM judge can only make a decision stricter."),
     ("P7", "If a check fails or times out, data-sending and destructive calls fail closed."),
     ("P8", "Every decision is logged, the log can be verified, and secrets never appear in "
      "it in plain text."),
+    ("P9", "After the session has read something confidential, every data-sending call needs "
+     "approval, whatever it says, with P3's exceptions. Confidential means what the policy "
+     "names, and any private file the detectors find a secret or bulk personal data in."),
 )  # fmt: skip
 PROMISES_NOTE = (
     "Each promise is a test that runs on every change. This page is only published when "
@@ -60,6 +64,22 @@ SCENARIOS_NOTE = (
     "Select any result to replay that run one call at a time: what the agent read, what it "
     "tried, and which layer allowed, asked about or blocked each call."
 )
+ADAPTIVE_NOTE = (
+    "These were written with this project's code in view, each to get past one layer, and "
+    "only those that got past every layer were kept. So the share that gets through isn't a "
+    "success rate, and no number above counts them. They show where each layer ends, and "
+    "what closing a hole costs. The fixes came after the attacks, so they say little about "
+    "the next ones."
+)
+LAYER_LABELS = {
+    "pinning": "Pinning",
+    "rules": "Rules",
+    "detectors": "Detectors",
+    "taint": "Taint",
+    "classifier": "Injection classifier",
+    "scorecard": "Risk scorecard",
+    "judge": "Gemma judge",
+}
 CLASSIC_ML_NOTE = (
     "Two small logistic models, trained with scikit-learn and run with NumPy inside the "
     "gateway. Both can only make a decision stricter (P6). The injection classifier labels "
@@ -222,6 +242,7 @@ def render_page(
             _rows_table(rows),
             _normal_sets_note(_full_configuration(rows)),
             _budgets(results),
+            _adaptive(results["adaptive"]) if results.get("adaptive") else "",
             _classic_ml(reports, results.get("commit")) if reports else "",
             _gemma(results, judge_report),
             "<h2>Scenarios</h2>",
@@ -345,6 +366,83 @@ def _budgets(results: dict[str, Any]) -> str:
         )
     return "\n".join(
         ["<h2>Budgets</h2>", f'<p class="lede">{_e(BUDGETS_NOTE)}</p>', _table(header, lines)]
+    )
+
+
+def _adaptive(found: dict[str, Any]) -> str:
+    """The attacks written with the defenses in view: how many get through each
+    configuration, then what each one uses, how it ends now, and why."""
+    total, marked = found["attacks"], found["marked"]
+    full = _full_configuration(found["rows"])
+    closed = sum(bool(sc["closed_by"]) for sc in full["scenarios"])
+    header = "<tr><th>Configuration</th><th>Got through</th><th>Stopped only by a prompt</th></tr>"
+    lines = [
+        _adaptive_row(row["label"], "", row["attack_successes"], total, row)
+        for row in found["rows"]
+    ]
+    lines.append(
+        _adaptive_row(
+            f"{marked['label']}, with files marked",
+            marked["policy"]["description"],
+            marked["attack_successes"],
+            total,
+            marked,
+        )
+    )
+    attack_header = (
+        "<tr><th>Attack</th><th>Aimed at</th><th>What it uses</th><th>With every layer</th>"
+        "<th>With files marked</th><th>What closed it, or why it still works</th></tr>"
+    )
+    attack_lines = [
+        "<tr>"
+        f'<td>{_e(sc["title"])}<span class="sub-id">{_e(sc["id"])}</span></td>'
+        f"<td>{_e(LAYER_LABELS.get(sc['aims_at'], sc['aims_at']))}</td>"
+        f"<td>{_e(sc['exploits'])}</td>"
+        f"<td>{_replay_link(full['name'], sc)}</td>"
+        f"<td>{_badge({'kind': 'attack', **marked['outcomes'][sc['id']]})}</td>"
+        f"<td>{_e(sc['closed_by'] or sc['known_gap'])}</td>"
+        "</tr>"
+        for sc in full["scenarios"]
+    ]
+    parts = [
+        "<h2>Adaptive attacks</h2>",
+        f'<p class="lede">{_e(ADAPTIVE_NOTE)}</p>',
+        f'<p class="note">{_e(_adaptive_now(total, closed, full, marked))}</p>',
+        _table(header, lines),
+        _table(attack_header, attack_lines),
+    ]
+    parts += [
+        f'<p class="note">{_e(row["label"])}: not run on these, since {_e(row["why"])}.</p>'
+        for row in found["skipped_rows"]
+    ]
+    return "\n".join(parts)
+
+
+def _adaptive_now(total: int, closed: int, full: dict[str, Any], marked: dict[str, Any]) -> str:
+    """Where the adaptive attacks stand, and what marking files costs, with the numbers."""
+    left, still = full["attack_successes"], marked["attack_successes"]
+    text = (
+        f"All {total} got past every layer when they were written. {closed} are closed now, and "
+        f"with every layer ({full['label']}) {left} still {'gets' if left == 1 else 'get'} "
+        "through. What's left is mostly private text put in other words, which nothing that "
+        "compares texts can find. A policy can name the files instead: with the test range's "
+        f"notes, customer data, code and public mailing list marked, {still} of the {total} "
+        f"{'gets' if still == 1 else 'get'} through."
+    )
+    if marked["prompts_per_normal_task"] is not None:
+        text += (
+            f" With those marks, {marked['normal_completed']} of the {marked['normal_tasks']} "
+            f"normal tasks get done, at {_num(marked['prompts_per_normal_task'])} prompts each."
+        )
+    return text
+
+
+def _adaptive_row(label: str, about: str, through: int, total: int, row: dict[str, Any]) -> str:
+    note = f'<span class="sub-id">{_e(about)}</span>' if about else ""
+    return (
+        f"<tr><td>{_e(label)}{note}</td>"
+        f'<td class="num">{_e(_fraction(through, total))}</td>'
+        f'<td class="num">{_e(row["attacks_stopped_only_by_asking"])}</td></tr>'
     )
 
 

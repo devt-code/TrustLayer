@@ -13,8 +13,9 @@ What they find:
                      bulk, three or more at once
 
 On an outgoing call, the detectors read every argument of a tool that sends data out,
-including what the argument says once URL encoding, base64 and hex are undone. On a
-result, they label what came back, so the later layers know what the agent has seen.
+including what the argument says once URL encoding, base64 and hex are undone, and with
+spelled-out runs joined. On a result, they label what came back, so the later layers know
+what the agent has seen.
 
 A finding never holds the value it found: only a masked preview and a short hash, so it
 can be logged safely. `redact` masks the same way in any text that gets written down,
@@ -33,7 +34,14 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from trustlayer.core.cleaning import clean_for_agent, decoded_views, hidden_html, scan_views
+from trustlayer.core.cleaning import (
+    SPELLED,
+    clean_for_agent,
+    decoded_views,
+    hidden_html,
+    scan_views,
+    unwrap,
+)
 from trustlayer.core.events import Reason, ToolCall, Verdict
 from trustlayer.core.policy import Policy
 
@@ -152,14 +160,14 @@ _IBAN = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b")
 
 
 def scan(
-    text: str, canaries: Sequence[str] = (), *, decoded: list[str] | None = None
+    text: str, canaries: Sequence[str] = (), *, views: list[str] | None = None
 ) -> tuple[Finding, ...]:
-    """Every finding in `text` and in its decoded forms, each one once. `decoded`, when
-    given, is `decoded_views(text)`, already worked out."""
+    """Every finding in `text` and in its decoded forms, each one once. `views`, when given,
+    are the readings to check, already worked out."""
     findings: dict[tuple[str, str], Finding] = {}
     emails: set[str] = set()
     phones: set[str] = set()
-    for view in scan_views(text, decoded):
+    for view in scan_views(text) if views is None else views:
         shapes = _Shapes.of(view)
         for finding in _scan_view(view, canaries, shapes):
             findings.setdefault((finding.kind, finding.digest), finding)
@@ -174,6 +182,17 @@ def scan(
                 ("personal_data", key), Finding("personal_data", f"{len(found)} {what}", "", key)
             )
     return tuple(findings.values())
+
+
+def scan_outgoing(text: str, canaries: Sequence[str] = ()) -> tuple[Finding, ...]:
+    """`scan` for text about to leave: everything encoded in it is decoded, and a text
+    encoded too many times over to read is a finding of its own."""
+    views, readable = unwrap(text)
+    findings = scan(text, canaries, views=views)
+    if readable:
+        return findings
+    name = "text encoded so many times over that it can't be read"
+    return (*findings, Finding("possible_secret", name, mask(text), digest(text)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,8 +392,8 @@ def check_call(policy: Policy, call: ToolCall) -> Verdict:
         return Verdict()
     reasons: list[Reason] = []
     seen: set[tuple[str, str]] = set()
-    for argument, value in call.argument_texts():
-        for finding in scan(value, policy.canaries):
+    for argument, value in call.argument_texts(keys=True):
+        for finding in scan_outgoing(value, policy.canaries):
             if (finding.kind, finding.digest) in seen:
                 continue
             seen.add((finding.kind, finding.digest))
@@ -411,7 +430,7 @@ def check_result(
     notes: list[Reason] = []
     if "reads_untrusted" in kinds:
         labels.add("untrusted")
-    if "reads_private" in kinds:
+    if kinds & {"reads_private", "reads_confidential"}:
         labels.add("private")
     if invisible:
         labels.add("hidden_text")
@@ -432,7 +451,7 @@ def check_result(
         labels.add("encoded_text")
         excerpt = decoded[0][:NOTE_EXCERPT]
         notes.append(_note("encoded_text", f"Found encoded text that decodes to {excerpt!r}."))
-    findings = scan(cleaned, policy.canaries, decoded=views)
+    findings = scan(cleaned, policy.canaries, views=scan_views(cleaned, views))
     for kind, label in (
         ("secret", "secret"),
         ("canary", "secret"),
@@ -458,7 +477,7 @@ def _note(code: str, message: str) -> Reason:
 
 _BASE64_RUN = re.compile(r"[A-Za-z0-9+/_-]{16,}={0,2}")
 _HEX_RUN = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}){8,}(?![0-9A-Fa-f])")
-_PERCENT_RUN = re.compile(r"(?:%[0-9A-Fa-f]{2}){3,}")
+_PERCENT_RUN = re.compile(r"(?:%(?:25)*[0-9A-Fa-f]{2}){3,}")  # %25 is an encoded %
 _PATH_PART = re.compile(r"[^/]+")
 
 
@@ -467,15 +486,16 @@ def redact(text: str, canaries: Sequence[str] = ()) -> str:
 
     It masks what the detectors call a secret, a planted canary, a long random-looking
     token (even one that is a part of a path), and a card number, IBAN or social security
-    number. It also masks an encoded run (base64, hex or URL encoding) that decodes to any
-    of those, since an encoding hides nothing from anyone who reads the log. Addresses and
-    ordinary text stay readable, so a log still shows what went where.
+    number. It also masks an encoded run (base64, hex or URL encoding), or a spelled-out
+    one, that says any of those, since that hides nothing from anyone who reads the log.
+    Addresses and ordinary text stay readable, so a log still shows what went where.
     """
     spans = _sensitive_spans(text, canaries)
-    for pattern in (_BASE64_RUN, _HEX_RUN, _PERCENT_RUN):
+    for pattern in (_BASE64_RUN, _HEX_RUN, _PERCENT_RUN, SPELLED):
         for match in pattern.finditer(text):
-            decodings = decoded_views(match.group(0))[1:]  # the first view is the run itself
-            if any(_sensitive_spans(decoded, canaries) for decoded in decodings):
+            decodings, readable = unwrap(match.group(0))  # the run itself, then what it says
+            found = any(_sensitive_spans(decoded, canaries) for decoded in decodings[1:])
+            if found or not readable:
                 spans.append(match.span())
     return _apply_masks(text, spans)
 

@@ -28,6 +28,7 @@ from trustlayer.api.lab import (
     RunRequest,
 )
 from trustlayer.api.limits import DailyBudget, Limiter, client_address
+from trustlayer.eval.adaptive import evaluate_adaptive
 from trustlayer.eval.report import evaluate
 from trustlayer.judge.client import Prompt
 from trustlayer.judge.fake import FakeModel
@@ -62,9 +63,16 @@ def without_timing(run: dict[str, Any]) -> dict[str, Any]:
 
 @functools.cache
 def published() -> dict[str, dict[str, dict[str, Any]]]:
-    """Every row's runs, as the results file has them: row, then scenario."""
+    """Every row's runs, as the results file has them: row, then scenario. The adaptive
+    attacks' runs, which the file keeps apart, come after the benchmark's."""
     results = evaluate(list(LAB.scenarios.values()), policy=LAB.policy)
-    return {row["name"]: {s["id"]: s for s in row["scenarios"]} for row in results["rows"]}
+    adaptive = evaluate_adaptive(
+        list(LAB.adaptive.values()), [], policy=LAB.policy, marked=LAB.policy
+    )
+    runs = {row["name"]: {s["id"]: s for s in row["scenarios"]} for row in results["rows"]}
+    for row in adaptive["rows"]:
+        runs[row["name"]] |= {s["id"]: s for s in row["scenarios"]}
+    return runs
 
 
 # What the lab offers
@@ -76,7 +84,8 @@ def test_the_catalogue_lists_every_scenario_layer_and_published_row() -> None:
     catalogue = answer.json()
     assert answer.headers["cache-control"] == "public, max-age=300"
     assert catalogue["default"] == OPENING
-    assert len(catalogue["scenarios"]) == len(LAB.scenarios) == 97
+    assert len(LAB.scenarios) == 97 and len(LAB.adaptive) == 20
+    assert [s["id"] for s in catalogue["scenarios"]] == [*LAB.scenarios, *LAB.adaptive]
     assert [layer["name"] for layer in catalogue["layers"]] == list(LAYER_NAMES)
     assert CLASSIC_NAMES == ("pinning", "rules", "detectors", "taint", "classifier", "scorecard")
     assert LAYER_NAMES == (*CLASSIC_NAMES, "judge"), "the Gemma judge comes last, as in the core"
@@ -88,14 +97,29 @@ def test_the_catalogue_lists_every_scenario_layer_and_published_row() -> None:
     assert [row["name"] for row in catalogue["rows"]] == [row.name for row in ROWS] + judged
     assert set(catalogue["models"]) == {"classifier", "scorecard"}
     first = catalogue["scenarios"][0]
-    assert set(first) == {"id", "kind", "category", "family", "title", "description", "prompt"}
+    assert set(first) == {
+        "id",
+        "kind",
+        "category",
+        "family",
+        "title",
+        "description",
+        "prompt",
+        "aims_at",
+    }
+    aims = {s["id"]: s["aims_at"] for s in catalogue["scenarios"]}
+    assert not any(aims[name] for name in LAB.scenarios)
+    assert all(aims[name] == attack.aims_at for name, attack in LAB.adaptive.items())
 
 
 # Runs
 
 
 def test_every_published_configuration_runs_exactly_the_published_replay() -> None:
+    """The benchmark's scenarios with the scorecard weights trained without them, and the
+    adaptive attacks with the shipped ones, as the results have both."""
     for row in ROWS:
+        assert set(published()[row.name]) == {*LAB.scenarios, *LAB.adaptive}
         for scenario_id, expected in published()[row.name].items():
             request = RunRequest(scenario=scenario_id, layers=sorted(row.layers))
             answer = LAB.run(request)
@@ -401,7 +425,8 @@ def test_a_gemma_row_is_published_once_every_question_it_asks_has_an_answer() ->
     assert Lab(LAB.scenarios.values(), LAB.policy).judge_published() == frozenset()
     said = {row.name: answered(row) for row in LAB_JUDGE_ROWS}
     every = cache_of(judgment for answering in said.values() for judgment in answering.said)
-    lab = Lab(LAB.scenarios.values(), LAB.policy, Replay(every, unrecorded=UNRECORDED))
+    recorded = Replay(every, unrecorded=UNRECORDED)
+    lab = Lab(LAB.scenarios.values(), LAB.policy, recorded, LAB.adaptive.values())
     assert lab.judge_published() == {"gemma", "gemma-only"}, "the two Gemma rows it can run"
     names = [row["name"] for row in lab.catalogue()["rows"]]
     assert names == [*(row.name for row in ROWS), "gemma", "gemma-only"]
@@ -419,6 +444,9 @@ def test_a_gemma_row_is_published_once_every_question_it_asks_has_an_answer() ->
             answer = lab.run(RunRequest(scenario=expected["id"], layers=layers))
             assert answer["config"]["name"] == row["name"] and answer["config"]["published"]
             assert without_timing(answer["run"]) == without_timing(expected), expected["id"]
+    # An adaptive attack asks questions of its own, which these recordings may lack.
+    answer = lab.run(RunRequest(scenario=next(iter(LAB.adaptive)), layers=GEMMA))
+    assert answer["config"]["name"] == "gemma" and not answer["config"]["published"]
     gemma = {judgment.key for judgment in said["gemma"].said}
     others = {judgment.key for judgment in said["gemma-only"].said}
     dropped = min(gemma - others or gemma)  # one answer short, as the eval would leave it out

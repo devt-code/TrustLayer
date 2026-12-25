@@ -50,8 +50,10 @@ that started after that. Then it checks what every visitor relies on:
 10. with `--published` (the results file the site publishes), runs under the last row of
    the published ladder are the published replays, call for call: the opening attack, and
    the normal task that needs the most prompts. Once Gemma's answers are recorded, that
-   row is + Gemma, whose runs replay those answers and ask Gemma nothing. It first waits,
-   for up to 10 minutes, until the published file comes from the commit the service runs.
+   row is + Gemma, whose runs replay those answers and ask Gemma nothing. So is the first
+   adaptive attack that still gets through: the results list those apart, and the lab runs
+   them with the shipped weights. It first waits, for up to 10 minutes, until the
+   published file comes from the commit the service runs.
    A service that reports no commit, like a local run, has no published replay, so the
    check is skipped.
 
@@ -709,33 +711,58 @@ def check_published(
     if full is None or OPENING not in runs or not normal:
         raise SmokeFailure(f"the published results have no full configuration with {OPENING}")
     busiest = max(normal, key=lambda run: (run.get("asks", 0), run["id"]))
-    for scenario, said in (
-        (
-            OPENING,
-            f"a live run of {OPENING} with every layer is the published replay, call for call",
-        ),
-        (
-            busiest["id"],
-            f"so is {busiest['id']}, the normal task with the most prompts ({busiest.get('asks', 0)})",
-        ),
-    ):
-        answer = report.time(
-            "a run with every layer",
-            fetch(
-                f"{base}/api/lab/run",
-                method="POST",
-                body={"scenario": scenario, "layers": full["layers"]},
-            ),
+    _compare_run(
+        base,
+        full,
+        runs[OPENING],
+        f"a live run of {OPENING} with every layer is the published replay, call for call",
+        report,
+    )
+    _compare_run(
+        base,
+        full,
+        busiest,
+        f"so is {busiest['id']}, the normal task with the most prompts ({busiest.get('asks', 0)})",
+        report,
+    )
+    # The adaptive attacks are published apart, under every row that needs no recordings.
+    adaptive = results.get("adaptive") or {}
+    named = (adaptive.get("marked") or {}).get("row")
+    row = next((row for row in rows if row["name"] == named), None)
+    apart = next((row for row in adaptive.get("rows", []) if row["name"] == named), None)
+    still_works = next(
+        (run for run in (apart or {}).get("scenarios", []) if run["succeeded"]), None
+    )
+    if row is not None and still_works is not None:
+        _compare_run(
+            base,
+            row,
+            still_works,
+            f"and so is {still_works['id']}, an adaptive attack that still gets through",
+            report,
         )
-        if answer.status != 200:
-            raise SmokeFailure(f"the lab answered {answer.status} for {scenario}")
-        live = answer.json()
-        if live["config"]["name"] != full["name"] or live["config"]["published"] is not True:
-            raise SmokeFailure(f"{scenario} didn't run as the published {full['name']} row")
-        difference = first_difference(without_timing(live["run"]), without_timing(runs[scenario]))
-        check(
-            difference is None, said if difference is None else f"{scenario}: {difference}", report
-        )
+
+
+def _compare_run(
+    base: str, row: Mapping[str, object], published: Mapping[str, object], said: str, report: Report
+) -> None:
+    """One scenario, run live with a published row's layers, against that row's replay."""
+    scenario = published["id"]
+    answer = report.time(
+        "a run with every layer",
+        fetch(
+            f"{base}/api/lab/run",
+            method="POST",
+            body={"scenario": scenario, "layers": row["layers"]},
+        ),
+    )
+    if answer.status != 200:
+        raise SmokeFailure(f"the lab answered {answer.status} for {scenario}")
+    live = answer.json()
+    if live["config"]["name"] != row["name"] or live["config"]["published"] is not True:
+        raise SmokeFailure(f"{scenario} didn't run as the published {row['name']} row")
+    difference = first_difference(without_timing(live["run"]), without_timing(published))
+    check(difference is None, said if difference is None else f"{scenario}: {difference}", report)
 
 
 def _published_results(url: str, commit: str, wait: float) -> dict:

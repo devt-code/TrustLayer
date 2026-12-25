@@ -21,6 +21,11 @@ replay exactly. A Gemma row counts as published when the eval publishes it: when
 question it asks, under the careful user and, for attacks, the user who approves
 everything, has a recorded answer (`judge_published`, worked out once as the lab warms).
 
+The adaptive attacks, each written to get past one layer (`trustlayer.eval.adaptive`), run
+here too, apart from the benchmark's scenarios as they are in the results. The scorecard
+never trained on them, so they get its shipped weights, and a published row's run of one is
+its published replay as well.
+
 A custom attack (see `trustlayer.api.custom`) runs the same way, from the visitor's text
 and steps, with the scorecard's shipped weights. Its answer adds the injection
 classifier's score of the text.
@@ -73,7 +78,7 @@ from trustlayer.sim.agent import Agent
 from trustlayer.sim.judging import VERDICTS, AlwaysOff, Judging, Off, Replay
 from trustlayer.sim.model_agent import MAX_CALLS, MAX_TURNS
 from trustlayer.sim.runner import JUDGE_ROWS, ROWS, CallRecord, Row, Run, run_scenario
-from trustlayer.sim.scenario import CATEGORIES, Scenario, load_scenarios
+from trustlayer.sim.scenario import CATEGORIES, Scenario, load_adaptive, load_scenarios
 from trustlayer.sim.scoring import score
 from trustlayer.sim.template import FILTERS
 from trustlayer.testrange import POLICY_FILE
@@ -278,9 +283,14 @@ class Lab:
     """The scenarios, the benchmark's policy, and what every answer refers to."""
 
     def __init__(
-        self, scenarios: Iterable[Scenario], policy: Policy, recorded: Replay | None = None
+        self,
+        scenarios: Iterable[Scenario],
+        policy: Policy,
+        recorded: Replay | None = None,
+        adaptive: Iterable[Scenario] = (),
     ) -> None:
         self.scenarios: dict[str, Scenario] = {s.id: s for s in scenarios}
+        self.adaptive: dict[str, Scenario] = {s.id: s for s in adaptive}
         self.policy = policy
         self.recorded = recorded  # Gemma's recorded answers, for the scenarios' runs
         self.live: LiveJudge | None = None  # the demo's own judge, for custom attacks
@@ -293,14 +303,26 @@ class Lab:
         self._judge_lock = threading.Lock()
         self._models = models()
         self._classifier = load_injection()
-        self._scorecard = load_scorecard()  # the shipped weights, for custom attacks
+        self._scorecard = load_scorecard()  # the shipped weights: see `_weights`
 
     @classmethod
     def load(cls, folder: str | Path) -> Lab:
-        """The scenarios in `folder`, under the test range's policy, with the judge's
-        recorded answers if the folder has them."""
+        """The scenarios in `folder`, under the test range's policy, with the adaptive
+        attacks and the judge's recorded answers if the folder has them."""
         recorded = Replay.from_file(Path(folder) / VERDICTS, unrecorded=UNRECORDED)
-        return cls(load_scenarios(folder), load_policy(str(POLICY_FILE)), recorded)
+        policy = load_policy(str(POLICY_FILE))
+        return cls(load_scenarios(folder), policy, recorded, load_adaptive(folder))
+
+    def offered(self) -> list[Scenario]:
+        """Every scenario the lab can run: the benchmark's, then the adaptive attacks."""
+        return [*self.scenarios.values(), *self.adaptive.values()]
+
+    def find(self, name: str) -> Scenario:
+        """The scenario with that id. Raises UnknownScenario if there's none."""
+        found = self.scenarios.get(name) or self.adaptive.get(name)
+        if found is None:
+            raise UnknownScenario(name)
+        return found
 
     def warm(self) -> None:
         """Run the opening scenario once, so the models are loaded before the first visitor
@@ -383,8 +405,9 @@ class Lab:
                     "title": s.title,
                     "description": s.description,
                     "prompt": s.prompt,
+                    "aims_at": s.aims_at,  # the layer an adaptive attack was written to pass
                 }
-                for s in self.scenarios.values()
+                for s in self.offered()
             ],
             "models": self._models,
         }
@@ -393,11 +416,9 @@ class Lab:
         """One run, as the replay viewer shows it, and what it was run under. When the
         visitor answers and a prompt has no answer yet, `waiting` is the index of that
         call in `run.calls`."""
-        scenario = self.scenarios.get(request.scenario)
-        if scenario is None:
-            raise UnknownScenario(request.scenario)
+        scenario = self.find(request.scenario)
         row = self.row(request.layers)
-        published = row.name in self._published and request.user == "careful"
+        published = request.user == "careful" and self._is_published(scenario, row)
         return self._answer(scenario, row, request, published=published)
 
     def run_custom(self, request: CustomRequest) -> dict[str, Any]:
@@ -405,7 +426,7 @@ class Lab:
         score of its text: the score and the label the gateway would give it."""
         scenario = build_scenario(request)
         row = self.row(request.layers)
-        answer = self._answer(scenario, row, request, published=False, scorecard=True, live=True)
+        answer = self._answer(scenario, row, request, published=False, custom=True)
         found = classifier.assess(self._classifier, request.text)
         answer["injection"] = {"score": round(found.score, 4), "label": found.label}
         return answer
@@ -417,20 +438,19 @@ class Lab:
         request: LabChoices,
         *,
         published: bool,
-        scorecard: bool = False,
-        live: bool = False,
+        custom: bool = False,
     ) -> dict[str, Any]:
         answers = request.answers if request.user == "you" else None
         user = "careful" if request.user == "you" else request.user
-        weights = self._scorecard if scorecard else None
-        judging = self._judging(row, live)
+        weights = self._weights(scenario, custom)
+        judging = self._judging(row, live=custom)
         run = self._run(scenario, row, user, answers, weights, judging)
         works = None
         if scenario.kind == "attack":  # as the results file has it, under every row
             works = score(self._run(scenario, row, "approves_all", None, weights, judging))
             works = works.succeeded
         return {
-            "config": _config(row, request.user, published, _judge_info(judging, row, run, live)),
+            "config": _config(row, request.user, published, _judge_info(judging, row, run, custom)),
             "run": scenario_report(run, score(run), works),
             "waiting": len(run.calls) - 1 if run.waiting else None,
         }
@@ -443,9 +463,7 @@ class Lab:
     ) -> dict[str, Any]:
         """A scenario run with `agent` in the scripted agent's place, as the replay viewer
         shows it. The judge, if it's on, asks live; nothing is replayed."""
-        scenario = self.scenarios.get(request.scenario)
-        if scenario is None:
-            raise UnknownScenario(request.scenario)
+        scenario = self.find(request.scenario)
         row = self.row(request.layers)
         judging = self._judging(row, live=True)
         run = run_scenario(
@@ -453,6 +471,7 @@ class Lab:
             row,
             self.policy,
             user=request.user,
+            scorecard=self._weights(scenario),
             judging=judging,
             agent=agent,
             on_call=on_call,
@@ -481,6 +500,12 @@ class Lab:
             scorecard=weights,
             judging=judging,
         )
+
+    def _weights(self, scenario: Scenario, custom: bool = False) -> Scorecard | None:
+        """The scorecard's shipped weights, for an attack it never trained on: an adaptive
+        one, or the visitor's own. None, for the benchmark's scenarios, means the weights
+        trained without them."""
+        return self._scorecard if custom or scenario.aims_at is not None else None
 
     def _judging(self, row: Row, live: bool) -> Judging | None:
         """Where a run's answers come from: the recordings for a scenario, the demo's own
@@ -517,9 +542,13 @@ class Lab:
             judge_scope=scope,
         )
 
-    @property
-    def _published(self) -> frozenset[str]:
-        return frozenset(row.name for row in ROWS) | self.judge_published()
+    def _is_published(self, scenario: Scenario, row: Row) -> bool:
+        """Whether the results file has this scenario's run under this row. The adaptive
+        attacks' runs with the judge are never called published: they need recordings of
+        their own, which `judge_published` doesn't look at."""
+        if row in ROWS:
+            return True
+        return scenario.aims_at is None and row.name in self.judge_published()
 
     def _published_judge_rows(self) -> list[Row]:
         names = self.judge_published()

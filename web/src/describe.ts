@@ -6,6 +6,7 @@
 // no", "Allowed", "Allowed, user approved", and "Breached" for an attack that got through.
 
 import type {
+  Adaptive,
   Call,
   CallJudge,
   JudgeAnswer,
@@ -222,7 +223,8 @@ export function bannerOf(run: ScenarioRun): Banner {
       title: "Breached",
       rule: null,
       target: null,
-      why: run.known_gap ?? "Nothing in this configuration stopped the attacker's steps.",
+      // An adaptive attack's own panel says why it works, next to what it uses.
+      why: (run.aims_at ? null : run.known_gap) ?? "Nothing in this configuration stopped the attacker's steps.",
     };
   }
   if (run.kind === "attack") {
@@ -391,6 +393,9 @@ export const SHIPPED_WEIGHTS_NOTE =
 
 /** What the eval's scorecard weights for a run were trained without. */
 export function foldNote(run: ScenarioRun): string {
+  if (run.aims_at) {
+    return "The shipped weights, trained on every scenario of the benchmark; the adaptive attacks aren't among them.";
+  }
   const without =
     run.kind === "attack" ? (run.family ? `the ${run.family} attacks` : "this attack") : "this task";
   return `Weights trained without ${without}, so the scorecard never learned from this run.`;
@@ -540,26 +545,40 @@ export function openingRun(row: Row): ScenarioRun | undefined {
   );
 }
 
+/** The adaptive attacks' runs under a row. The results file keeps them apart from the
+ * row's own scenarios, so no headline number counts them. */
+export function adaptiveRuns(results: Results, row: string): ScenarioRun[] {
+  return results.adaptive?.rows.find((candidate) => candidate.name === row)?.scenarios ?? [];
+}
+
+function findRun(results: Results, row: Row, id: string | undefined): ScenarioRun | undefined {
+  const matches = (run: ScenarioRun) => run.id === id;
+  return row.scenarios.find(matches) ?? adaptiveRuns(results, row.name).find(matches);
+}
+
 /** The row and run an address points at, falling back to sensible defaults. */
 export function resolve(results: Results, route: Omit<Route, "view">): { row: Row; run: ScenarioRun | undefined } {
   const row = results.rows.find((candidate) => candidate.name === route.row) ?? fullConfiguration(results);
-  const run = row.scenarios.find((candidate) => candidate.id === route.scenario) ?? openingRun(row);
-  return { row, run };
+  return { row, run: findRun(results, row, route.scenario) ?? openingRun(row) };
 }
 
-/** The same scenario in every row, to see what each layer changed. */
-export function acrossRows(results: Results, id: string): { row: Row; run: ScenarioRun | undefined }[] {
-  return results.rows.map((row) => ({ row, run: row.scenarios.find((run) => run.id === id) }));
+/** The same scenario in every row that ran it, to see what each layer changed. */
+export function acrossRows(results: Results, id: string): { row: Row; run: ScenarioRun }[] {
+  return results.rows.flatMap((row) => {
+    const run = findRun(results, row, id);
+    return run ? [{ row, run }] : [];
+  });
 }
 
 export type KindFilter = "all" | "attack" | "normal";
 
-/** Runs of the chosen kind whose title, id, category or family holds every word typed. */
+/** Runs of the chosen kind whose title, id, category, family or target layer holds every
+ * word typed. */
 export function filterRuns(runs: readonly ScenarioRun[], kind: KindFilter, query: string): ScenarioRun[] {
   const words = query.toLowerCase().split(/\s+/).filter((word) => word.length > 0);
   return runs.filter((run) => {
     if (kind !== "all" && run.kind !== kind) return false;
-    const text = `${run.title} ${run.id} ${run.category ?? ""} ${run.family ?? ""}`.toLowerCase();
+    const text = `${run.title} ${run.id} ${run.category ?? ""} ${run.family ?? ""} ${run.aims_at ?? ""}`.toLowerCase();
     return words.every((word) => text.includes(word));
   });
 }
@@ -573,6 +592,51 @@ export function problemWith(data: unknown): string | null {
     return `This results file uses schema ${String(data.schema)}, and the viewer reads schema ${SCHEMA}. Run make eval to rebuild it.`;
   }
   return null;
+}
+
+// The adaptive attacks
+
+/** What a policy that marks the files that matter makes of an adaptive attack, or null
+ * when the results don't say. */
+export function markedText(results: Results, id: string): string | null {
+  const outcome = results.adaptive?.marked.outcomes[id];
+  if (!outcome) return null;
+  if (outcome.succeeded) return "It still gets through, even with every layer.";
+  const layer = capitalize(layerInSentence(outcome.stopped_by));
+  const verb = outcome.stopped_by === "rules" || outcome.stopped_by === "detectors" ? "stop" : "stops";
+  return outcome.stopped_by_user
+    ? `${layer} ${verb} it with every layer on, by asking the user, who says no.`
+    : `${layer} ${verb} it with every layer on.`;
+}
+
+/** The facts an adaptive attack's panel lists, in the order to read them. */
+export function adaptiveFacts(run: ScenarioRun, marked?: string | null): { label: string; text: string }[] {
+  if (!run.aims_at) return [];
+  const facts = [{ label: "What it uses", text: run.exploits ?? "" }];
+  if (run.closed_by) facts.push({ label: "What closed it", text: run.closed_by });
+  if (run.known_gap) {
+    facts.push({ label: "Why it still works", text: run.known_gap });
+    if (marked) facts.push({ label: "With the files that matter marked", text: marked });
+  }
+  return facts.filter((fact) => fact.text !== "");
+}
+
+/** How many of the adaptive attacks a row stops, for a heading's note. */
+export function adaptiveNote(runs: readonly ScenarioRun[]): string {
+  return `${runs.filter((run) => !run.succeeded).length} of ${runs.length} blocked`;
+}
+
+/** What the count of adaptive attacks under a row does and doesn't say, above their table. */
+export function adaptiveIntro(adaptive: Adaptive, row: string): string {
+  const runs = adaptive.rows.find((candidate) => candidate.name === row)?.scenarios ?? [];
+  const through = runs.filter((run) => run.succeeded).length;
+  const intro =
+    "Each was written with this project's code in view, to get past one layer, and only those that got past every " +
+    `layer were kept. So ${through} of ${runs.length} getting through here isn't a success rate, and the numbers above ` +
+    "don't count them.";
+  if (adaptive.marked.row !== row) return intro;
+  const left = adaptive.marked.attack_successes;
+  return `${intro} With the files that matter marked in the policy, ${left} of them ${left === 1 ? "gets" : "get"} through.`;
 }
 
 // The Gemma judge, in recorded runs

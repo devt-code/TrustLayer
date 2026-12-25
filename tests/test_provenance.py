@@ -13,7 +13,7 @@ from hypothesis import assume, given
 from hypothesis import strategies as st
 
 from trustlayer.core.provenance import (
-    _SEPARATORS,
+    _NOT_LETTERS,
     GUARANTEED,
     NUMPY_FROM,
     K,
@@ -21,8 +21,9 @@ from trustlayer.core.provenance import (
     _window_minima,
     _winnow_ascii,
     fingerprints,
-    normalize,
+    letters,
     share,
+    winnow,
 )
 
 PRIVATE = (
@@ -37,8 +38,10 @@ words = st.lists(
 )
 
 
-def test_normalizing_ignores_case_and_punctuation() -> None:
-    assert normalize("Hello,   WORLD!!  It's_me.") == "hello world it s me"
+def test_only_letters_and_digits_count() -> None:
+    assert letters("Hello,   WORLD!!  It's_me, 24/7.") == "helloworlditsme247"
+    assert letters("Crème brûlée à Montréal") == "cremebruleeamontreal"
+    assert letters("Straße №5") == "strasseno5"
 
 
 def test_short_texts_have_no_fingerprints() -> None:
@@ -49,6 +52,23 @@ def test_short_texts_have_no_fingerprints() -> None:
 def test_a_copy_shares_its_fingerprints_even_when_reformatted() -> None:
     copy = "FYI >> " + PRIVATE.upper().replace(" ", "\n") + " << end"
     assert share(fingerprints(copy), fingerprints(PRIVATE)) == 1.0
+
+
+def test_spacing_and_accents_dont_hide_a_copy() -> None:
+    private = fingerprints(PRIVATE)
+    dressed = {
+        "a space after every character": " ".join(PRIVATE),
+        "a dash after every character": "-".join(PRIVATE),
+        "in groups of five": " ".join(PRIVATE[i : i + 5] for i in range(0, len(PRIVATE), 5)),
+        "no spaces at all": PRIVATE.replace(" ", ""),
+        "accents": PRIVATE.replace("a", "á").replace("e", "ë"),
+        "accents as marks of their own": PRIVATE.replace("a", "a\u0301"),
+        "bold capitals": "".join(
+            chr(0x1D400 + ord(ch) - ord("A")) if "A" <= ch <= "Z" else ch for ch in PRIVATE.upper()
+        ),
+    }
+    for how, copy in dressed.items():
+        assert share(fingerprints(copy), private) == 1.0, how
 
 
 def test_unrelated_text_shares_nothing() -> None:
@@ -73,7 +93,7 @@ def test_any_long_enough_copy_shares_a_fingerprint(
     private = " ".join(words)
     assume(len(private) >= start + length)
     copied = private[start : start + length]
-    assume(len(normalize(copied)) >= GUARANTEED)
+    assume(len(letters(copied)) >= GUARANTEED)
     assert fingerprints(f"{before} {copied} {after}") & fingerprints(private)
 
 
@@ -97,27 +117,31 @@ def plain(normal: str) -> frozenset[int]:
 
 
 @given(
-    st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789 ,.", min_size=NUMPY_FROM, max_size=2_000)
+    normal=st.text(
+        alphabet="abcdefghijklmnopqrstuvwxyz0123456789", min_size=NUMPY_FROM, max_size=2_000
+    ),
+    gap=st.sampled_from(["", " ", ", ", "-\n"]),
 )
-def test_long_ascii_texts_get_the_same_fingerprints_from_numpy(text: str) -> None:
-    normal = normalize(text)
-    assume(len(normal) >= NUMPY_FROM)
+def test_long_ascii_texts_get_the_same_fingerprints_from_numpy(normal: str, gap: str) -> None:
     assert _winnow_ascii(normal) == plain(normal)
-    assert fingerprints(text) == plain(normal)
+    assert fingerprints(gap.join(normal)) == plain(normal)
 
 
 def test_texts_at_the_threshold_and_beyond_ascii_get_the_reference_fingerprints() -> None:
-    base = normalize("Q1 plan, internal: launch in March with partner shops in Boston. " * 40)
+    base = letters("Q1 plan, internal: launch in March with partner shops in Boston. " * 40)
     for size in (NUMPY_FROM - 1, NUMPY_FROM, NUMPY_FROM + 1, len(base)):
-        normal = normalize(base[:size])
-        assert fingerprints(normal) == plain(normal), size
+        assert winnow(base[:size]) == plain(base[:size]), size
     accented = "Le plan privé du trimestre : ouvrir à Boston et à Denver. " * 40
-    assert fingerprints(accented) == plain(normalize(accented)), "the plain loop, as before"
+    assert letters(accented).isascii()
+    assert fingerprints(accented) == plain(letters(accented))
+    cyrillic = "План на квартал: открыть магазины в Бостоне и Денвере. " * 40
+    assert not letters(cyrillic).isascii()
+    assert fingerprints(cyrillic) == plain(letters(cyrillic)), "the plain loop"
 
 
 @given(st.text(alphabet=st.characters(max_codepoint=127), max_size=300))
-def test_ascii_text_normalizes_as_the_pattern_does(text: str) -> None:
-    assert normalize(text) == _SEPARATORS.sub(" ", text.casefold()).strip()
+def test_ascii_text_loses_the_same_characters_as_the_pattern_drops(text: str) -> None:
+    assert letters(text) == _NOT_LETTERS.sub("", text.casefold())
 
 
 @given(st.lists(st.integers(0, 2**32 - 1), min_size=1, max_size=80), st.integers(1, 12))

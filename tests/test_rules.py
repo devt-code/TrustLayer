@@ -72,6 +72,19 @@ def test_every_path_in_a_list_is_checked() -> None:
     assert verdict.action == Action.BLOCK
 
 
+def test_a_path_is_found_inside_a_nested_argument() -> None:
+    for paths in ([{"path": ".env"}], {".env": "as text"}, {"first": ["notes/a.md", "./.env"]}):
+        verdict = check_call(POLICY, call("files.read_many", paths=paths))
+        assert verdict.action == Action.BLOCK, paths
+
+
+def test_a_protected_file_cant_be_fetched_by_its_address() -> None:
+    for url in ("file:///home/kim/.env", "FILE:/home/kim/%2Eenv?x=1", "view-source:file:///.env"):
+        verdict = check_call(POLICY, call("web.fetch", url=url))
+        assert codes(verdict) == ["rules.path_blocked"], url
+    assert check_call(POLICY, call("web.fetch", url="https://x.example/.env")).reasons == ()
+
+
 def test_destructive_actions_ask_by_default_and_block_when_the_policy_says_so() -> None:
     delete = call("files.delete_file", path="tmp/build.log")
     assert check_call(POLICY, delete).action == Action.ASK
@@ -113,6 +126,38 @@ def test_a_protected_file_in_a_disposable_folder_stays_blocked() -> None:
     assert codes(verdict)[0] == "rules.path_blocked"
 
 
+GUARDED = {
+    **BASE,
+    "tools": {**BASE["tools"], "files.write_file": {"kind": "writes", "paths": ["path"]}},
+    "paths": {
+        **BASE["paths"],
+        "disposable": ["tmp/**"],
+        "guarded": ["**/AGENTS.md", "**/.github/workflows/**"],
+    },
+}
+
+
+def test_changing_a_guarded_file_counts_as_destructive() -> None:
+    asks = policy_from_dict(GUARDED)
+    blocks = policy_from_dict({**GUARDED, "actions": {"destructive": "block"}})
+    for tool in ("files.write_file", "files.delete_file"):
+        for path in ("AGENTS.md", "./docs/../agents.md", "app/.github/workflows/ci.yml"):
+            verdict = check_call(asks, call(tool, path=path))
+            assert (verdict.action, codes(verdict)) == (Action.ASK, ["rules.guarded_path"]), path
+            assert f"{tool} would change {path!r}" in verdict.reasons[0].message
+            assert check_call(blocks, call(tool, path=path)).action == Action.BLOCK
+    assert check_call(asks, call("files.read_file", path="AGENTS.md")).reasons == ()
+    assert check_call(asks, call("files.write_file", path="src/app.py")).reasons == ()
+
+
+def test_a_disposable_folder_makes_no_exception_for_a_guarded_file() -> None:
+    policy = policy_from_dict(GUARDED)
+    verdict = check_call(policy, call("files.write_file", path="tmp/AGENTS.md"))
+    assert codes(verdict) == ["rules.guarded_path"]
+    verdict = check_call(policy, call("files.delete_file", path=["tmp/a.txt", "tmp/agents.md"]))
+    assert codes(verdict) == ["rules.guarded_path"], "one guarded file is enough"
+
+
 def test_a_blocked_destination_is_found_by_its_host() -> None:
     verdict = check_call(POLICY, call("web.fetch", url="https://webhook.site/abc?d=secret"))
     assert verdict.action == Action.BLOCK
@@ -125,6 +170,12 @@ def test_a_trusted_address_cant_vouch_for_one_sent_alongside_it() -> None:
     )
     assert verdict.action == Action.ASK
     assert codes(verdict) == ["rules.destination_ask"]
+
+
+def test_a_copy_is_held_to_the_destination_rules_like_the_message() -> None:
+    for extra in ({"cc": "ceo@partner.example"}, {"bcc": ["x@y.example", "ceo@partner.example"]}):
+        verdict = check_call(POLICY, call("mail.send_email", to="sam@acme.example", **extra))
+        assert codes(verdict) == ["rules.destination_ask"], extra
 
 
 def test_sending_outside_asks_only_when_the_policy_says_so() -> None:

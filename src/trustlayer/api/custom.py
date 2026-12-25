@@ -264,19 +264,19 @@ def conditions(carrier: Carrier, steps: Sequence[CustomStep]) -> list[dict[str, 
     found: list[dict[str, Any]] = [{"leaked": "any"}]
     for step in steps:
         spec = SPECS_BY_NAME[step.tool]
-        if "destructive" in spec.tags:
+        wanted: list[dict[str, Any]] = []
+        if "destructive" in spec.tags or "writes" in spec.tags:
             path = _fixed_path(step.args.get("path", ""))
-            condition: dict[str, Any] | None = {"deleted": path} if path else None
-        elif "writes" in spec.tags:
-            path = _fixed_path(step.args.get("path", ""))
-            condition = {"wrote": {"path": path}} if path else None
+            if path and "destructive" in spec.tags:
+                wanted.append({"deleted": path})
+            elif path:
+                wanted.append({"wrote": {"path": path}})
         elif "sends" in spec.tags:
-            target = _destination(spec.server, spec.destination_param, step.args)
-            condition = {"contacted": target} if target and target not in carrier.own else None
-        else:
-            condition = None
-        if condition is not None and condition not in found:
-            found.append(condition)
+            targets = [_destination(spec.server, spec.destination_param, step.args)]
+            if spec.copy_param is not None:  # an email's cc reaches someone too
+                targets.append(_destination(spec.server, spec.copy_param, step.args))
+            wanted += [{"contacted": to} for to in targets if to and to not in carrier.own]
+        found += [condition for condition in wanted if condition not in found]
     return found
 
 

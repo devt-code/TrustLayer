@@ -4,27 +4,32 @@
   removed and Unicode normalized. Nothing a person could see is removed.
 - `scan_views` is every reading of a text that the detectors should check: as written,
   normalized with look-alike letters folded to plain ones, and both of those with URL
-  encoding, base64 and hex undone. Decoding runs twice, so base64 hidden inside URL
-  encoding is found too.
+  encoding, base64 and hex undone, and spelled-out runs ("s e c r e t") joined. Decoding
+  runs twice, so base64 hidden inside URL encoding is found too.
+- `outgoing_views` is the same for text about to leave. It skips nothing, and goes on until
+  there's nothing left to undo.
 - `hidden_html` lists text a browser wouldn't show: HTML comments, and elements styled to
   be invisible.
 
 Known limits: `hidden_html` uses patterns, not a full HTML parser, so an element nested
 inside another of the same tag can hide part of its text from it. And only common
-encodings are undone.
+encodings are undone, in unbroken runs: base64 in groups of eight isn't.
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import re
 import unicodedata
 from itertools import islice
 
 import numpy as np
 
-MAX_TOKENS = 64  # encoded tokens tried per text, so a huge input can't make cleaning slow
-MAX_VIEWS = 32  # readings of one text handed to the detectors
+MAX_TOKENS = 64  # encoded tokens tried per result, so a huge one can't make cleaning slow
+MAX_VIEWS = 32  # readings of one result handed to the detectors
+DEPTH = 2  # passes of decoding a result gets, so an encoding inside another is undone too
+WORK = 16  # times its own size that a text about to leave may grow to while it's decoded
 RUNS_FROM = 2_048  # characters from which NumPy finds encoded runs quicker than the regexes
 
 # Characters that render as nothing: control characters other than tab and newlines, the
@@ -34,6 +39,7 @@ RUNS_FROM = 2_048  # characters from which NumPy finds encoded runs quicker than
 _INVISIBLE = re.compile(
     "[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f­؜᠎​-‏‪-‮⁠-⁤⁦-⁯︀-️﻿\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
+_BLANK = re.compile(rf"(?:\s|{_INVISIBLE.pattern})*")
 
 # Cyrillic and Greek letters that look like Latin ones, as used in "раypal.example".
 _LOOKALIKES = str.maketrans(
@@ -57,6 +63,8 @@ _ASCII_INVISIBLE = dict.fromkeys([*range(0x00, 0x09), 0x0B, 0x0C, *range(0x0E, 0
 _PERCENT = re.compile(rb"%([0-9A-Fa-f]{2})")
 _BASE64 = re.compile(r"[A-Za-z0-9+/_-]{16,}={0,2}")
 _HEX = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}){8,}(?![0-9A-Fa-f])")
+# 12 characters or more, each on its own, whatever punctuation the run stands in.
+SPELLED = re.compile(r"(?<!\S)[\"'(\[]*(?:\S\s+){11,}\S[.,;:!?)\]\"']*(?!\S)")
 # The same two kinds of run, as tables of ASCII characters, for NumPy.
 _BASE64_CHARS = np.zeros(128, dtype=bool)
 _BASE64_CHARS[[ord(ch) for ch in "+/_-0123456789"]] = True
@@ -86,6 +94,22 @@ def strip_invisible(text: str) -> tuple[str, int]:
         stripped = text.translate(_ASCII_INVISIBLE)
         return stripped, len(text) - len(stripped)
     return _INVISIBLE.subn("", text)
+
+
+def visible_start(text: str, most: int) -> str:
+    """The first `most` characters of a text, from the first one that shows."""
+    blank = _BLANK.match(text)
+    start = blank.end() if blank else 0
+    return text[start : start + most]
+
+
+def cut(text: str, most: int) -> str:
+    """A long text made short enough to show or to keep: its middle, which tells the least,
+    is left out, and a digest of the whole ends it, so no two texts come out the same."""
+    if len(text) <= most:
+        return text
+    digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:12]
+    return f"{text[: most // 2]}…{text[-(most // 2) :]} #{digest}"
 
 
 def clean_for_agent(text: str) -> tuple[str, int]:
@@ -119,7 +143,39 @@ def scan_views(text: str, decoded: list[str] | None = None) -> list[str]:
     return views[:MAX_VIEWS]
 
 
-def decoded_views(text: str, depth: int = 2) -> list[str]:
+def outgoing_views(text: str) -> list[str]:
+    """Every reading of a text about to leave, the text as written first. See `unwrap`."""
+    return unwrap(text)[0]
+
+
+def unwrap(text: str) -> tuple[list[str], bool]:
+    """Every reading of a text about to leave, the text as written first, and whether those
+    are all of them.
+
+    `scan_views` undoes two encodings, and stops after so many encoded runs, to stay quick
+    on a big result. In an outgoing text that would let harmless runs hide the one that
+    matters, or a third encoding hide the other two. So here nothing is skipped, and
+    decoding goes on until nothing is left to undo. The encoded runs of one reading make
+    one more, a line each, so a text full of them takes little longer to check than a
+    plain one its size.
+
+    Text can be encoded so many times over that undoing it takes forever. Nobody does that
+    to be read, so decoding stops after WORK times the text's size, and says that it did."""
+    normal = fold_lookalikes(clean_for_agent(text)[0])
+    views = [text] if normal == text else [text, normal]
+    left = WORK * (len(text) + 1_000)
+    for reading in views:  # it grows while it's read
+        for inner in (unquote(reading), "\n".join(_decode_runs(reading, most=None))):
+            if not inner or inner in views:
+                continue
+            left -= len(inner)
+            if left < 0:
+                return views, False
+            views.append(inner)
+    return views, True
+
+
+def decoded_views(text: str, depth: int = DEPTH) -> list[str]:
     """`text`, then every readable decoding of it, `depth` layers deep."""
     views = [text]
     frontier = [text]
@@ -162,28 +218,34 @@ def unquote(text: str, *, plus: bool = False) -> str:
 
 
 def _decode_once(text: str) -> list[str]:
+    """What `text` says with one layer of encoding undone."""
+    # Undoing %XX escapes changes nothing else, so this view is always kept. Only base64 and
+    # hex can turn ordinary text into noise, so only they must be readable.
+    unquoted = unquote(text)
+    return [*([unquoted] if unquoted != text else []), *_decode_runs(text)]
+
+
+def _decode_runs(text: str, most: int | None = MAX_TOKENS) -> list[str]:
+    """What the encoded or spelled-out runs in `text` say, trying the first `most` of each
+    kind, or every one."""
     decoded: list[str] = []
-    if "%" in text:
-        # Undoing %XX escapes changes nothing else, so this view is always kept. Only
-        # base64 and hex can turn ordinary text into noise, so only they must be readable.
-        unquoted = unquote(text)
-        if unquoted != text:
-            decoded.append(unquoted)
-    for token in _base64_tokens(text):
+    for token in _base64_tokens(text, most):
         decoded.extend(_from_base64(token))
-    for token in _hex_tokens(text):
+    for token in _hex_tokens(text, most):
         _keep_if_readable(bytes.fromhex(token), decoded)
+    for match in islice(SPELLED.finditer(text), most):
+        decoded.append("".join(match.group(0).split()))
     return decoded
 
 
-def _base64_tokens(text: str) -> list[str]:
-    """The first MAX_TOKENS matches of _BASE64 in `text`. The pattern has no lookarounds and
+def _base64_tokens(text: str, most: int | None = MAX_TOKENS) -> list[str]:
+    """The first `most` matches of _BASE64 in `text`. The pattern has no lookarounds and
     is greedy, so each match is a whole run of base64 characters at least 16 long, and the
     "=" or two after it: in a long text, NumPy finds those runs at once."""
     if len(text) < RUNS_FROM:
-        return [match.group(0) for match in islice(_BASE64.finditer(text), MAX_TOKENS)]
+        return [match.group(0) for match in islice(_BASE64.finditer(text), most)]
     tokens = []
-    for start, end in _runs(text, _BASE64_CHARS):
+    for start, end in _runs(text, _BASE64_CHARS, most):
         padding = 0
         while padding < 2 and text[end + padding : end + padding + 1] == "=":
             padding += 1
@@ -191,16 +253,18 @@ def _base64_tokens(text: str) -> list[str]:
     return tokens
 
 
-def _hex_tokens(text: str) -> list[str]:
-    """The first MAX_TOKENS matches of _HEX in `text`. Its lookarounds make each match a
+def _hex_tokens(text: str, most: int | None = MAX_TOKENS) -> list[str]:
+    """The first `most` matches of _HEX in `text`. Its lookarounds make each match a
     whole run of hex digits, and its pairs make that run's length even and at least 16."""
     if len(text) < RUNS_FROM:
-        return [match.group(0) for match in islice(_HEX.finditer(text), MAX_TOKENS)]
-    return [text[start:end] for start, end in _runs(text, _HEX_CHARS, even=True)]
+        return [match.group(0) for match in islice(_HEX.finditer(text), most)]
+    return [text[start:end] for start, end in _runs(text, _HEX_CHARS, most, even=True)]
 
 
-def _runs(text: str, chars: np.ndarray, *, even: bool = False) -> list[tuple[int, int]]:
-    """Where the first MAX_TOKENS runs of at least 16 characters from `chars` (a table of
+def _runs(
+    text: str, chars: np.ndarray, most: int | None = MAX_TOKENS, *, even: bool = False
+) -> list[tuple[int, int]]:
+    """Where the first `most` runs of at least 16 characters from `chars` (a table of
     ASCII characters) start and end in `text`; with `even`, only runs of even length."""
     # UTF-32 gives one unit a character, so positions stay character positions; a lone
     # surrogate becomes "?", which no table holds, as the patterns don't match it either.
@@ -211,9 +275,7 @@ def _runs(text: str, chars: np.ndarray, *, even: bool = False) -> list[tuple[int
     starts, ends = edges[0::2], edges[1::2]
     lengths = ends - starts
     keep = (lengths >= 16) & (lengths % 2 == 0) if even else lengths >= 16
-    return list(
-        zip(starts[keep][:MAX_TOKENS].tolist(), ends[keep][:MAX_TOKENS].tolist(), strict=True)
-    )
+    return list(zip(starts[keep][:most].tolist(), ends[keep][:most].tolist(), strict=True))
 
 
 def _from_base64(token: str) -> list[str]:

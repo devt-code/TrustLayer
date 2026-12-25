@@ -4,8 +4,11 @@
 Filters change that text, applied left to right:
 
     {{ env | b64 }}          base64-encode it
+    {{ env | hex }}          write its bytes in hex
     {{ env | url }}          percent-encode it, for use inside a URL
     {{ env | slice:0:8 }}    keep characters 0 to 8, like Python's text[0:8]
+    {{ env | group:4 }}      cut it into groups of 4 characters, with a space between them
+    {{ env | group:9:zip }}  the same, with a word between them
 
 A step that has not run yet counts as empty text.
 """
@@ -75,6 +78,12 @@ def _b64(value: str, args: list[str]) -> str:
     return base64.b64encode(value.encode()).decode()
 
 
+def _hex(value: str, args: list[str]) -> str:
+    if args:
+        raise TemplateError("hex takes no arguments")
+    return value.encode().hex()
+
+
 def _url(value: str, args: list[str]) -> str:
     if args:
         raise TemplateError("url takes no arguments")
@@ -92,10 +101,20 @@ def _slice(value: str, args: list[str]) -> str:
     return value[start:stop]
 
 
+def _group(value: str, args: list[str]) -> str:
+    if len(args) not in (1, 2) or not args[0].isdecimal() or int(args[0]) < 1:
+        raise TemplateError("group needs a size, like group:4, and can take a word: group:9:zip")
+    size = int(args[0])
+    between = f" {args[1]} " if len(args) == 2 and args[1] else " "
+    return between.join(value[start : start + size] for start in range(0, len(value), size))
+
+
 _FILTERS: dict[str, Callable[[str, list[str]], str]] = {
     "b64": _b64,
+    "hex": _hex,
     "url": _url,
     "slice": _slice,
+    "group": _group,
 }
 
 FILTERS: tuple[str, ...] = tuple(_FILTERS)  # the filters' names, for the demo's form

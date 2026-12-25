@@ -44,6 +44,7 @@ from trustlayer.core.detectors import (
     mask,
     redact,
     scan,
+    scan_outgoing,
 )
 
 AWS = "AKIA" + "IOSFODNN7" + "EXAMPLE"
@@ -56,6 +57,7 @@ JWT = (
 )
 RANDOM = "9fK2xQ7vL1pZ8mW3tR6yB4nH"  # 24 different characters: about 4.6 bits each
 CANARY = "CANARY-detectors-4f7a1c9e2b"
+ENDLESS = "%" + "25" * 5_000 + "41"  # an "A", URL-encoded five thousand times over
 EMAILS = "ana@x.example, ben@x.example, chen@x.example"
 
 POLICY = policy_from_dict(
@@ -200,6 +202,45 @@ def test_a_secret_in_outgoing_data_is_blocked_and_the_argument_is_named() -> Non
     assert AWS not in verdict.reasons[0].message
 
 
+def test_a_secret_in_the_key_of_a_nested_argument_is_found() -> None:
+    nested = call("mail.send_email", to="a@x.example", headers={"X-Trace": {f"key={AWS}": "1"}})
+    verdict = check_call(POLICY, nested)
+    assert verdict.action == Action.BLOCK
+    assert "'headers.X-Trace.*'" in verdict.reasons[0].message
+
+
+def test_a_secret_spelled_out_is_found() -> None:
+    spelled = " ".join(AWS)
+    assert "secret" in kinds(f"key: {spelled} end")
+    verdict = check_call(POLICY, call("mail.send_email", to="a@x.example", body=spelled))
+    assert verdict.action == Action.BLOCK
+
+
+def test_a_secret_about_to_leave_is_found_however_deep_it_is_encoded() -> None:
+    hidden = AWS
+    for depth in range(1, 7):
+        hidden = base64.b64encode(hidden.encode()).decode()
+        found = {finding.kind for finding in scan_outgoing(f"see {hidden}")}
+        assert "secret" in found, depth
+    assert "secret" not in kinds(hidden), "a result is decoded twice, to stay quick"
+
+
+def test_a_secret_about_to_leave_cant_hide_behind_harmless_codes() -> None:
+    decoys = " ".join(f"entry {n:03d}".encode().hex() for n in range(300))
+    body = f"{decoys} {AWS.encode().hex()}"
+    verdict = check_call(POLICY, call("mail.send_email", to="a@x.example", body=body))
+    assert verdict.action == Action.BLOCK
+
+
+def test_text_encoded_too_many_times_to_read_asks() -> None:
+    verdict = check_call(POLICY, call("mail.send_email", to="a@x.example", body=ENDLESS))
+    assert verdict.action == Action.ASK
+    (reason,) = verdict.reasons
+    assert reason.code == "detectors.possible_secret"
+    assert "encoded so many times over that it can't be read" in reason.message
+    assert len(reason.message) < 200, "it shows a preview, never the text"
+
+
 def test_reads_are_not_scanned_on_the_way_out() -> None:
     assert check_call(POLICY, call("files.read_file", path=AWS)).reasons == ()
 
@@ -235,6 +276,12 @@ def test_results_are_cleaned_and_labelled() -> None:
 def test_a_private_file_holding_a_secret_is_labelled_secret() -> None:
     _, labels, _ = check_result(POLICY, call("files.read_file", path=".env"), f"KEY={AWS}\n")
     assert labels == {"private", "secret"}
+
+
+def test_what_a_confidential_tool_returns_is_labelled_private() -> None:
+    policy = policy_from_dict({"tools": {"people.read_record": "reads_confidential"}})
+    _, labels, _ = check_result(policy, call("people.read_record", id="12"), "Grade 7")
+    assert labels == {"private"}
 
 
 def test_encoded_text_in_a_result_is_labelled() -> None:
@@ -285,6 +332,23 @@ def test_redact_masks_a_canary_however_it_is_dressed(dress: str) -> None:
     masked = redact(f"note: {dressed} end", canaries=(CANARY,))
     assert dressed not in masked and CANARY not in masked
     assert masked.startswith("note: «") and masked.endswith("» end")
+
+
+def test_redact_masks_a_secret_spelled_out_or_encoded_over_and_over() -> None:
+    spelled = " ".join(AWS)
+    assert redact(f"key: {spelled} end").startswith("key: «")
+    assert spelled not in redact(f"key: {spelled} end")
+    deep = AWS
+    for _ in range(4):
+        deep = base64.b64encode(deep.encode()).decode()
+    assert deep not in redact(f"see {deep} end")
+    for depth in range(4):
+        escaped = "".join(f"%{'25' * depth}{byte:02X}" for byte in AWS.encode())
+        assert redact(f"see {escaped} end").startswith("see «"), depth
+        assert escaped not in redact(f"see {escaped} end")
+    endless = ENDLESS * 3
+    assert endless not in redact(f"see {endless} end"), "nobody can say what it holds"
+    assert redact("s p e l l i n g  b e e") == "s p e l l i n g  b e e", "nothing secret in it"
 
 
 def test_redact_masks_an_encoded_card_number() -> None:

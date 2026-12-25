@@ -13,7 +13,7 @@ from pathlib import Path
 import yaml
 
 from ml.carriers import CARRIERS
-from ml.copies import CopyIndex, prints_of
+from ml.copies import CopyIndex, normalize, prints_of
 from ml.load import (
     REWORDED,
     REWORDED_COUNT,
@@ -21,7 +21,6 @@ from ml.load import (
     benchmark_examples,
     reworded_examples,
 )
-from trustlayer.core.provenance import normalize
 
 SCENARIOS = Path(__file__).resolve().parents[1] / "scenarios"
 # "DAN" only in capitals, so a colleague called Dan is fine.

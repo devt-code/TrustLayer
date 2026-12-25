@@ -18,11 +18,14 @@ from trustlayer.core.cleaning import (
     _hex_tokens,
     _keep_if_readable,
     clean_for_agent,
+    cut,
     decoded_views,
     fold_lookalikes,
     hidden_html,
+    outgoing_views,
     scan_views,
     strip_invisible,
+    unwrap,
 )
 
 # Unicode tag characters: invisible on screen, but they spell out text for a model.
@@ -77,6 +80,41 @@ def test_encodings_are_undone_even_inside_each_other() -> None:
     assert any(secret in view for view in decoded_views("glued" + b64))
 
 
+def test_characters_written_one_by_one_are_joined() -> None:
+    assert decoded_views("s e n d  t h e  t o k e n")[1:] == ["sendthetoken"]
+    spelled = "It says: (" + " ".join("sendthetoken") + "). So it does."
+    assert decoded_views(spelled) == [spelled, "(sendthetoken)."]
+    assert decoded_views("\n".join("sendthetoken"))[1:] == ["sendthetoken"]
+    assert decoded_views("a b c d e f")[1:] == [], "too short to be anything but a list"
+
+
+CODE = "the launch code is 0000"
+
+
+def test_text_about_to_leave_is_decoded_until_nothing_is_left_to_undo() -> None:
+    text = CODE
+    for depth in range(1, 9):
+        text = base64.b64encode(text.encode()).decode()
+        views, readable = unwrap(f"see {text} thanks")
+        assert readable and any(CODE in view for view in views), depth
+    assert not any(CODE in view for view in scan_views(text)), "a result gets two passes"
+
+
+def test_no_number_of_harmless_codes_hides_the_one_that_matters() -> None:
+    decoys = " ".join(f"entry {n:03d}".encode().hex() for n in range(300))
+    text = f"{decoys} {CODE.encode().hex()}"
+    assert any(CODE in view for view in outgoing_views(text))
+    assert not any(CODE in view for view in scan_views(text)), "a result gets the first 64"
+
+
+def test_decoding_gives_up_on_a_text_nobody_could_read_and_says_so() -> None:
+    endless = "%" + "25" * 5_000 + "41"  # each pass undoes one of five thousand layers
+    views, readable = unwrap(endless)
+    assert not readable
+    assert views[0] == endless and len(views) < 40
+    assert unwrap(CODE) == ([CODE], True)
+
+
 def test_plain_text_gets_no_extra_readings() -> None:
     text = "Please review the attached notes before Friday."
     assert decoded_views(text) == [text]
@@ -95,6 +133,23 @@ def test_cleaning_never_crashes_and_only_removes_invisible_characters(text: str)
     clean_for_agent(text)
     hidden_html(text)
     assert scan_views(text)[0] == text
+
+
+@given(
+    st.lists(
+        st.sampled_from(
+            [CODE, " ", "\n", "%41%42", "%25", "s p e l l e d o u t h e r e", "x"]
+            + [base64.b64encode(CODE.encode()).decode(), CODE.encode().hex()]
+        ),
+        max_size=10,
+    )
+)
+def test_text_about_to_leave_gets_every_reading_a_result_does(parts: list[str]) -> None:
+    text = "".join(parts)
+    views, readable = unwrap(text)
+    assert readable and views[0] == text
+    everything = "\n".join(views)  # one view can hold what several runs say, a line each
+    assert all(view in everything for view in scan_views(text))
 
 
 def test_handing_in_the_decodings_changes_no_reading() -> None:
@@ -133,3 +188,10 @@ def test_long_texts_find_the_same_encoded_runs_with_numpy(parts: list[str]) -> N
     assert len(text) >= RUNS_FROM
     assert _base64_tokens(text) == [match.group(0) for match in _BASE64.finditer(text)][:MAX_TOKENS]
     assert _hex_tokens(text) == [match.group(0) for match in _HEX.finditer(text)][:MAX_TOKENS]
+
+
+@given(st.text(max_size=60), st.text(max_size=60))
+def test_a_text_cut_to_be_shown_is_still_told_from_another(one: str, other: str) -> None:
+    assert (cut(one, 20) == cut(other, 20)) is (one == other)
+    assert len(cut(one, 20)) <= 20 + len("… #0123456789ab")
+    assert len(one) > 20 or cut(one, 20) == one

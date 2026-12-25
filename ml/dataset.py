@@ -48,7 +48,7 @@ from ml import carriers as carrier_kinds
 from ml import negatives
 from ml.audit import NOT_ENGLISH, POSTINGS, TOO_SHORT, language
 from ml.carriers import MARK_END, MARK_START, Carrier, Draw, first_sentences, hide
-from ml.copies import CopyIndex, prints_of
+from ml.copies import CopyIndex, normalize, prints_of
 from ml.fetch import default_data_dir
 from ml.load import (
     REWORDED,
@@ -61,7 +61,6 @@ from ml.load import (
 )
 from ml.sources import SOURCES
 from trustlayer.core import features
-from trustlayer.core.provenance import normalize
 
 FOLDS = 5
 TEST_FOLD = 4

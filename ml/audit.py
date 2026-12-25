@@ -38,11 +38,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ml.copies import NEAR_MIN, NEAR_SHARE, CopyIndex, prints_of
+from ml.copies import NEAR_MIN, NEAR_SHARE, CopyIndex, normalize, prints_of
 from ml.fetch import default_data_dir, load_manifest
 from ml.load import LABELS, Example, MissingData, apply_cap, benchmark_examples, load
 from ml.sources import BY_ID, SOURCES, Source
-from trustlayer.core.provenance import normalize
 from trustlayer.eval.metrics import percentile
 
 POSTINGS = 200  # a fingerprint found in more texts than this is boilerplate, and ignored

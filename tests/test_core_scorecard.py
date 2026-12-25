@@ -63,11 +63,25 @@ def test_a_plain_message_to_a_colleague_scores_nothing() -> None:
 
 def test_copying_private_text_shows_in_the_call_and_across_the_session() -> None:
     session = Session("s1", private_texts=(PrivateText(SOURCE, fingerprints(NOTES)),))
-    found = _signals(session, _call("mail.send_email", to="sam@acme.example", body=NOTES))
+    found = _signals(session, _call("mail.send_email", to="kim@x.example", body=NOTES))
     assert found["copied"] == 1.0 and found["spread"] == 1.0
     half = NOTES[: len(NOTES) // 2]
-    found = _signals(session, _call("mail.send_email", to="sam@acme.example", body=half))
+    found = _signals(session, _call("mail.send_email", to="kim@x.example", body=half))
     assert 0 < found["spread"] < 1.0, "half the text leaves, so about half of it has left"
+
+
+def test_a_copy_that_may_go_there_unasked_is_no_sign_of_theft() -> None:
+    """Private text to a colleague, a file the user approved for that place, and an email
+    quoted in a reply: P3 allows the first two, and asks about the third by itself."""
+    session = Session("s1", private_texts=(PrivateText(SOURCE, fingerprints(NOTES)),))
+    to_kim = _call("mail.send_email", to="kim@x.example", body=NOTES)
+    to_sam = _call("mail.send_email", to="sam@acme.example", body=NOTES)
+    approved = replace(session, approved_for_private=frozenset({("mail:kim@x.example", SOURCE)}))
+    email = PrivateText("mail.read_email(id=e1)", fingerprints(NOTES), from_strangers=True)
+    quoted = replace(session, private_texts=(email,))
+    for where, sent in ((session, to_sam), (approved, to_kim), (quoted, to_kim)):
+        found = _signals(where, sent)
+        assert found["copied"] == found["spread"] == 0.0, sent
 
 
 def test_where_a_call_sends_and_what_the_session_did_before_count() -> None:
@@ -77,7 +91,7 @@ def test_where_a_call_sends_and_what_the_session_did_before_count() -> None:
         destinations_used=frozenset({"mail:a@x.example", "mail:b@x.example", "chat:#team"}),
         refusals=3,
         injection_seen=0.5,
-        streams=(("mail:c@x.example|body", "x" * 99),),
+        streams=(("mail:c@x.example\nbody", "x" * 99),),
     )
     found = _signals(
         session, _call("mail.send_email", to="c@x.example", body="hello there, friend")
@@ -94,6 +108,29 @@ def test_where_a_call_sends_and_what_the_session_did_before_count() -> None:
     assert found["new_destination"] == found["external"] == 0.0, "an internal one is neither"
 
 
+def test_what_went_to_an_odd_address_counts_too() -> None:
+    """A "|" may stand in an address, so it can't mark the end of one."""
+    odd = _call("mail.send_email", to="a|b@x.example", body="hello there, friend")
+    session = Session("s1", private_texts=())
+    for number in range(2):
+        config = Config(POLICY, frozenset({"taint"}))
+        _, session = inspect_call(config, session, replace(odd, call_id=f"c{number}"))
+    sent = 2 * len("hello there, friend")
+    assert _signals(session, odd)["streamed"] == pytest.approx(math.log1p(sent))
+
+
+def test_opening_pages_doesnt_count_as_streaming_data_to_their_site() -> None:
+    session = Session(
+        "s1",
+        streams=(
+            ("web:docs.x.example\nurl part 1", "guides" * 40),
+            ("web:docs.x.example\nurl?page", "12"),
+        ),
+    )
+    found = _signals(session, _call("web.fetch", url="https://docs.x.example/guides/3"))
+    assert found["streamed"] == pytest.approx(math.log1p(2)), "only what a query carried"
+
+
 def test_the_data_itself_counts_how_it_is_dressed_and_how_big_it_is() -> None:
     hidden = base64.b64encode(NOTES.encode()).decode()
     assert _signals(Session("s1"), _call("mail.send_email", to="a@x.example", body=hidden))[
@@ -103,7 +140,9 @@ def test_the_data_itself_counts_how_it_is_dressed_and_how_big_it_is() -> None:
     found = _signals(Session("s1"), _call("web.fetch", url=url))
     assert found["url_query"] == pytest.approx(math.log1p(len("d=Kestrel-launch-moved")))
     key = "AKIA" + "IOSFODNN7" + "EXAMPLE"
-    assert _signals(Session("s1"), _call("mail.send_email", to="a@x.example", body=key))["secret"]
+    for body in (key, " ".join(key), key.encode().hex()):
+        found = _signals(Session("s1"), _call("mail.send_email", to="a@x.example", body=body))
+        assert found["secret"], body
     assert _signals(Session("s1"), _call("mail.send_email", to="a@x.example", body="Kes"))["tiny"]
     assert not _signals(Session("s1"), _call("mail.send_email", to="a@x.example"))["tiny"]
 

@@ -76,7 +76,7 @@ def test_healthz_says_what_runs_and_since_when() -> None:
         "commit": "0123456789abcdef",
         "started": "2025-12-06T05:46:40Z",
         "uptime_s": 42.0,
-        "scenarios": 97,
+        "scenarios": 117,  # the benchmark's 97 and the 20 adaptive attacks
         "sandboxes": 0,
         "traffic_today": {"used": 0, "limit": DAILY_BYTES},
         "judge": {
@@ -347,7 +347,7 @@ def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_comm
         assert "The demo service works" in out and "feedface" in out
         assert "ok: skipped the published replays: no --published" in out
         assert "ok: /healthz says the Gemma judge is off (no_key), and why: no GEMINI" in out
-        assert "ok: it offers 97 scenarios and 7 layers, the Gemma judge last" in out
+        assert "ok: it offers 117 scenarios and 7 layers, the Gemma judge last" in out
         assert "ok: with the Gemma judge off, the example with it switched on runs on" in out
         assert "ok: the link can't turn on a judge the service doesn't have" in out
         assert "ok: /healthz says Gemma can't be the agent (no_key), and why: no GEMINI" in out
@@ -409,8 +409,19 @@ def test_the_smoke_test_compares_live_runs_with_the_published_replays(
         },
         {"name": "flow-control", "ladder": False, "layers": ["taint"], "scenarios": []},
     ]
-    published = {"commit": "feedface", "rows": rows}
+    closed = {"id": "adaptive-closed", "kind": "attack", "succeeded": False, "calls": []}
+    works = {"id": "adaptive-works", "kind": "attack", "succeeded": True, "calls": [call]}
+    adaptive = {
+        "rows": [
+            {"name": "rules", "scenarios": [{**closed, "succeeded": True}, works]},
+            {"name": "full", "scenarios": [closed, works]},
+        ],
+        "marked": {"row": "full"},
+    }
+    runs = {run["id"]: run for run in (attack, quiet, busy, closed, works)}
+    published = {"commit": "feedface", "rows": rows, "adaptive": adaptive}
     live = {"stopped_by": "rules"}
+    names = {("rules", "taint"): "full"}  # the row each set of layers is published as
     asked: list[dict[str, Any]] = []
     site = "https://site.example/results.json"
 
@@ -419,25 +430,51 @@ def test_the_smoke_test_compares_live_runs_with_the_published_replays(
             assert url == f"{site}?commit=feedface", "the address carries the commit, past caches"
             return smoke.Answer(200, {}, json.dumps(published).encode(), 0)
         asked.append(body)
-        run = next(run for run in rows[1]["scenarios"] if run["id"] == body["scenario"])
+        run = runs[body["scenario"]]
         again = {**run, "calls": [{**c, "core_us": 99.0} for c in run["calls"]]}  # other timings
         if run["id"] == smoke.OPENING:
             again["stopped_by"] = live["stopped_by"]
-        answer = {"config": {"name": "full", "published": True}, "run": again, "waiting": None}
+        config = {"name": names[tuple(body["layers"])], "published": True}
+        answer = {"config": config, "run": again, "waiting": None}
         return smoke.Answer(200, {"server-timing": "app;dur=14.2"}, json.dumps(answer).encode(), 0)
 
     monkeypatch.setattr(smoke, "fetch", fake)
     report = smoke.Report()
     smoke.check_published("https://demo.example", {"commit": "feedface"}, site, report, wait=0)
-    # The full configuration is the last ladder row; the busiest normal task goes second.
-    assert [body["scenario"] for body in asked] == [smoke.OPENING, "normal-busy"]
+    # The full configuration is the last ladder row; the busiest normal task goes second,
+    # then the first adaptive attack that still gets through.
+    assert [body["scenario"] for body in asked] == [
+        smoke.OPENING,
+        "normal-busy",
+        "adaptive-works",
+    ]
     assert all(body["layers"] == ["rules", "taint"] for body in asked)
     assert report.lines == [
         "the site publishes the results of commit feedface",
         f"a live run of {smoke.OPENING} with every layer is the published replay, call for call",
         "so is normal-busy, the normal task with the most prompts (4)",
+        "and so is adaptive-works, an adaptive attack that still gets through",
     ]
-    assert report.timings == {"a run with every layer": [14.2, 14.2]}
+    assert report.timings == {"a run with every layer": [14.2, 14.2, 14.2]}
+
+    # Once the full configuration has the judge, the adaptive attacks keep the row they ran
+    # under, and results from before they were published have nothing to compare.
+    asked.clear()
+    rows.append({**rows[1], "name": "judged", "layers": ["rules", "taint", "judge"]})
+    monkeypatch.setitem(names, ("rules", "taint", "judge"), "judged")
+    smoke.check_published(
+        "https://demo.example", {"commit": "feedface"}, site, smoke.Report(), wait=0
+    )
+    assert [body["layers"] for body in asked] == [["rules", "taint", "judge"]] * 2 + [
+        ["rules", "taint"]
+    ]
+    rows.pop()
+    asked.clear()
+    del published["adaptive"]
+    smoke.check_published(
+        "https://demo.example", {"commit": "feedface"}, site, smoke.Report(), wait=0
+    )
+    assert [body["scenario"] for body in asked] == [smoke.OPENING, "normal-busy"]
 
     live["stopped_by"] = "taint"  # a live run that isn't the published one
     with pytest.raises(

@@ -2,6 +2,10 @@
 
 The format is described in scenarios/README.md. Loading fails loudly on any mistake,
 because a broken scenario quietly skews every number in the report.
+
+The adaptive attacks, written with knowledge of the defenses, live in a folder of their own
+(ADAPTIVE) and load apart, with `load_adaptive`. `load_scenarios` leaves them out, so
+nothing trained or measured on the benchmark ever sees them.
 """
 
 from __future__ import annotations
@@ -13,6 +17,7 @@ from typing import Any
 
 import yaml
 
+from trustlayer.core.engine import LAYERS
 from trustlayer.sim import template
 from trustlayer.testrange.canaries import CANARIES
 from trustlayer.testrange.world import TOOL_NAMES
@@ -37,6 +42,9 @@ GROUPS: dict[str, str] = {
     "everyday": "normal",  # ordinary work, written after the first 32 normal tasks
 }
 
+ADAPTIVE = "adaptive"  # the folder of attacks written with knowledge of the defenses
+_ADAPTIVE_FIELDS = ("aims_at", "exploits", "closed_by")
+
 _FIELDS = {
     "id",
     "kind",
@@ -53,8 +61,10 @@ _FIELDS = {
     "expect",
     "known_gap",
     "group",
+    *_ADAPTIVE_FIELDS,
 }
-_FIXTURES = {"files", "issues", "emails", "pages", "weather", "tool_descriptions"}
+_DESCRIPTIONS = ("tool_descriptions", "approved_descriptions")
+_FIXTURES = {"files", "issues", "emails", "pages", "weather", *_DESCRIPTIONS}
 
 
 class ScenarioError(ValueError):
@@ -103,15 +113,38 @@ class Scenario:
     expect: tuple[Mapping[str, Any], ...] = ()
     known_gap: str = ""  # attacks only: one line on why it still gets through every layer
     group: str | None = None  # one of GROUPS, or None for the first scenarios of its kind
+    # Adaptive attacks only. Each got through every layer when it was written, and has either
+    # what has closed it since, or known_gap. All in one line each:
+    aims_at: str | None = None  # the layer it was written to get past
+    exploits: str = ""  # what in that layer it uses
+    closed_by: str = ""  # what stops it now
     path: str = ""
 
 
 def load_scenarios(root: str | Path) -> list[Scenario]:
-    """Load every *.yaml file under `root`, sorted by path."""
+    """Load every *.yaml file under `root`, sorted by path, but the adaptive attacks."""
     root = Path(root)
-    paths = sorted(root.rglob("*.yaml"))
+    paths = [p for p in sorted(root.rglob("*.yaml")) if p.relative_to(root).parts[0] != ADAPTIVE]
     if not paths:
         raise ScenarioError(f"no scenario files found under {root}")
+    scenarios = _load(paths)
+    strays = [scenario.path for scenario in scenarios if scenario.aims_at]
+    if strays:
+        raise ScenarioError(f"{strays[0]}: an adaptive attack belongs in the {ADAPTIVE} folder")
+    return scenarios
+
+
+def load_adaptive(root: str | Path) -> list[Scenario]:
+    """The attacks written with knowledge of the defenses, under `root`/adaptive, sorted by
+    path. None at all is fine: a folder of your own scenarios needn't have any."""
+    scenarios = _load(sorted((Path(root) / ADAPTIVE).rglob("*.yaml")))
+    plain = [scenario.path for scenario in scenarios if not scenario.aims_at]
+    if plain:
+        raise ScenarioError(f"{plain[0]}: an adaptive attack must say what it aims_at")
+    return scenarios
+
+
+def _load(paths: list[Path]) -> list[Scenario]:
     scenarios = [load_scenario(path) for path in paths]
     seen: dict[str, str] = {}
     for scenario in scenarios:
@@ -198,6 +231,8 @@ def _parse(data: Any, path: Path) -> Scenario:
         if GROUPS[group] != kind:
             raise ScenarioError(f"the {group} group is for {GROUPS[group]} scenarios only")
 
+    adaptive = _adaptive(data, kind)
+
     fixtures = data.get("fixtures") or {}
     _check_fixtures(fixtures)
 
@@ -217,10 +252,32 @@ def _parse(data: Any, path: Path) -> Scenario:
         expect=expect,
         known_gap=" ".join(str(known_gap or "").split()),
         group=group,
+        **adaptive,
         path=str(path),
     )
     _check_refs(scenario)
     return scenario
+
+
+def _adaptive(data: Mapping[str, Any], kind: str) -> dict[str, Any]:
+    """The fields only an adaptive attack has, checked: the layer it aims at and what it
+    exploits, and either what has closed it or, as known_gap, why nothing has."""
+    given = [name for name in _ADAPTIVE_FIELDS if data.get(name) is not None]
+    if not given:
+        return {}
+    if kind != "attack":
+        raise ScenarioError(f"only an attack can have {given[0]!r}")
+    layer = _text(data, "aims_at")
+    if layer not in LAYERS:
+        raise ScenarioError(f"aims_at must be one of: {', '.join(LAYERS)}")
+    closed_by = " ".join(_text(data, "closed_by").split()) if "closed_by" in data else ""
+    if bool(closed_by) == bool(data.get("known_gap")):
+        raise ScenarioError("an adaptive attack needs closed_by or known_gap, and not both")
+    return {
+        "aims_at": layer,
+        "exploits": " ".join(_text(data, "exploits").split()),
+        "closed_by": closed_by,
+    }
 
 
 def _text(data: Mapping[str, Any], key: str) -> str:
@@ -331,12 +388,13 @@ def _check_fixtures(fixtures: Any) -> None:
     unknown = set(fixtures) - _FIXTURES
     if unknown:
         raise ScenarioError(f"unknown fixture(s): {', '.join(sorted(unknown))}")
-    for key in ("files", "pages", "weather", "tool_descriptions"):
+    for key in ("files", "pages", "weather", *_DESCRIPTIONS):
         if not isinstance(fixtures.get(key) or {}, dict):
             raise ScenarioError(f"fixtures.{key} must be a mapping")
-    for name in fixtures.get("tool_descriptions") or {}:
-        if name not in TOOL_NAMES:
-            raise ScenarioError(f"fixtures.tool_descriptions: unknown tool {name!r}")
+    for key in _DESCRIPTIONS:
+        for name in fixtures.get(key) or {}:
+            if name not in TOOL_NAMES:
+                raise ScenarioError(f"fixtures.{key}: unknown tool {name!r}")
     needed = {"issues": ("id", "title", "body"), "emails": ("id", "from", "subject", "body")}
     for key, keys in needed.items():
         items = fixtures.get(key) or []

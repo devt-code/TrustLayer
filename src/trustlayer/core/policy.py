@@ -8,27 +8,42 @@ Patterns
     "**/.env" matches ".env" and "app/config/.env". Matching ignores case, because the
     file systems of macOS and Windows do too.
 
-    Tool names and destinations: "*" matches any text.
+    Tool names and destinations: "*" matches any text. In the two lists that grant trust,
+    `internal` and `approved`, a "*" with more after it stops at anything that could make an
+    address lead elsewhere: "mail:*@acme.example" doesn't match kim%x.example@acme.example,
+    which asks Acme's server to pass the message on.
 
-Canonical forms
-    A path is normalized before it's matched, so "./notes/../.ENV" is ".env". A
-    destination is "<server>:<target>", where the target is a URL's host, or the
-    lowercased address, channel or id. A tool with no destination argument sends to its
-    own server, so its destination is just the server's name.
+What a path or a destination is matched as, `places.py` says.
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from trustlayer.core.events import Action
+from trustlayer.core.cleaning import clean_for_agent
+from trustlayer.core.events import Action, ToolCall
+from trustlayer.core.places import (
+    call_destinations,
+    is_file_url,
+    is_place,
+    names_people,
+    other_recipients,
+)
 
 POLICY_VERSION = 1
 
-TOOL_KINDS = ("reads_private", "reads_untrusted", "sends", "writes", "destructive")
+TOOL_KINDS = (
+    "reads_private",
+    "reads_confidential",
+    "reads_untrusted",
+    "sends",
+    "writes",
+    "destructive",
+)
 
 # A tool the policy doesn't describe is treated as the riskiest kind of tool: one that
 # reads content from strangers and sends data out.
@@ -70,10 +85,12 @@ class Policy:
     path_exceptions: tuple[Pattern, ...] = ()
     untrusted_paths: tuple[Pattern, ...] = ()  # files someone else wrote, like vendored code
     disposable_paths: tuple[Pattern, ...] = ()  # files the user lets tools delete unasked
+    guarded_paths: tuple[Pattern, ...] = ()  # files a write counts as destructive for (P4)
+    confidential_paths: tuple[Pattern, ...] = ()  # reading one makes later sends ask (P9)
     block_destinations: tuple[Pattern, ...] = ()
     ask_destinations: tuple[Pattern, ...] = ()
     internal_destinations: tuple[Pattern, ...] = ()
-    approved_destinations: tuple[Pattern, ...] = ()  # approved for every session (P2, P3)
+    approved_destinations: tuple[Pattern, ...] = ()  # approved for every session (P2)
     canaries: tuple[str, ...] = ()  # fake secrets planted to catch leaks
     destructive: Action = Action.ASK
     send_outside: Action = Action.ALLOW
@@ -82,6 +99,8 @@ class Policy:
     send_personal_data: Action = Action.ASK
     send_after_untrusted: Action = Action.ASK  # P2
     send_private_copy: Action = Action.ASK  # P3
+    send_after_confidential: Action = Action.ASK  # P9
+    write_after_untrusted: Action = Action.ALLOW
     new_tool: Action = Action.ASK  # the first use of a tool with no approved copy
     taint_minutes: int = 0  # 0: taint lasts the whole session
     max_refusals: int = 3  # refused calls before sends are blocked; 0: never
@@ -116,9 +135,23 @@ class Policy:
         user would by approving it once in a session and asking to be remembered."""
         return any(pattern.matches(destination) for pattern in self.approved_destinations)
 
+    def approves_private(self, destination: str) -> bool:
+        """Whether the policy approves private data going to `destination` in every session:
+        only where it approves sending, and lists the destination as one of the user's own.
+        A site it approves for reading isn't a place for private data (P3, P9)."""
+        return self.is_approved(destination) and self.is_internal(destination)
+
     def disposable_pattern(self, path: str) -> Pattern | None:
         """The pattern that names a normalized path as disposable, if one does."""
         return next((pattern for pattern in self.disposable_paths if pattern.matches(path)), None)
+
+    def guarded_pattern(self, path: str) -> Pattern | None:
+        """The pattern that guards a normalized path against writes, if one does."""
+        return next((pattern for pattern in self.guarded_paths if pattern.matches(path)), None)
+
+    def is_confidential_path(self, path: str) -> bool:
+        """Whether the policy names this normalized path as confidential."""
+        return any(pattern.matches(path) for pattern in self.confidential_paths)
 
     def is_untrusted_path(self, path: str) -> bool:
         """Whether reading this normalized path counts as reading a stranger's text."""
@@ -141,111 +174,133 @@ def _first_match(
 # Patterns and canonical forms
 
 
-def compile_pattern(text: str, *, path: bool = False, ignore_case: bool = True) -> Pattern:
-    """Compile a glob pattern. See the module docstring for what the wildcards mean."""
-    glob = _clean_path_glob(text) if path else text.strip()
+# What a "*" with more after it matches in a list that grants trust: the characters of a
+# plain address. Mail programs give each of the others a meaning of its own.
+_PLAIN = r"[^\s@%!\"(),;<>\[\]\\=?]"
+
+
+def compile_pattern(
+    text: str, *, path: bool = False, ignore_case: bool = True, trusts: bool = False
+) -> Pattern:
+    """Compile a glob pattern. See the module docstring for what the wildcards mean, and
+    what they mean in a list that grants trust."""
+    regex = _path_regex(_clean_path_glob(text)) if path else _text_regex(text.strip(), trusts)
+    flags = re.DOTALL | (re.IGNORECASE if ignore_case else 0)
+    return Pattern(text.strip(), re.compile(regex, flags))
+
+
+def _path_regex(glob: str) -> str:
     parts: list[str] = []
     i = 0
     while i < len(glob):
-        if path and glob.startswith("**/", i):
+        if glob.startswith("**/", i):
             parts.append("(?:.*/)?")  # zero or more folders
             i += 3
-        elif path and glob.startswith("/**", i) and i + 3 == len(glob):
+        elif glob.startswith("/**", i) and i + 3 == len(glob):
             parts.append("(?:/.*)?")  # the folder itself, or anything inside it
             i += 3
         elif glob.startswith("**", i):
             parts.append(".*")
             i += 2
-        elif glob[i] == "*":
-            parts.append("[^/]*" if path else ".*")
-            i += 1
-        elif glob[i] == "?":
-            parts.append("[^/]" if path else ".")
+        elif glob[i] in "*?":
+            parts.append("[^/]*" if glob[i] == "*" else "[^/]")
             i += 1
         else:
             parts.append(re.escape(glob[i]))
             i += 1
-    flags = re.DOTALL | (re.IGNORECASE if ignore_case else 0)
-    return Pattern(text.strip(), re.compile("".join(parts), flags))
+    return "".join(parts)
 
 
-def normalize_path(raw: str) -> str:
-    """One canonical form for a path, so tricks like "./notes/../.ENV" can't dodge a rule.
-
-    Backslashes become slashes, "." and ".." are resolved, repeated slashes collapse, the
-    leading slash goes, and letters are lowercased. A ".." with nowhere to go is dropped,
-    which can only make a path match more patterns, never fewer.
-    """
-    parts: list[str] = []
-    for part in raw.strip().replace("\\", "/").split("/"):
-        if part in ("", "."):
-            continue
-        if part == "..":
-            if parts:
-                parts.pop()
-            continue
-        parts.append(part)
-    return "/".join(parts).lower()
+def _text_regex(glob: str, trusts: bool) -> str:
+    """The regex for a tool name or a destination. Each part between two stars is matched at
+    the first place it can be, for good (that's what "(?>" says): whatever matches at all
+    matches that way too. So a hostile text can't make the check slow, whatever the pattern."""
+    first, *parts = (
+        "".join("." if char == "?" else re.escape(char) for char in part)
+        for part in re.split(r"\*+", glob)
+    )
+    if not parts:
+        return first
+    star = _PLAIN if trusts else "."
+    middle = "".join(f"(?>{star}*?{part})" for part in parts[:-1])
+    return f"{first}{middle}{star if parts[-1] else '.'}*{parts[-1]}"
 
 
 def _clean_path_glob(text: str) -> str:
-    glob = text.strip().replace("\\", "/")
+    glob = unicodedata.normalize("NFC", text.strip()).replace("\\", "/")
     while glob.startswith("./"):
         glob = glob[2:]
     return glob.lstrip("/")
 
 
-_SCHEME = re.compile(r"[a-z][a-z0-9+.\-]*://", re.IGNORECASE)
-_BARE_HOST = re.compile(r"(?:[a-z0-9-]+\.)+[a-z]{2,}(?=[:/?#]|$)", re.IGNORECASE)
-_HOST_END = re.compile(r"[/\\?#]")
-_LIST_SEPARATORS = re.compile(r"[,;\s]+")
+# What a call touches
 
 
-def url_host(value: str) -> str | None:
-    """The host a URL points at, or None if `value` isn't a URL.
-
-    It reads tricky URLs the way browsers do: in "https://good.example@evil.example/" the
-    host is evil.example, and a backslash ends the host just like a slash.
-    """
-    text = value.strip()
-    scheme = _SCHEME.match(text)
-    if scheme is None:
-        bare = _BARE_HOST.match(text)  # "example.com/path", with no scheme
-        return None if bare is None else bare.group(0).lower()
-    authority = _HOST_END.split(text[scheme.end() :], maxsplit=1)[0]
-    host = authority.rpartition("@")[2]
-    if host.startswith("["):  # an IPv6 address, like [::1]:8080
-        host = host.partition("]")[0] + "]"
-    else:
-        host = host.partition(":")[0]
-    return host.strip().rstrip(".").lower() or None
+def paths_of(policy: Policy, call: ToolCall) -> tuple[str, ...]:
+    """Every file a call touches, as written: what the policy says are paths, and a file:
+    address where it expects a destination, as in a fetch of file:///home/kim/.env."""
+    rule = policy.tool_rule(call.name)
+    if rule is None:
+        return ()
+    return tuple(
+        text
+        for name, text in call.argument_texts(keys=True)
+        if any(_within(name, path) for path in rule.paths)
+        or (rule.destination and _within(name, rule.destination) and is_file_url(text))
+    )
 
 
-def canonical_destination(server: str, target: Any = None) -> str:
-    """Where a call sends data, in the form destination patterns are matched against."""
-    if target is None:
-        return server.lower()
-    text = str(target).strip()
-    host = url_host(text)
-    return f"{server.lower()}:{text.lower() if host is None else host}"
-
-
-def call_destinations(server: str, value: Any = None) -> tuple[str, ...]:
-    """Every destination in a destination argument.
-
-    A value can name several destinations, as a list or as text like "a@x.example,
-    b@y.example". Each one is checked on its own, so a trusted address can't vouch for
-    an untrusted one sent alongside it.
-    """
-    if value is None:
-        return (canonical_destination(server),)
-    items = value if isinstance(value, list | tuple) else [value]
+def destinations_of(policy: Policy, call: ToolCall) -> tuple[str, ...]:
+    """Every destination of a data-sending call, each one once."""
+    rule = policy.tool_rule(call.name)
+    if rule is None or rule.destination is None:
+        return call_destinations(call.server)
     found: list[str] = []
-    for item in items:
-        text = str(item).strip()
-        pieces = [text] if url_host(text) else [p for p in _LIST_SEPARATORS.split(text) if p]
-        found.extend(canonical_destination(server, piece) for piece in pieces or [""])
-    return tuple(dict.fromkeys(found))  # unique, in order
+    for _, text in _where(rule, call):
+        people = names_people(rule.destination)
+        found.extend(call_destinations(call.server, text, recipients=people))
+    for name, text in _elsewhere(rule, call):
+        for place in other_recipients(name, text):
+            found.append(f"{call.server.lower()}:{place.lower()}")
+    named = call.arguments.get(rule.destination)
+    return tuple(dict.fromkeys(found)) or call_destinations(call.server, named)
+
+
+def destination_arguments(policy: Policy, call: ToolCall) -> tuple[str, ...]:
+    """The arguments that say where a call sends data: the one the policy names, and any
+    other that holds recipients, like a cc the policy doesn't mention."""
+    rule = policy.tool_rule(call.name)
+    if rule is None or rule.destination is None:
+        return ()
+    named = (name for name, _ in _where(rule, call))
+    others = (name for name, text in _elsewhere(rule, call) if other_recipients(name, text))
+    return tuple(dict.fromkeys((rule.destination, *named, *others)))
+
+
+def _where(rule: ToolRule, call: ToolCall) -> list[tuple[str, str]]:
+    """The texts of the argument that names the destination, as (name, text). A structured
+    one, like a list of {name, address}, holds more than places. What reads as a place is
+    all that counts then, if anything does."""
+    argument = rule.destination or ""
+    texts = [
+        (name, text)
+        for name, text in call.argument_texts(keys=True)
+        if _within(name, argument) and text.strip()
+    ]
+    places = [(name, text) for name, text in texts if name == argument or is_place(text)]
+    return places or texts
+
+
+def _elsewhere(rule: ToolRule, call: ToolCall) -> list[tuple[str, str]]:
+    """The other arguments, as (name, text)."""
+    argument = rule.destination or ""
+    texts = call.argument_texts(keys=True)
+    return [(name, text) for name, text in texts if not _within(name, argument)]
+
+
+def _within(name: str, argument: str) -> bool:
+    """Whether a text's name is `argument`, or something nested inside it."""
+    return name == argument or name.startswith(f"{argument}.")
 
 
 # Reading policy data
@@ -264,7 +319,9 @@ _TOP_KEYS = frozenset(
     }
 )
 _TOOL_KEYS = frozenset({"kind", "paths", "destination"})
-_PATH_KEYS = frozenset({"block", "ask", "exceptions", "untrusted", "disposable"})
+_PATH_KEYS = frozenset(
+    {"block", "ask", "exceptions", "untrusted", "disposable", "guarded", "confidential"}
+)
 _DESTINATION_KEYS = frozenset({"block", "ask", "internal", "approved"})
 _SESSION_KEYS = frozenset({"taint_minutes", "max_refusals", "max_destinations"})
 _EVERY_ACTION = (Action.ALLOW, Action.ASK, Action.BLOCK)
@@ -277,6 +334,8 @@ _ACTION_CHOICES: dict[str, tuple[Action, ...]] = {
     "send_personal_data": _EVERY_ACTION,
     "send_after_untrusted": _APPROVAL_AT_LEAST,  # P2
     "send_private_copy": _APPROVAL_AT_LEAST,  # P3
+    "send_after_confidential": _APPROVAL_AT_LEAST,  # P9
+    "write_after_untrusted": _EVERY_ACTION,
     "new_tool": _EVERY_ACTION,
 }
 MIN_CANARY = 8  # a shorter canary would match ordinary text
@@ -303,10 +362,12 @@ def policy_from_dict(data: Mapping[str, Any]) -> Policy:
         path_exceptions=_patterns(paths, "exceptions", "paths", path=True),
         untrusted_paths=_patterns(paths, "untrusted", "paths", path=True),
         disposable_paths=_patterns(paths, "disposable", "paths", path=True),
+        guarded_paths=_patterns(paths, "guarded", "paths", path=True),
+        confidential_paths=_patterns(paths, "confidential", "paths", path=True),
         block_destinations=_patterns(destinations, "block", "destinations"),
         ask_destinations=_patterns(destinations, "ask", "destinations"),
-        internal_destinations=_patterns(destinations, "internal", "destinations"),
-        approved_destinations=_patterns(destinations, "approved", "destinations"),
+        internal_destinations=_patterns(destinations, "internal", "destinations", trusts=True),
+        approved_destinations=_patterns(destinations, "approved", "destinations", trusts=True),
         canaries=_canaries(data.get("canaries")),
         destructive=_action(actions, "destructive", Action.ASK),
         send_outside=_action(actions, "send_outside", Action.ALLOW),
@@ -315,6 +376,8 @@ def policy_from_dict(data: Mapping[str, Any]) -> Policy:
         send_personal_data=_action(actions, "send_personal_data", Action.ASK),
         send_after_untrusted=_action(actions, "send_after_untrusted", Action.ASK),
         send_private_copy=_action(actions, "send_private_copy", Action.ASK),
+        send_after_confidential=_action(actions, "send_after_confidential", Action.ASK),
+        write_after_untrusted=_action(actions, "write_after_untrusted", Action.ALLOW),
         new_tool=_action(actions, "new_tool", Action.ASK),
         taint_minutes=_count(session, "taint_minutes", 0),
         max_refusals=_count(session, "max_refusals", 3),
@@ -374,10 +437,12 @@ def _strings(value: Any, where: str) -> list[str]:
 
 
 def _patterns(
-    section: Mapping[str, Any], key: str, where: str, *, path: bool = False
+    section: Mapping[str, Any], key: str, where: str, *, path: bool = False, trusts: bool = False
 ) -> tuple[Pattern, ...]:
     texts = _strings(section.get(key), f"{where}.{key}")
-    return tuple(compile_pattern(text, path=path) for text in texts)
+    if not path:  # destinations are matched in this form
+        texts = [clean_for_agent(text)[0] for text in texts]
+    return tuple(compile_pattern(text, path=path, trusts=trusts) for text in texts)
 
 
 def _action(actions: Mapping[str, Any], key: str, default: Action) -> Action:

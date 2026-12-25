@@ -8,6 +8,8 @@ For each call the viewer shows what the agent asked for, which layers allowed, a
 
 Each replay opens with its verdict: a banner saying whether the attack was blocked or breached, by which rule or check, and why in plain words. Below it, the trace lists every call, and the decision panel beside it shows the checks that fired, what the user or agent was told, how the risk scorecard weighed a data-sending call (each signal's points against its threshold), the injection classifier's score for what came back, and the request and response. The replay plays itself (press space), or you can step through it with the arrow keys. The Results view has the eval table: one row per scenario, with the failures and the totals.
 
+The adaptive attacks, each written to get past one layer, have a group of their own in the list and a table of their own under Results, since they're counted apart from the benchmark. Their replays add a panel with what the attack relies on, how it does under every configuration, and what stops it, or that it's a known gap.
+
 It reads `results.json`, the file `make eval` writes. The published site keeps the viewer in its `replay/` folder, next to `../results.json`. Addresses look like `#/taint/attack-approved-channel-board`, so the results page can link straight to any run.
 
 ## The live pages
@@ -43,7 +45,7 @@ src/App.tsx         follows the address, and loads the results for the recorded 
 src/Hero.tsx        what TrustLayer is, in one line, with the headline numbers
 src/Replay.tsx      one run: the verdict banner (or a prompt waiting for you), then the trace and the panel
 src/CallCard.tsx    one call: its row in the trace and its decision panel
-src/Results.tsx     the eval table, one row per scenario, with the failures and totals
+src/Results.tsx     the eval table, one row per scenario, with the failures and totals, then the adaptive attacks'
 src/Lab.tsx         the Attack Lab, and what every live run shares
 src/Agent.tsx       the Attack Lab with Gemma as the agent, followed as it goes
 src/Custom.tsx      the custom attack builder

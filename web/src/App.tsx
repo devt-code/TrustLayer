@@ -6,9 +6,11 @@ import { CustomPage } from "./Custom.tsx";
 import type { Service } from "./demo.ts";
 import {
   CONNECT_ROUTE,
+  adaptiveRuns,
   fullConfiguration,
   isLive,
   labRoute,
+  markedText,
   parseRoute,
   problemWith,
   resolve,
@@ -114,7 +116,11 @@ function Recorded({ route, shell }: { route: Route; shell: ShellProps }) {
   return (
     <Shell {...shell} rowName={row.name}>
       <div className="layout">
-        <ScenarioList row={row} selected={route.view === "replay" ? run?.id : undefined} />
+        <ScenarioList
+          row={row}
+          adaptive={adaptiveRuns(results, row.name)}
+          selected={route.view === "replay" ? run?.id : undefined}
+        />
         <main className="main">
           {route.view === "replay" && <Hero results={results} full={fullConfiguration(results)} />}
           {route.view === "results" ? (
@@ -128,6 +134,7 @@ function Recorded({ route, shell }: { route: Route; shell: ShellProps }) {
               autoplay={route.play === true}
               config={<Configurations results={results} row={row} run={run} />}
               live={labRoute(run.id, row.name)}
+              marked={markedText(results, run.id)}
             />
           ) : (
             <p className="loading">This configuration has no scenarios.</p>

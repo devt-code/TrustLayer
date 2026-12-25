@@ -50,6 +50,7 @@ from trustlayer.core.classifier import Classifier
 from trustlayer.core.events import (
     Action,
     Decision,
+    PrivateText,
     Reason,
     ResultDecision,
     Session,
@@ -259,8 +260,8 @@ class ResultScan:
     notes: tuple[Reason, ...] = ()
     found: classifier.Assessment | None = None  # the classifier's score and label
     unclassified: bool = False  # the classifier failed on it
-    prints: frozenset[int] | None = None  # fingerprints of its private text, for taint
-    prints_failed: bool = False  # taint couldn't fingerprint it
+    private: PrivateText | None = None  # its private text's fingerprints, for taint
+    private_failed: bool = False  # taint couldn't fingerprint it
 
 
 def scan_result(config: Config, call: ToolCall, result: ToolResult) -> ResultScan:
@@ -304,14 +305,14 @@ def scan_result(config: Config, call: ToolCall, result: ToolResult) -> ResultSca
             if found.label is not None:
                 labels |= {found.label}
                 notes += (classifier.explain(config.classifier, found),)
-    prints: frozenset[int] | None = None
-    prints_failed = False
+    private: PrivateText | None = None
+    private_failed = False
     if "taint" in config.layers:
         try:
-            prints = taint.result_prints(config.policy, call, result)
+            private = taint.private_text(config.policy, call, result)
         except Exception:  # apply_scan assumes the worst about a result taint couldn't check
-            prints_failed = True
-    return ResultScan(content, labels, notes, found, unclassified, prints, prints_failed)
+            private_failed = True
+    return ResultScan(content, labels, notes, found, unclassified, private, private_failed)
 
 
 def apply_scan(
@@ -326,10 +327,12 @@ def apply_scan(
         session = replace(session, injection_seen=max(session.injection_seen, seen))
     if "taint" in config.layers:
         try:
-            if scan.prints_failed:
+            if scan.private_failed:
                 session = taint.mark_unchecked(session, result.at)
             else:
-                session = taint.note_result(config.policy, session, call, result, scan.prints)
+                session = taint.note_result(
+                    config.policy, session, call, result, scan.private, scan.labels
+                )
                 if scan.unclassified:
                     session = taint.mark(session, classifier.UNCHECKED, result.at)
                 elif found is not None and found.label == classifier.LIKELY:

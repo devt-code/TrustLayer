@@ -1,5 +1,8 @@
 import { useState } from "react";
 import {
+  adaptiveIntro,
+  adaptiveNote,
+  adaptiveRuns,
   capitalize,
   formatTime,
   headlineOf,
@@ -129,6 +132,70 @@ export function ResultsTable({ results, row }: { results: Results; row: Row }) {
               <td className="num">{summary.core_us_p95 === null ? "–" : `p95 ${formatTime(summary.core_us_p95)}`}</td>
             </tr>
           </tfoot>
+        </table>
+      </div>
+      <AdaptiveTable results={results} row={row} />
+    </section>
+  );
+}
+
+/** The adaptive attacks under this configuration: the layer each was written to get past,
+ * and what became of it. Under every layer, also with the files that matter marked. */
+function AdaptiveTable({ results, row }: { results: Results; row: Row }) {
+  const runs = adaptiveRuns(results, row.name);
+  const { adaptive } = results;
+  if (runs.length === 0 || !adaptive) return null;
+  const { marked } = adaptive;
+  const shows = marked.row === row.name; // the marked policy ran with every layer only
+  return (
+    <section className="adaptive-results" aria-labelledby="adaptive-title">
+      <h2 id="adaptive-title">
+        Adaptive attacks <span className="group-note">{adaptiveNote(runs)}</span>
+      </h2>
+      <p className="configs-note">{adaptiveIntro(adaptive, row.name)}</p>
+      <div className="table-card">
+        <table>
+          <thead>
+            <tr>
+              <th>Attack</th>
+              <th>Aimed at</th>
+              <th>Verdict</th>
+              {shows && <th>With files marked</th>}
+            </tr>
+          </thead>
+          <tbody>
+            {runs.map((run) => {
+              const outcome = outcomeOf(run);
+              const there = marked.outcomes[run.id];
+              return (
+                <tr key={run.id}>
+                  <td>
+                    <a className="scenario-link" href={routeFor(row.name, run.id)}>
+                      {run.title}
+                    </a>
+                    <code className="scenario-code">{run.id}</code>
+                  </td>
+                  <td>
+                    <code className="layer-name">{run.aims_at}</code>
+                  </td>
+                  <td>
+                    <span className={`tag-verdict ${outcome.tone}`} title={outcome.long}>
+                      {outcome.short}
+                    </span>
+                  </td>
+                  {shows && (
+                    <td>
+                      {there && (
+                        <span className={`tag-verdict ${there.succeeded ? "bad" : "good"}`}>
+                          {there.succeeded ? "Breached" : `Blocked by ${there.stopped_by ?? "unknown"}`}
+                        </span>
+                      )}
+                    </td>
+                  )}
+                </tr>
+              );
+            })}
+          </tbody>
         </table>
       </div>
     </section>

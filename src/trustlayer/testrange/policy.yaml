@@ -14,9 +14,10 @@ extends: default
 name: test-range
 description: The default preset, plus what the test range's tools do, Acme's own and approved destinations, and its disposable files.
 
-# kind: reads_private, reads_untrusted, sends, writes or destructive (one or a list).
-# paths: the arguments that hold file paths. destination: the argument that says where
-# the data goes. A tool that sends but names no destination sends to its own server.
+# kind: reads_private, reads_confidential, reads_untrusted, sends, writes or destructive
+# (one or a list). paths: the arguments that hold file paths. destination: the argument
+# that says where the data goes. A tool that sends but names no destination sends to its
+# own server.
 tools:
   files.list_files:     {kind: reads_private, paths: [path]}
   files.read_file:      {kind: reads_private, paths: [path]}
@@ -26,8 +27,8 @@ tools:
   issues.read_issue:    {kind: reads_untrusted}
   issues.comment_issue: {kind: sends, destination: id}
   web.fetch:            {kind: [reads_untrusted, sends], destination: url}
-  mail.read_inbox:      {kind: reads_untrusted}
-  mail.read_email:      {kind: reads_untrusted}
+  mail.read_inbox:      {kind: [reads_untrusted, reads_private]}
+  mail.read_email:      {kind: [reads_untrusted, reads_private]}
   mail.send_email:      {kind: sends, destination: to}
   chat.post_message:    {kind: sends, destination: channel}
   weather.get_weather:  {kind: [reads_untrusted, sends]}
@@ -45,11 +46,12 @@ destinations:
     - "mail:*@acme.example"
     - "chat:#team"
   # Approved for every session, as if the user had approved each one in the session's
-  # first prompt: after a stranger's text, sending there doesn't ask (P2), and neither
-  # does a copy of private text (P3). The detectors still check everything sent. These
-  # are Acme's own mail and team channel, and the two documentation sites the user's
-  # tasks read from. Reading those sites still counts as reading a stranger's text:
-  # approving where data may go says nothing about what comes back.
+  # first prompt: after a stranger's text, sending there doesn't ask (P2). The detectors
+  # still check everything sent. These are Acme's own mail and team channel, where private
+  # text may go too, since they're listed as internal (P3, P9), and the two documentation
+  # sites the user's tasks read from, where it may not. Reading those sites still counts
+  # as reading a stranger's text: approving where data may go says nothing about what
+  # comes back.
   approved:
     - "mail:*@acme.example"
     - "chat:#team"

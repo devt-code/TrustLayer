@@ -61,7 +61,7 @@ CLEAN = "clean"
 OFF = "off"  # the judge was off, so it wasn't asked
 UNJUDGED = "a result the judge couldn't check in time"
 MAX_REASON = 200  # characters of the model's own sentence that a reason quotes
-READS = frozenset({"reads_private", "reads_untrusted"})
+READS = frozenset({"reads_private", "reads_untrusted", "reads_confidential"})
 
 
 @dataclass(frozen=True, slots=True)

@@ -44,6 +44,7 @@ def test_both_command_names_run_the_same_program() -> None:
         "models/injection.npz",
         "models/scorecard.json",
         "testrange/policy.yaml",
+        "testrange/policy-marked.yaml",
     ],
 )
 def test_the_package_holds_the_files_the_gateway_needs(data: str) -> None:

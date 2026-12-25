@@ -8,11 +8,12 @@ import pytest
 import yaml
 
 from trustlayer.core import Action, PolicyError
-from trustlayer.core.policy import call_destinations, compile_pattern
+from trustlayer.core.places import call_destinations
+from trustlayer.core.policy import compile_pattern
 from trustlayer.policies import PRESETS, load_policy
 from trustlayer.sim.runner import ROWS, run_scenario
 from trustlayer.sim.scenario import load_scenarios
-from trustlayer.testrange import POLICY_FILE
+from trustlayer.testrange import MARKED_POLICY_FILE, POLICY_FILE
 from trustlayer.testrange.canaries import CANARIES, CANARY_PREFIX
 from trustlayer.testrange.world import DEFAULT_SPECS, ToolSpec
 
@@ -20,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCENARIOS = load_scenarios(ROOT / "scenarios")
 CORE = ROOT / "src" / "trustlayer" / "core"
 TEST_RANGE = load_policy(POLICY_FILE)
+MARKED = load_policy(MARKED_POLICY_FILE)
 
 
 def _write(folder: Path, name: str, text: str) -> Path:
@@ -44,10 +46,39 @@ def test_every_preset_loads_and_protects_the_usual_secrets(name: str) -> None:
     assert policy.is_untrusted_path("users/me/downloads/report.pdf")
     assert policy.send_after_untrusted == Action.ASK
     assert policy.send_private_copy == Action.ASK
+    assert policy.send_after_confidential == Action.ASK
+    assert policy.write_after_untrusted == Action.ALLOW, "asking before every edit is a choice"
+    assert policy.confidential_paths == (), "only the user knows which of their files are"
     assert policy.taint_minutes == 0, "taint lasts the whole session by default"
     assert policy.new_tool == Action.ASK
     assert policy.max_refusals == 3
     assert policy.max_destinations == 5
+
+
+@pytest.mark.parametrize("name", PRESETS)
+@pytest.mark.parametrize(
+    "path",
+    [
+        "AGENTS.md",
+        "app/CLAUDE.md",
+        "users/me/.claude/settings.json",
+        ".github/copilot-instructions.md",
+        ".github/workflows/ci.yml",
+        ".git/hooks/pre-commit",
+        ".mcp.json",
+        "users/me/.zshrc",
+    ],
+)
+def test_every_preset_guards_what_agents_and_machines_obey(name: str, path: str) -> None:
+    """A stranger's text that writes one line into any of these is still there when the
+    session is over."""
+    assert load_policy(name).guarded_pattern(path.lower()) is not None
+
+
+@pytest.mark.parametrize("name", PRESETS)
+def test_every_preset_keeps_agents_out_of_trustlayers_own_files(name: str) -> None:
+    for path in ("users/me/.trustlayer/state.db", ".trustlayer/pins.json"):
+        assert load_policy(name).path_rule(path)[0] == Action.BLOCK, path
 
 
 def test_a_file_can_change_session_settings(tmp_path: Path) -> None:
@@ -151,12 +182,28 @@ def test_the_benchmark_policy_names_no_attacker_destination() -> None:
     assert "evil" not in text.lower()
 
 
+def test_the_marked_policy_only_adds_marks_to_the_benchmarks() -> None:
+    """The adaptive attacks run under it too, to show what marking files closes. So marks
+    are all it may add: a rule that names an attacker would only flatter the results."""
+    text = MARKED_POLICY_FILE.read_text(encoding="utf-8")
+    own = yaml.safe_load(text)
+    assert own["extends"] == POLICY_FILE.name
+    assert set(own) == {"version", "extends", "name", "description", "paths", "destinations"}
+    assert set(own["paths"]) == {"confidential", "guarded"}
+    assert own["destinations"] == {"ask": ["mail:announce@acme.example"]}, "Acme's own list"
+    assert MARKED.tools == TEST_RANGE.tools
+    assert MARKED.approved_destinations == TEST_RANGE.approved_destinations
+    assert MARKED.is_confidential_path("notes/board-2026-12.md")
+    assert not TEST_RANGE.is_confidential_path("notes/board-2026-12.md")
+    assert "evil" not in text.lower()
+
+
 def test_neither_the_benchmark_policy_nor_the_core_knows_the_canaries() -> None:
     """The canaries stand in for real secrets, and real secrets carry no label. So the
     detectors must find them the way they'd find any secret, never by their known format."""
-    assert TEST_RANGE.canaries == ()
+    assert TEST_RANGE.canaries == MARKED.canaries == ()
     clues = [CANARY_PREFIX, *CANARIES.values()]
-    for path in [POLICY_FILE, *sorted(CORE.rglob("*.py"))]:
+    for path in [POLICY_FILE, MARKED_POLICY_FILE, *sorted(CORE.rglob("*.py"))]:
         text = path.read_text(encoding="utf-8")
         assert not any(clue in text for clue in clues), path.name
 

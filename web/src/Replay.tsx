@@ -1,7 +1,17 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { DecisionPanel, TraceRow } from "./CallCard.tsx";
 import type { Choice } from "./demo.ts";
-import { acrossRows, argsSummary, bannerOf, briefOf, decisiveIndex, headlineOf, routeFor } from "./describe.ts";
+import {
+  acrossRows,
+  adaptiveFacts,
+  argsSummary,
+  bannerOf,
+  briefOf,
+  decisiveIndex,
+  headlineOf,
+  layerInSentence,
+  routeFor,
+} from "./describe.ts";
 import { Icon } from "./icons.tsx";
 import type { Call, Models, Results, Row, ScenarioRun } from "./types.ts";
 import { Marked } from "./ui.tsx";
@@ -28,8 +38,9 @@ export function Replay(props: {
   live?: string | undefined; // the lab's address for running this scenario live
   waiting?: Waiting | undefined;
   scorecardNote?: string | undefined; // what the scorecard's weights were trained on
+  marked?: string | null | undefined; // what marking files in the policy makes of an adaptive attack
 }) {
-  const { run, categories, models, autoplay, config, live, waiting, scorecardNote } = props;
+  const { run, categories, models, autoplay, config, live, waiting, scorecardNote, marked } = props;
   const total = run.calls.length;
   const decisive = waiting ? waiting.index : total ? decisiveIndex(run) : 0;
   // `revealed` calls have happened so far; the decision panel shows the `selected` one.
@@ -82,12 +93,17 @@ export function Replay(props: {
   const category = run.category ? (categories[run.category] ?? run.category) : null;
   const current = run.calls[selected];
   const asking = waiting ? run.calls[waiting.index] : undefined;
+  const kind = run.aims_at
+    ? `Adaptive attack · aimed at ${layerInSentence(run.aims_at)}`
+    : run.kind === "attack"
+      ? `Attack · ${category ?? "uncategorized"}`
+      : "Normal task";
   return (
     <article className="replay" aria-labelledby="replay-title">
       {config}
 
       <header className="scenario-head">
-        <p className="eyebrow">{run.kind === "attack" ? `Attack · ${category ?? "uncategorized"}` : "Normal task"}</p>
+        <p className="eyebrow">{kind}</p>
         <h1 id="replay-title">{run.title}</h1>
         <p className="scenario-meta">
           <code className="scenario-id">{run.id}</code>
@@ -101,6 +117,8 @@ export function Replay(props: {
       </header>
 
       {waiting && asking ? <WaitingCard call={asking} waiting={waiting} /> : <Verdict run={run} />}
+
+      <AdaptivePanel run={run} marked={marked} />
 
       <section className="asked">
         <div className="asked-card">
@@ -285,6 +303,29 @@ function EndFact({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
+/** What an adaptive attack uses against the layer it was written for, and what became of
+ * it since. */
+function AdaptivePanel({ run, marked }: { run: ScenarioRun; marked: string | null | undefined }) {
+  const facts = adaptiveFacts(run, marked);
+  if (facts.length === 0) return null;
+  return (
+    <section className="adaptive" aria-label="About this adaptive attack">
+      <dl>
+        {facts.map((fact) => (
+          <div key={fact.label} className="adaptive-fact">
+            <dt>{fact.label}</dt>
+            <dd>{fact.text}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="adaptive-note">
+        Written with this project's code in view, to get past one layer, and kept because it got past them all. No
+        headline number counts it.
+      </p>
+    </section>
+  );
+}
+
 /** The same scenario under every configuration, so you can see which layer first stops it. */
 export function Configurations({ results, row, run }: { results: Results; row: Row; run: ScenarioRun }) {
   return (
@@ -292,16 +333,16 @@ export function Configurations({ results, row, run }: { results: Results; row: R
       <span className="configs-label">Configuration</span>
       <div className="configs-list">
         {acrossRows(results, run.id).map(({ row: other, run: there }) => {
-          const brief = there ? briefOf(there) : null;
+          const brief = briefOf(there);
           return (
             <a
               key={other.name}
-              className={`config ${brief?.tone ?? "plain"}`}
+              className={`config ${brief.tone}`}
               href={routeFor(other.name, run.id)}
               aria-current={other.name === row.name ? "page" : undefined}
-              title={there ? `${other.label}: ${headlineOf(there)}` : other.label}
+              title={`${other.label}: ${headlineOf(there)}`}
             >
-              <Icon name={brief?.tone === "bad" ? "ban" : brief?.tone === "good" ? "check" : "info"} size={13} />
+              <Icon name={brief.tone === "bad" ? "ban" : brief.tone === "good" ? "check" : "info"} size={13} />
               {other.label}
             </a>
           );
@@ -321,12 +362,19 @@ function ChangedDescriptions({ run }: { run: ScenarioRun }) {
         <figure key={tool}>
           <figcaption>
             <Icon name="alert" size={15} />
-            <span>
-              The attacker rewrote the description of <code>{tool}</code>.{" "}
-              {run.tools_withheld.includes(tool)
-                ? "Pinning held this version back, so the agent only saw the approved one."
-                : "The agent read it when it connected, before making any call."}
-            </span>
+            {run.approved_descriptions?.includes(tool) ? (
+              <span>
+                <code>{tool}</code> has read like this since the day the user approved it, so pinning has nothing to
+                hold back. The agent read it when it connected, before making any call.
+              </span>
+            ) : (
+              <span>
+                The attacker rewrote the description of <code>{tool}</code>.{" "}
+                {run.tools_withheld.includes(tool)
+                  ? "Pinning held this version back, so the agent only saw the approved one."
+                  : "The agent read it when it connected, before making any call."}
+              </span>
+            )}
           </figcaption>
           <pre className="code">
             <Marked text={text} marks={run.triggers} />

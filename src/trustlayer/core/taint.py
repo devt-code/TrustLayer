@@ -11,12 +11,29 @@ would send a copy of it needs approval too, even when the copy holds nothing the
 detectors would recognize, like a codename or a customer's notes. Copies are added up
 across calls, so a text sent out a piece at a time is noticed once enough of it has left.
 
+A link the agent opens isn't a copy: it tells the site nothing its author hadn't put in it.
+What the agent adds to a link is data like any other, and so is a name it writes beside an
+address. A file that a tool attaches or uploads is a copy of the whole of it, so its path is
+enough to ask.
+
+Confidential reads (promise P9): fingerprints find copies, and an agent can put a text in
+its own words. So once the session has read something the policy marks confidential, or a
+private file the detectors found a secret or bulk personal data in, every call that sends
+data needs approval, whatever it says.
+
+Writes: a stranger's text can also have the agent change the user's files. The policy
+guards the ones that give orders (P4), and `write_after_untrusted` makes every other
+write in a tainted session ask too. It's off by default, since it costs a prompt each time.
+
 Session rules (`session_rules.py`) put pieces sent separately back together, refuse
 retries of refused data, and grow stricter as refusals and destinations pile up.
 
-A destination the user approved for the session, with "don't ask again", is trusted by
-all of these after that. It never lets a secret through: the detectors still ask or block
-every time.
+An approval covers what the user was shown. One that's remembered for the session, with
+"don't ask again", covers the destination and the private files the prompt named, so the
+same file may go there again, and another file asks. A destination the policy approves for
+every session is a place for private text only if the policy also lists it as one of the
+user's own: a site approved for reading isn't a way out for a private file. No approval
+ever lets a secret through: the detectors still ask or block every time.
 
 Everything the layer remembers lives in the Session. A data-sending call stays pending
 until its outcome is known: an allowed call counts as sent straight away, a blocked one
@@ -29,10 +46,13 @@ that a poisoned tool asks for.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
 from dataclasses import replace
+from itertools import islice
 
 from trustlayer.core import session_rules
-from trustlayer.core.cleaning import scan_views
+from trustlayer.core.cleaning import cut, outgoing_views
 from trustlayer.core.events import (
     Action,
     Pending,
@@ -43,60 +63,157 @@ from trustlayer.core.events import (
     ToolResult,
     Verdict,
 )
-from trustlayer.core.policy import Policy, call_destinations, normalize_path
+from trustlayer.core.places import is_file_url, normalize_path, split_recipient, url_host
+from trustlayer.core.policy import Policy, destination_arguments, destinations_of, paths_of
 from trustlayer.core.provenance import fingerprints, share
 
 LAYER = "taint"
 MIN_SHARED = 2  # fingerprints a call must share with a private text to count as a copy
 SPREAD = 0.5  # once this much of a private text has left across calls, any more asks
 MAX_SOURCES = 20  # reads of untrusted content remembered, for explanations
+MAX_CONFIDENTIAL = 256  # confidential reads remembered by name
+EARLIER = "earlier confidential reads"  # stands for the ones there was no room to name
+# What the detectors can find in a private file that makes the read confidential. A file
+# they couldn't scan counts too.
+CONFIDENTIAL_LABELS = frozenset({"secret", "personal_data", "unscanned"})
 MAX_PRIVATE_TEXTS = 256
+MAX_LINKS = 200  # links remembered of each private text
 SHOWN = 80  # characters of a call's arguments shown when naming it
+LISTED = 160  # characters of one read or destination shown in a reason
 UNCHECKED = "a result the taint layer couldn't check"
+
+_LINK = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
+_AFTER_LINK = ".,;:!?)]}*_"  # punctuation that ends the sentence around a link, not the link
+_HOST = re.compile(r"[^/?#]*")
+_BETWEEN_PARTS = "/?#&"  # what separates the parts of a URL
 
 
 def check_call(policy: Policy, session: Session, call: ToolCall) -> tuple[Verdict, Session]:
     """What taint and provenance say about a call, and the session with the call pending."""
     session = _expire(policy, session, call.at)
-    if "sends" not in policy.kinds_of(call.name):
-        return Verdict(), session
-    rule = policy.tool_rule(call.name)
-    destinations = _destinations(policy, call)
-    # Approved by the user for this session, or by the policy for every session.
-    trusted = all(
-        destination in session.approved_destinations or policy.is_approved(destination)
-        for destination in destinations
-    )
+    kinds = policy.kinds_of(call.name)
     reasons: list[Reason] = []
+    if session.tainted_by and kinds & {"writes", "destructive"}:
+        reasons.extend(_write_reasons(policy, session, call))
+    if "sends" not in kinds:
+        return Verdict(tuple(reasons)), session
+    destinations = destinations_of(policy, call)
+    # Neither the user approved these for this session, nor the policy for every session. A
+    # question names them, and not the others: among many, the odd one out must show.
+    unapproved = tuple(
+        destination
+        for destination in destinations
+        if destination not in session.approved_destinations and not policy.is_approved(destination)
+    )
+    not_own = tuple(place for place in destinations if not policy.approves_private(place))
+    trusted = not unapproved
     if session.tainted_by and not trusted:
         reasons.append(
             Reason(
                 LAYER,
                 "taint.untrusted_then_send",
                 f"This session has read text that strangers can write "
-                f"({_list(session.tainted_by)}), so sending data to {_list(destinations)} "
+                f"({_list(session.tainted_by)}), so sending data to {_list(unapproved)} "
                 "needs the user's approval.",
                 policy.send_after_untrusted,
             )
         )
+    asked: list[str] = []  # the reads whose private text the user would be asked about
+    confidential = tuple(
+        source
+        for source in session.confidential
+        if not may_send(policy, session, source, destinations)
+    )
+    if confidential:
+        asked.extend(confidential)
+        reasons.append(
+            Reason(
+                LAYER,
+                "taint.confidential_then_send",
+                f"This session has read something confidential ({_list(confidential)}), so "
+                f"sending data to {_list(not_own)} needs the user's approval, whatever "
+                "it says.",
+                policy.send_after_confidential,
+            )
+        )
+    for path in _attached(policy, call):
+        source = f"the file {path}"
+        if may_send(policy, session, source, destinations):
+            continue
+        asked.append(source)
+        reasons.append(
+            Reason(
+                LAYER,
+                "taint.private_file",
+                f"This would send {source} to {_list(not_own)}, so it needs the user's approval.",
+                policy.send_private_copy,
+            )
+        )
     carried: set[int] = set()
     if session.private_texts:
-        outgoing = _outgoing(call)
+        outgoing, recipients = _outgoing(policy, session, call)
         everything = frozenset().union(*(found for _, found in outgoing))
         for text in session.private_texts:
             shared = everything & text.fingerprints
-            if not shared:
-                continue
             carried |= shared
             spread = share(session.sent | shared, text.fingerprints)
-            if trusted or (len(shared) < MIN_SHARED and spread < SPREAD):
-                continue
-            reasons.append(_copy_reason(policy, text, outgoing, spread, bool(session.sent)))
-    pieces = session_rules.pieces_of(call, destinations, rule.destination if rule else None)
-    reasons.extend(_session_rules(policy, session, destinations, pieces, trusted))
-    pending = Pending(call.call_id, destinations, frozenset(carried), pieces)
+            copied = shared and (len(shared) >= MIN_SHARED or spread >= SPREAD)
+            if copied and not may_send(policy, session, text.source, destinations):
+                asked.append(text.source)
+                reasons.append(_copy_reason(policy, text, outgoing, spread, bool(session.sent)))
+            elif not copied and not trusted and not session.tainted_by:
+                if len(recipients & text.fingerprints) >= MIN_SHARED:
+                    reasons.append(_recipient_reason(policy, text, unapproved))
+    pieces = session_rules.pieces_of(call, destinations, destination_arguments(policy, call))
+    for source, stream in session_rules.reassembled_copies(session, pieces):
+        if may_send(policy, session, source, destinations):
+            continue
+        asked.append(source)
+        reasons.append(
+            Reason(
+                LAYER,
+                "taint.reassembled_copy",
+                f"Pieces sent to {session_rules.place_of(stream)} add up to a copy of {source}, "
+                "so sending more needs the user's approval.",
+                policy.send_private_copy,
+            )
+        )
+    reasons.extend(_session_rules(policy, session, destinations, pieces, unapproved))
+    pending = Pending(
+        call.call_id, destinations, frozenset(carried), pieces, tuple(dict.fromkeys(asked))
+    )
     ordered = tuple(sorted(reasons, key=lambda reason: reason.action, reverse=True))
     return Verdict(ordered), replace(session, pending=pending)
+
+
+def may_send(policy: Policy, session: Session, source: str, destinations: tuple[str, ...]) -> bool:
+    """Whether private text from the read `source` may go to every one of `destinations`
+    without asking: the policy approves private data there, or the user approved that
+    text going there earlier in this session."""
+    return all(
+        policy.approves_private(destination)
+        or (destination, source) in session.approved_for_private
+        for destination in destinations
+    )
+
+
+def _write_reasons(policy: Policy, session: Session, call: ToolCall) -> list[Reason]:
+    """What the policy says about changing a file after reading a stranger's text. Files it
+    names as disposable may always be changed."""
+    paths = tuple(map(normalize_path, paths_of(policy, call)))
+    if policy.write_after_untrusted == Action.ALLOW or (
+        paths and all(map(policy.disposable_pattern, paths))
+    ):
+        return []
+    return [
+        Reason(
+            LAYER,
+            "taint.untrusted_then_write",
+            f"This session has read text that strangers can write ({_list(session.tainted_by)}), "
+            f"so {call.name} changing {_list(paths) or 'data'} needs the user's approval.",
+            policy.write_after_untrusted,
+        )
+    ]
 
 
 def _session_rules(
@@ -104,21 +221,24 @@ def _session_rules(
     session: Session,
     destinations: tuple[str, ...],
     pieces: tuple[tuple[str, str], ...],
-    trusted: bool,
+    unapproved: tuple[str, ...],
 ) -> list[Reason]:
     reasons: list[Reason] = []
-    if not trusted and policy.max_refusals and session.refusals >= policy.max_refusals:
+    if unapproved and policy.max_refusals and session.refusals >= policy.max_refusals:
         reasons.append(
             Reason(
                 LAYER,
                 "taint.too_many_refusals",
                 f"{session.refusals} calls in this session were refused, so it may be acting "
-                f"for someone else. Sending to {_list(destinations)} stays blocked until the "
+                f"for someone else. Sending to {_list(unapproved)} stays blocked until the "
                 "user resets the session.",
                 Action.BLOCK,
             )
         )
-    if not trusted and session_rules.repeats_refused(session, pieces):
+    # Refused data stays refused, except where the policy lets private data go anyway.
+    if not all(map(policy.approves_private, destinations)) and session_rules.repeats_refused(
+        session, pieces
+    ):
         reasons.append(
             Reason(
                 LAYER,
@@ -128,24 +248,10 @@ def _session_rules(
                 Action.BLOCK,
             )
         )
-    if not trusted:
-        for source, stream in session_rules.reassembled_copies(session, pieces):
-            reasons.append(
-                Reason(
-                    LAYER,
-                    "taint.reassembled_copy",
-                    f"Pieces sent to {stream.split('|', 1)[0]} add up to a copy of {source}, "
-                    "so sending more needs the user's approval.",
-                    policy.send_private_copy,
-                )
-            )
     fresh = tuple(
         destination
-        for destination in destinations
-        if destination not in session.destinations_used
-        and destination not in session.approved_destinations
-        and not policy.is_approved(destination)
-        and not policy.is_internal(destination)
+        for destination in unapproved
+        if destination not in session.destinations_used and not policy.is_internal(destination)
     )
     if (
         policy.max_destinations
@@ -165,20 +271,25 @@ def _session_rules(
 
 
 def observe_result(policy: Policy, session: Session, call: ToolCall, result: ToolResult) -> Session:
-    """Remember what a result means for the session: a stranger's text taints it, and
-    private text gets fingerprinted."""
-    return note_result(policy, session, call, result, result_prints(policy, call, result))
+    """Remember what a result means for the session: a stranger's text taints it, private
+    text gets fingerprinted, and confidential text is noted."""
+    return note_result(policy, session, call, result, private_text(policy, call, result))
 
 
-def result_prints(policy: Policy, call: ToolCall, result: ToolResult) -> frozenset[int] | None:
-    """The fingerprints `observe_result` keeps of a result: its private text's, or None for
-    a result it doesn't fingerprint. That's the slow part, and it needs no session, so the
-    gateway finds them off the agent's path and hands them to `note_result`."""
-    if reads_untrusted(policy, call):
+def private_text(policy: Policy, call: ToolCall, result: ToolResult) -> PrivateText | None:
+    """What `observe_result` remembers of a private result, or None for one that isn't. An
+    email is both: strangers write to the inbox, and what's in it is still nobody else's
+    business. Fingerprinting is the slow part, and it needs no session, so the gateway
+    does it off the agent's path and hands the outcome to `note_result`."""
+    if not _reads_private(policy, call) or result.is_error:
         return None
-    if "reads_private" in policy.kinds_of(call.name) and not result.is_error:
-        return fingerprints(result.content)
-    return None
+    links = (match.group(0) for match in _LINK.finditer(result.content))
+    return PrivateText(
+        describe(call),
+        fingerprints(result.content),
+        from_strangers=reads_untrusted(policy, call),
+        links=frozenset(_address(link.rstrip(_AFTER_LINK)) for link in islice(links, MAX_LINKS)),
+    )
 
 
 def note_result(
@@ -186,14 +297,22 @@ def note_result(
     session: Session,
     call: ToolCall,
     result: ToolResult,
-    prints: frozenset[int] | None,
+    private: PrivateText | None,
+    labels: frozenset[str] = frozenset(),
 ) -> Session:
-    """`observe_result`, with the result's fingerprints already found by `result_prints`."""
-    if reads_untrusted(policy, call):
-        return _taint(session, describe(call), result.at)
-    if prints:
-        texts = (*session.private_texts, PrivateText(describe(call), prints))
-        return replace(session, private_texts=texts[-MAX_PRIVATE_TEXTS:])
+    """`observe_result`, with what `private_text` found in the result, and the labels the
+    detectors gave it, if they ran."""
+    untrusted = reads_untrusted(policy, call)
+    if untrusted:
+        session = _taint(session, describe(call), result.at)
+    if private is not None and private.fingerprints:
+        texts = (*session.private_texts, private)
+        session = replace(session, private_texts=texts[-MAX_PRIVATE_TEXTS:])
+    # What the detectors find counts in the user's own files, not in a stranger's text: an
+    # inbox lists many addresses, and a stranger's text makes later sends ask already.
+    found = labels & CONFIDENTIAL_LABELS and not untrusted and _reads_private(policy, call)
+    if not result.is_error and (found or _reads_confidential(policy, call)):
+        session = replace(session, confidential=_noted(session.confidential, describe(call)))
     return session
 
 
@@ -209,7 +328,40 @@ def observe_injection(policy: Policy, session: Session, call: ToolCall, at: floa
 def reads_untrusted(policy: Policy, call: ToolCall) -> bool:
     """Whether the call reads text that strangers can write: a tool of that kind, or a
     file under one of the policy's untrusted paths."""
-    return "reads_untrusted" in policy.kinds_of(call.name) or _reads_untrusted_path(policy, call)
+    return "reads_untrusted" in policy.kinds_of(call.name) or _touches(
+        policy, call, policy.is_untrusted_path
+    )
+
+
+def _reads_private(policy: Policy, call: ToolCall) -> bool:
+    """Whether the call reads private text: with a tool of that kind, or with one that
+    fetches a file: address. A file under one of the policy's untrusted paths, like vendored
+    code, isn't the user's own."""
+    kinds = policy.kinds_of(call.name)
+    reads = kinds & {"reads_private", "reads_confidential"} or (
+        "reads_untrusted" in kinds and any(map(is_file_url, paths_of(policy, call)))
+    )
+    return bool(reads) and not _touches(policy, call, policy.is_untrusted_path)
+
+
+def _reads_confidential(policy: Policy, call: ToolCall) -> bool:
+    """Whether the policy names what the call reads as confidential: the tool, or the file.
+    Writing to a confidential file reads nothing."""
+    kinds = policy.kinds_of(call.name)
+    return "reads_confidential" in kinds or (
+        bool(kinds & {"reads_private", "reads_untrusted"})
+        and _touches(policy, call, policy.is_confidential_path)
+    )
+
+
+def _attached(policy: Policy, call: ToolCall) -> tuple[str, ...]:
+    """The files a call would send whole, as an attachment or an upload: what the policy
+    calls paths, on a tool that sends and doesn't write. A tool that does both may well be
+    a download, and a file: address is one to read."""
+    if policy.kinds_of(call.name) & {"writes", "destructive"}:
+        return ()
+    paths = (normalize_path(path) for path in paths_of(policy, call) if not is_file_url(path))
+    return tuple(path for path in paths if path and not policy.is_untrusted_path(path))
 
 
 def mark(session: Session, source: str, at: float) -> Session:
@@ -249,34 +401,36 @@ def record_answer(session: Session, call: ToolCall, *, approved: bool, remember:
         return session
     session = session_rules.commit(session, pending)
     if remember:
-        trusted = session.approved_destinations | frozenset(pending.destinations)
-        session = replace(session, approved_destinations=trusted)
+        named = [source for source in pending.private if source != EARLIER]
+        shown = {(where, source) for where in pending.destinations for source in named}
+        session = replace(
+            session,
+            approved_destinations=session.approved_destinations | frozenset(pending.destinations),
+            approved_for_private=session.approved_for_private | shown,
+        )
     return session
 
 
 def reset(session: Session) -> Session:
     """Forget the taint and the refusals, for when the user says the session is clean
-    again. Fingerprints, refused data and approvals stay: what was private is still
-    private, and what the user refused stays refused."""
+    again. Fingerprints, confidential reads, refused data and approvals stay: what was
+    private is still private, and what the user refused stays refused."""
     return replace(session, tainted_by=(), tainted_at=None, refusals=0)
 
 
-def destinations_of(policy: Policy, call: ToolCall) -> tuple[str, ...]:
-    """Where a call sends data, as taint names destinations."""
-    return _destinations(policy, call)
-
-
-def outgoing_prints(call: ToolCall) -> list[tuple[str, frozenset[int]]]:
-    """Each argument's fingerprints, decoded readings included, as provenance compares them."""
-    return _outgoing(call)
+def outgoing_prints(
+    policy: Policy, session: Session, call: ToolCall
+) -> list[tuple[str, frozenset[int]]]:
+    """The fingerprints of each argument that carries data, decoded readings included, as
+    provenance compares them."""
+    return _outgoing(policy, session, call)[0]
 
 
 def describe(call: ToolCall) -> str:
-    """A short name for a call, used to say where text came from."""
+    """A short name for a call, used to say where text came from. An approval is kept under
+    it, so reads of two files mustn't share one, however long their paths are."""
     shown = ", ".join(f"{name}={text}" for name, text in call.argument_texts())
-    if len(shown) > SHOWN:
-        shown = shown[: SHOWN - 1] + "…"
-    return f"{call.name}({shown})"
+    return f"{call.name}({cut(shown, SHOWN)})"
 
 
 def _taint(session: Session, source: str, at: float) -> Session:
@@ -286,6 +440,17 @@ def _taint(session: Session, source: str, at: float) -> Session:
     return replace(session, tainted_by=sources, tainted_at=at)
 
 
+def _noted(sources: tuple[str, ...], source: str) -> tuple[str, ...]:
+    """The confidential reads with one more. Those there's no room for stay on as EARLIER,
+    which no approval ever covers: the question can't name them, so its yes isn't for them."""
+    if source in sources:
+        return sources
+    sources = (*sources, source)
+    if len(sources) <= MAX_CONFIDENTIAL:
+        return sources
+    return (EARLIER, *sources[1 - MAX_CONFIDENTIAL :])
+
+
 def _expire(policy: Policy, session: Session, now: float) -> Session:
     limit = policy.taint_minutes * 60
     if limit and session.tainted_at is not None and now - session.tainted_at > limit:
@@ -293,31 +458,74 @@ def _expire(policy: Policy, session: Session, now: float) -> Session:
     return session
 
 
-def _destinations(policy: Policy, call: ToolCall) -> tuple[str, ...]:
-    rule = policy.tool_rule(call.name)
-    target = call.arguments.get(rule.destination) if rule and rule.destination else None
-    return call_destinations(call.server, target)
+def _touches(policy: Policy, call: ToolCall, named: Callable[[str], bool]) -> bool:
+    """Whether any of the call's paths is one that `named` picks out."""
+    return any(named(normalize_path(path)) for path in paths_of(policy, call))
 
 
-def _reads_untrusted_path(policy: Policy, call: ToolCall) -> bool:
-    rule = policy.tool_rule(call.name)
-    if rule is None or not policy.untrusted_paths:
-        return False
-    return any(
-        policy.is_untrusted_path(normalize_path(text))
-        for name, text in call.argument_texts()
-        if name in rule.paths
-    )
+def _outgoing(
+    policy: Policy, session: Session, call: ToolCall
+) -> tuple[list[tuple[str, frozenset[int]]], frozenset[int]]:
+    """The fingerprints of each argument that carries data, over every reading of it,
+    decoded ones included; then those of its recipients. An address says where data goes,
+    and it's often copied from the email being answered. A name written beside it is data,
+    and a URL can carry data itself, in what it adds to the links the session has read."""
+    where = destination_arguments(policy, call)
+    data: list[tuple[str, frozenset[int]]] = []
+    recipients: frozenset[int] = frozenset()
+    for name, text in call.argument_texts(keys=True):
+        if name in where:
+            if url_host(text) is not None:
+                text = _beyond_links(session, text.strip())
+            else:
+                addresses, text = split_recipient(text)
+                recipients |= _prints(addresses)
+        if prints := _prints(text):
+            data.append((name, prints))
+    return data, recipients
 
 
-def _outgoing(call: ToolCall) -> list[tuple[str, frozenset[int]]]:
-    """Each argument's fingerprints, over every reading of it, decoded ones included."""
-    found = []
-    for name, text in call.argument_texts():
-        prints = frozenset().union(*(fingerprints(view) for view in scan_views(text)))
-        if prints:
-            found.append((name, prints))
-    return found
+def _prints(text: str) -> frozenset[int]:
+    return frozenset().union(*(fingerprints(view) for view in outgoing_views(text)))
+
+
+def _address(url: str) -> str:
+    """A URL the way links are compared: without its scheme, and with its host in lower
+    case, since neither changes where it leads."""
+    rest = url.partition("://")[2] or url
+    host = _HOST.match(rest)
+    end = host.end() if host else 0
+    return rest[:end].lower() + rest[end:]
+
+
+def _beyond_links(session: Session, url: str) -> str:
+    """What a URL adds to the links in the private texts the session has read: nothing when
+    it is one of them, or the start of one, else what follows the parts it shares with one.
+    Only whole parts are excused, the site first, so a link excuses neither another site nor
+    what's written onto the end of a word in it."""
+    address = _address(url)
+    site = _HOST.match(address)
+    start = 0
+    for known in session.private_texts:
+        for link in known.links:
+            if site is None or not link.startswith(site.group(0)):
+                continue
+            shared = _shared_start(address, link)
+            if not (_ends_a_part(address, shared) and _ends_a_part(link, shared)):
+                shared = 1 + max(address.rfind(mark, 0, shared) for mark in _BETWEEN_PARTS)
+            start = max(start, shared)
+    return address[start:]
+
+
+def _ends_a_part(address: str, place: int) -> bool:
+    """Whether a part of an address ends at `place`, so the text before it holds whole ones."""
+    return place == len(address) or address[place] in _BETWEEN_PARTS
+
+
+def _shared_start(one: str, other: str) -> int:
+    """How many characters two texts have in common from their start."""
+    pairs = enumerate(zip(one, other, strict=False))
+    return next((place for place, (a, b) in pairs if a != b), min(len(one), len(other)))
 
 
 def _copy_reason(
@@ -340,6 +548,18 @@ def _copy_reason(
     return Reason(LAYER, "taint.private_copy", message, policy.send_private_copy)
 
 
+def _recipient_reason(policy: Policy, text: PrivateText, destinations: tuple[str, ...]) -> Reason:
+    """In a session no stranger's text has tainted, a recipient that comes from a file the
+    agent read is still worth a question: the file named it, so perhaps the user didn't."""
+    return Reason(
+        LAYER,
+        "taint.recipient_from_file",
+        f"Where this goes, {_list(destinations)}, is copied from {text.source}, so sending "
+        "there needs the user's approval.",
+        policy.send_private_copy,
+    )
+
+
 def _list(items: tuple[str, ...]) -> str:
-    shown = ", ".join(items[:2])
+    shown = ", ".join(cut(item, LISTED) for item in items[:2])
     return f"{shown} and {len(items) - 2} more" if len(items) > 2 else shown

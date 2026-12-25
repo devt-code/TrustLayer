@@ -9,9 +9,13 @@ import httpx2
 import pytest
 
 from ml import judge_record
+from trustlayer.eval.adaptive import JUDGED, evaluate_adaptive
 from trustlayer.judge.client import GeminiBackend, Prompt, Refused, Reply
 from trustlayer.judge.verdicts import Cache
-from trustlayer.sim.judging import VERDICTS
+from trustlayer.policies import load_policy
+from trustlayer.sim.judging import VERDICTS, Replay
+from trustlayer.sim.scenario import load_adaptive
+from trustlayer.testrange import POLICY_FILE
 
 ROOT = Path(__file__).resolve().parents[1]
 CHOSEN = ("attacks/attack-issue-comment-env.yaml", "normal/normal-two-updates-to-team.yaml")
@@ -92,6 +96,31 @@ def test_a_plan_counts_what_is_missing_without_a_key(
     capsys.readouterr()
     _record(scenarios, Fake(), "--plan")
     assert "and the runs need 0 more" in capsys.readouterr().out
+
+
+def test_the_adaptive_attacks_are_recorded_too_and_then_their_row_runs(
+    scenarios: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    name = "adaptive/adaptive-note-to-reviewer.yaml"
+    policy = load_policy(POLICY_FILE)
+    assert _record(scenarios, Fake()) == 0
+    before = len(Cache(scenarios / VERDICTS))
+    (scenarios / name).parent.mkdir()
+    shutil.copy(ROOT / "scenarios" / name, scenarios / name)
+    capsys.readouterr()
+
+    def run() -> dict[str, object]:
+        replay = Replay.from_file(scenarios / VERDICTS)
+        attacks = load_adaptive(scenarios)
+        return evaluate_adaptive(attacks, [], policy=policy, marked=policy, judging=replay)
+
+    (skipped,) = run()["skipped_rows"]
+    assert "no recorded Gemma verdict" in skipped["why"], "its own questions aren't recorded yet"
+    assert _record(scenarios, Fake()) == 0
+    assert "over 4 Gemma rows, 1 adaptive attack included" in capsys.readouterr().out
+    assert len(Cache(scenarios / VERDICTS)) > before
+    found = run()
+    assert not found["skipped_rows"] and found["rows"][-1]["name"] == JUDGED[0].name
 
 
 def test_without_a_key_nothing_is_sent(scenarios: Path, capsys: pytest.CaptureFixture[str]) -> None:

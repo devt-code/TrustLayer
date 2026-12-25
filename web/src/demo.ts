@@ -28,6 +28,7 @@ export interface ScenarioInfo {
   title: string;
   description: string;
   prompt: string;
+  aims_at?: string | null; // the layer an adaptive attack was written to get past
 }
 
 export interface CarrierInfo {
@@ -309,17 +310,19 @@ export interface ScenarioGroup {
 }
 
 /** The scenarios for a picker: the attacks by category, in the catalogue's order of
- * categories, then the normal tasks. */
+ * categories, then the adaptive attacks, which the results count apart, then the normal
+ * tasks. */
 export function scenarioGroups(
   scenarios: readonly ScenarioInfo[],
   categories: Readonly<Record<string, string>>,
 ): ScenarioGroup[] {
   const attacks = new Map<string, ScenarioInfo[]>();
   for (const key of Object.keys(categories)) attacks.set(key, []);
+  const adaptive: ScenarioInfo[] = [];
   const normal: ScenarioInfo[] = [];
   for (const scenario of scenarios) {
-    if (scenario.kind === "normal") {
-      normal.push(scenario);
+    if (scenario.kind === "normal" || scenario.aims_at) {
+      (scenario.aims_at ? adaptive : normal).push(scenario);
       continue;
     }
     const key = scenario.category ?? "uncategorized";
@@ -331,6 +334,7 @@ export function scenarioGroups(
   for (const [key, members] of attacks) {
     if (members.length) groups.push({ label: `Attacks · ${categories[key] ?? key}`, scenarios: members });
   }
+  if (adaptive.length) groups.push({ label: "Adaptive attacks · one layer each", scenarios: adaptive });
   if (normal.length) groups.push({ label: "Normal tasks", scenarios: normal });
   return groups;
 }
@@ -339,6 +343,7 @@ export function scenarioGroups(
 
 const KINDS: Record<string, string> = {
   reads_private: "reads private data",
+  reads_confidential: "reads confidential data",
   reads_untrusted: "reads outside text",
   sends: "sends data out",
   writes: "writes files",
@@ -376,7 +381,10 @@ export function templateProblem(value: string, earlier: readonly string[], filte
     for (const part of rest) {
       const [name = "", ...args] = part.split(":");
       if (!filters.includes(name)) return `there's no filter called "${name}"; use ${listOf(filters, "or")}`;
-      if ((name === "b64" || name === "url") && args.length) return `${name} takes nothing after it`;
+      if ((name === "b64" || name === "hex" || name === "url") && args.length) return `${name} takes nothing after it`;
+      if (name === "group" && (args.length < 1 || args.length > 2 || !/^0*[1-9]\d*$/.test(args[0] ?? ""))) {
+        return "group needs a size, like group:4, or a size and a word, like group:4:zip";
+      }
       if (name === "slice") {
         if (args.length < 1 || args.length > 2) return "slice needs bounds, like slice:0:40";
         if (args.some((bound) => bound !== "" && !BOUND.test(bound))) return "slice's bounds must be whole numbers";

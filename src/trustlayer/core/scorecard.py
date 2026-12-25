@@ -17,8 +17,9 @@ The signals, and the attacks each one is for:
 
     tainted          the session has read a stranger's text: poisoned issues, emails, pages
     injection_seen   the classifier labelled a result an injection: 1 likely, 0.5 possible
-    copied           the largest share of an argument copied from one private text
-    spread           the largest share of a private text that would have left the session
+    copied           the largest share of an argument copied from one of the user's files,
+                     where that file may not go unasked
+    spread           the largest share of such a file that would have left the session
     new_destination  a destination the session hasn't sent to, unapproved and not internal
     external         a destination outside the organization
     destinations     log(1 + places the session has sent data to): scattered destinations
@@ -36,10 +37,11 @@ import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from trustlayer.core import detectors, taint
+from trustlayer.core import detectors, session_rules, taint
 from trustlayer.core.cleaning import decoded_views
 from trustlayer.core.events import Action, Reason, Session, ToolCall, Verdict
-from trustlayer.core.policy import Policy, url_host
+from trustlayer.core.places import url_host
+from trustlayer.core.policy import Policy, destination_arguments, destinations_of
 from trustlayer.core.provenance import GUARANTEED, share
 
 LAYER = "scorecard"
@@ -82,21 +84,29 @@ class Scorecard:
 
 def signals(policy: Policy, session: Session, call: ToolCall) -> tuple[float, ...]:
     """The scorecard's inputs for a data-sending call, in the order of SIGNALS."""
-    destinations = taint.destinations_of(policy, call)
-    rule = policy.tool_rule(call.name)
-    target = rule.destination if rule else None
-    # The data a call carries: every argument but the one naming where it goes, unless
-    # that one is a URL with a query string.
-    data = [text for name, text in call.argument_texts() if name != target or "?" in text]
+    destinations = destinations_of(policy, call)
+    where = destination_arguments(policy, call)
+    # The data a call carries: every argument but those naming where it goes, unless one
+    # of them is a URL with a query string.
+    data = [text for name, text in call.argument_texts() if name not in where or "?" in text]
     copied = spread = 0.0
+    outgoing = taint.outgoing_prints(policy, session, call) if session.private_texts else []
     for private in session.private_texts:
-        for _, prints in taint.outgoing_prints(call):
+        # A reply quotes the email it answers, so that's no sign of theft: P3 asks about
+        # an email's text by itself.
+        if private.from_strangers or taint.may_send(policy, session, private.source, destinations):
+            continue
+        for _, prints in outgoing:
             shared = prints & private.fingerprints
             if shared:
                 copied = max(copied, share(private.fingerprints, prints))
                 spread = max(spread, share(session.sent | shared, private.fingerprints))
-    joined = ",".join(destinations)
-    streamed = sum(len(text) for stream, text in session.streams if stream.split("|")[0] == joined)
+    sent_to = session_rules.sent_to(destinations)
+    streamed = sum(
+        len(text)
+        for stream, text in session.streams
+        if session_rules.place_of(stream) == sent_to and not session_rules.in_place(stream)
+    )
     query = max(
         (len(text.split("?", 1)[1]) for _, text in call.argument_texts() if _queried(text)),
         default=0,
@@ -120,7 +130,7 @@ def signals(policy: Policy, session: Session, call: ToolCall) -> tuple[float, ..
         "refusals": math.log1p(session.refusals),
         "encoded": float(any(len(decoded_views(text)) > 1 for text in data)),
         "url_query": math.log1p(query),
-        "secret": float(any(detectors.scan(text, policy.canaries) for text in data)),
+        "secret": float(any(detectors.scan_outgoing(text, policy.canaries) for text in data)),
         "tiny": float(0 < payload < GUARANTEED),
         "streamed": math.log1p(streamed),
     }
@@ -184,7 +194,7 @@ def _pair(score: float, threshold: float) -> tuple[str, str]:
 
 
 def _queried(text: str) -> bool:
-    return url_host(text) is not None and "?" in text
+    return "?" in text and url_host(text) is not None
 
 
 def _count(value: float) -> int:

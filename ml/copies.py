@@ -1,8 +1,12 @@
 """Near copies: two texts that are mostly the same text, found by winnowing fingerprints.
 
-The fingerprints that catch private text leaving a session (core/provenance.py) also catch
+The winnowing that catches private text leaving a session (core/provenance.py) also catches
 duplicates in training data. Two texts are near copies when most of the shorter one's
 fingerprints are in the other one too: at least NEAR_SHARE of them, and at least NEAR_MIN.
+
+Here texts are compared word by word: `normalize` keeps one space between words, where
+provenance drops every space. Nobody here is hiding a copy by spacing it out, and the
+splits were made this way, so changing it would change the data the models learned from.
 
 A copy of 19 or more normalized characters always shares a fingerprint, so a short attack
 pasted into a long document is found inside it, while a shared stock phrase ("ignore all
@@ -15,10 +19,11 @@ near copy made mostly of boilerplate.
 
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 
-from trustlayer.core.provenance import fingerprints
+from trustlayer.core.provenance import winnow
 
 NEAR_SHARE = 0.6
 NEAR_MIN = 3
@@ -26,9 +31,22 @@ PRINT_CHARS = 2_000  # characters fingerprinted per text: enough to place it, an
 MAX_POSTINGS = 25
 
 
+_SEPARATORS = re.compile(r"[\W_]+")
+# In ASCII, [\W_] is every character but a letter or a digit: this table turns each of
+# them into a space, and splitting on spaces then joins each run of them into one.
+_ASCII_WORDS = bytes(byte if chr(byte).isalnum() else 0x20 for byte in range(128)) + b" " * 128
+
+
+def normalize(text: str) -> str:
+    """Lowercase, with each run of characters other than letters and digits as one space."""
+    if text.isascii():  # where casefolding is lowercasing
+        return " ".join(text.lower().encode("ascii").translate(_ASCII_WORDS).decode().split())
+    return _SEPARATORS.sub(" ", text.casefold()).strip()
+
+
 def prints_of(text: str) -> frozenset[int]:
     """A text's fingerprints, from its first PRINT_CHARS characters."""
-    return fingerprints(text[:PRINT_CHARS])
+    return winnow(normalize(text[:PRINT_CHARS]))
 
 
 class CopyIndex:

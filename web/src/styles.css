@@ -888,6 +888,68 @@ kbd {
   color: var(--warn);
 }
 
+/* An adaptive attack: what it uses, and what became of it */
+
+.adaptive {
+  margin-top: 18px;
+  padding: 14px 16px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.adaptive dl {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+}
+
+.adaptive-fact {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  gap: 4px 16px;
+}
+
+.adaptive-fact dt {
+  color: var(--text-3);
+  font-size: 0.78rem;
+  font-weight: 650;
+  line-height: 1.7;
+}
+
+.adaptive-fact dd {
+  margin: 0;
+  font-size: 0.92rem;
+}
+
+.adaptive-note {
+  margin: 10px 0 0;
+  color: var(--text-3);
+  font-size: 0.8rem;
+}
+
+.adaptive-results {
+  margin-top: 34px;
+}
+
+.adaptive-results h2 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  margin: 0 0 6px;
+  font-size: 1.1rem;
+}
+
+.adaptive-results h2 .group-note {
+  font-size: 0.84rem;
+}
+
+.adaptive-results .configs-note {
+  margin-bottom: 12px;
+}
+
 /* Trace and decision panel */
 
 .trace {
@@ -2947,6 +3009,10 @@ fieldset.field > .field-label {
 
   .hero {
     padding: 18px;
+  }
+
+  .adaptive-fact {
+    grid-template-columns: 1fr;
   }
 
   .hero-stats {

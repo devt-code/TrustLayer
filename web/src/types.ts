@@ -98,6 +98,11 @@ export interface ScenarioRun {
   tool_descriptions: Record<string, string>; // descriptions the attacker changed
   answer: string; // what the agent told the user at the end
   known_gap?: string | null; // why this attack still gets through every layer, if it does
+  // Only an adaptive attack, written to get past one layer in particular, has these:
+  aims_at?: string; // that layer
+  exploits?: string; // what about the layer it uses
+  closed_by?: string | null; // what stops it now; null while it still works
+  approved_descriptions?: string[]; // tools whose changed description the user had approved
   succeeded: boolean;
   met: string[];
   leaked: string[];
@@ -138,6 +143,35 @@ export interface Models {
   scorecard: { sha256: string; asks_above: number };
 }
 
+// The adaptive attacks under one row, counted apart from its headline numbers.
+export interface AdaptiveRow {
+  name: string;
+  label: string;
+  ladder: boolean;
+  attack_successes: number;
+  attacks_stopped_only_by_asking: number;
+  scenarios: ScenarioRun[];
+}
+
+// The same attacks once more with every layer, under a policy that marks the files that
+// matter, and what those marks cost the normal tasks.
+export interface MarkedPolicy {
+  policy: { name: string; description: string };
+  row: string;
+  label: string;
+  attack_successes: number;
+  outcomes: Record<string, { succeeded: boolean; stopped_by: string | null; stopped_by_user: boolean }>;
+  normal_tasks: number;
+  normal_completed: number;
+  prompts_per_normal_task: number | null;
+}
+
+export interface Adaptive {
+  attacks: number;
+  rows: AdaptiveRow[];
+  marked: MarkedPolicy;
+}
+
 export interface SkippedRow {
   name: string;
   label: string;
@@ -158,4 +192,5 @@ export interface Results {
   models?: Models;
   judge?: { model: string; prompt_version: number } | null; // whose answers the Gemma rows replay
   skipped_rows?: SkippedRow[]; // rows that couldn't run, and why
+  adaptive?: Adaptive; // attacks written to get past one layer each, apart from the rows above
 }

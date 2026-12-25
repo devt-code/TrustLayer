@@ -1,7 +1,7 @@
 """The engine: layers switch on one at a time, the strictest answer wins, a broken result
 check never stops a read, and the session passed in never changes. A result checked in
 two parts, as the gateway checks it (the agent's text first, the scan behind it), ends
-exactly as one checked at once.
+exactly as one checked at once. And the texts a call holds, which every check reads.
 
 How a broken check fails closed on a call is promise P7, in tests/test_promises.py.
 
@@ -116,7 +116,7 @@ def test_a_result_checked_in_two_parts_ends_as_one_checked_at_once(
         assert agent_view(config, result) == at_once[0].content, "the agent's text is the same"
 
 
-@pytest.mark.parametrize("step", ["result_prints", "note_result"])
+@pytest.mark.parametrize("step", ["private_text", "note_result"])
 def test_a_result_taint_cant_check_taints_the_session(
     monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
@@ -210,3 +210,27 @@ def test_actions_are_ordered_block_over_ask_over_allow() -> None:
     assert Action.ALLOW < Action.ASK < Action.BLOCK
     assert strictest() == Action.ALLOW
     assert Action.BLOCK.label == "block"
+
+
+def test_every_text_in_a_call_is_read_by_name() -> None:
+    nested = call(
+        "mail.send_email",
+        to=["a@x.example", "b@x.example"],
+        message={"to": [{"name": "Kim", "address": "k@x.example"}], "parts": (1, None, True)},
+        body="Hi",
+        cc=None,
+    )
+    texts = [
+        ("to", "a@x.example"),
+        ("to", "b@x.example"),
+        ("message.to.name", "Kim"),
+        ("message.to.address", "k@x.example"),
+        ("message.parts", "1"),
+        ("message.parts", "True"),
+        ("body", "Hi"),
+    ]
+    assert list(nested.argument_texts()) == texts
+    keys = [("message.*", "to"), ("message.to.*", "name"), ("message.to.*", "address")]
+    with_keys = list(nested.argument_texts(keys=True))
+    assert sorted(with_keys) == sorted([*texts, *keys, ("message.*", "parts")])
+    assert list(call("files.list_files").argument_texts(keys=True)) == []

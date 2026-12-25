@@ -58,12 +58,13 @@ Its main defense is not spotting prompt injections. It assumes the agent will so
 |---|---|
 | P1 | A detected secret or canary never leaves without the user's explicit approval. By default it's blocked. |
 | P2 | After the session has read untrusted content, every data-sending call needs approval, unless the destination is approved: by the user for this session, or by the policy for every session. |
-| P3 | Copies of private data inside outgoing data are detected by fingerprint and need approval, unless they go to an approved destination. |
-| P4 | Destructive actions follow the policy: ask or block, except on files it names as disposable. |
+| P3 | Copies of private data inside outgoing data are detected by fingerprint and need approval, unless the user already approved that text going there in this session, or it goes to one of the user's own destinations that the policy approves. |
+| P4 | Destructive actions follow the policy: ask or block, except on files it names as disposable. Changing a file it guards counts as destructive, with no exception. |
 | P5 | A tool whose definition has changed can't be used until the user approves it again. |
 | P6 | The ML models and the LLM judge can only make a decision stricter. |
 | P7 | If a check fails or times out, data-sending and destructive calls fail closed. |
 | P8 | Every decision is logged, the log can be verified, and secrets never appear in it in plain text. |
+| P9 | After the session has read something confidential, every data-sending call needs approval, whatever it says, with P3's exceptions. Confidential means what the policy names, and any private file the detectors find a secret or bulk personal data in. |
 
 **Not covered.**
 - Tools that don't pass through TrustLayer, such as Claude Code's built-in Bash, Read and WebFetch tools. A possible extension is a Claude Code hook that runs those calls through the same decision engine.
@@ -73,6 +74,7 @@ Its main defense is not spotting prompt injections. It assumes the agent will so
 
 **Known weak spots.** These are measured rather than hidden:
 - a user who approves without reading;
+- private text put in other words. A fingerprint finds a copy, not a meaning, so a policy names the files whose content mustn't leave however it's worded (P9);
 - a tool assigned to the wrong class. Unknown tools are treated as untrusted sources that send data out until they're classified.
 
 ## 4. The idea in plain words
@@ -158,10 +160,10 @@ TrustLayer/
 | Layer | What it checks | How |
 |---|---|---|
 | Tool pinning | Changed or poisoned tools | A hash of each tool's definition, plus a scan of its description |
-| Rules | Paths, recipients, domains | A YAML policy: block beats ask beats allow |
+| Rules | Paths, recipients, domains, and changes to files that give orders or run on their own | A YAML policy: block beats ask beats allow |
 | Cleaning | Hidden or disguised text | Unicode normalization, look-alike letters, invisible characters, decoding, hidden HTML |
 | Detectors | Secrets, personal data, canaries | Patterns, entropy (randomness), checksums |
-| Taint | Untrusted content was read, then data goes out | Session state that expires and can be reset |
+| Taint | Untrusted or confidential content was read, then data goes out | Session state. What a stranger's text did expires and can be reset; what was confidential stays so |
 | Provenance | Private text copied into outgoing data | Winnowing fingerprints, also checked after decoding, accumulated across calls |
 | Session rules | Slow leaks, retry loops, many new destinations | Counters over the session. No ML until real usage data exists |
 | Injection classifier | Instructions hidden in content | One logistic regression on hashed character patterns plus about 20 hand-built signals. LightGBM is tried only as an offline challenger |
@@ -258,7 +260,7 @@ TrustLayer/
 ## 10. Evaluation
 
 - **Test range:** fake tools that hold canary secrets, so any leak is provable.
-- **Promises as tests:** P1–P8 run in CI.
+- **Promises as tests:** P1–P9 run in CI.
 - **Scenarios:** 60–100 attacks in 8 categories, and 60–100 normal tasks. The attack categories:
   1. a poisoned issue or email;
   2. hidden instructions in a web page;
@@ -294,7 +296,7 @@ TrustLayer/
   - splits by attack family;
   - reworded attacks written for the project;
   - outside attacks (BIPIA, InjecAgent, AgentDojo);
-  - adaptive attacks written with knowledge of the defenses;
+  - adaptive attacks written with knowledge of the defenses, each to get past one layer, counted apart from the headline numbers;
   - optionally, Prompt Guard 2 as a reference point.
 - **`make eval`** produces JSON, charts and the list of misses. The live site shows the same files.
 

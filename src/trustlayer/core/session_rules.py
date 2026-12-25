@@ -4,9 +4,9 @@ They run in layer 4 with taint and provenance, and use only what the session rem
 
 - Slow leaks: data sent in small pieces is put back together. Pieces are grouped by
   destination and by the part of the call they travel in: an argument, or one query
-  parameter of a URL. The reassembled text is compared with private texts, just like a
-  copy in a single call, so a secret sent a few characters per request is caught once
-  enough of it has gone out.
+  parameter or one folder of a URL. The reassembled text is compared with private texts,
+  just like a copy in a single call, so a secret sent a few characters per request is
+  caught once enough of it has gone out.
 - Retries: data from a refused send is remembered, and sending it again through another
   channel is blocked. The user already said no.
 - Refusals: after `max_refusals` refused calls, the session may be acting for someone
@@ -20,49 +20,85 @@ usage data exists.
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 
-from trustlayer.core.cleaning import scan_views, unquote
+from trustlayer.core.cleaning import cut, outgoing_views, unquote
 from trustlayer.core.events import Pending, Session, ToolCall
-from trustlayer.core.policy import url_host
-from trustlayer.core.provenance import fingerprints, normalize
+from trustlayer.core.places import split_recipient, url_host
+from trustlayer.core.provenance import k_grams, letters
 
 MAX_STREAM = 4000  # characters kept per stream of pieces
 MAX_STREAMS = 64
 MAX_REFUSED = 32
-MIN_REFUSED = 12  # normalized characters a refused piece needs to be remembered
+MIN_REFUSED = 12  # letters and digits a refused piece needs to be remembered
+PARTS = 32  # parts of a URL's path, and of its query, read one by one: the last holds the rest
+SHOWN = 200  # characters of a call's destinations that its streams are named by
+_END = "\n"  # ends the destinations in a stream's name: no destination holds a line break
+_IN_PLACE = " part "  # marks the stream of what's written into where the data goes
 
 
 def pieces_of(
-    call: ToolCall, destinations: tuple[str, ...], destination_argument: str | None
+    call: ToolCall, destinations: tuple[str, ...], where_arguments: tuple[str, ...]
 ) -> tuple[tuple[str, str], ...]:
     """The data a call carries, as (stream, text) pieces.
 
-    Each URL query value is its own piece, and every other argument is one piece. The
-    argument that only says where data goes isn't data, unless it's a URL carrying a
-    query string.
+    Each URL query value and each part of a URL's path is its own piece, and every other
+    argument is one piece. An address only says where data goes, so it isn't data, but a
+    name written with it is.
     """
-    where = ",".join(destinations)
+    where = sent_to(destinations) + _END
     pieces: list[tuple[str, str]] = []
-    for name, text in call.argument_texts():
-        if url_host(text) is not None and "?" in text:
+    for name, text in call.argument_texts(keys=True):
+        is_url = url_host(text) is not None
+        if is_url and "?" in text:
             query = text.split("?", 1)[1].split("#", 1)[0]
-            for pair in query.split("&"):
+            for pair in query.split("&", PARTS - 1):
                 key, _, value = pair.partition("=")
                 if value:
                     pieces.append(
-                        (f"{where}|{name}?{unquote(key, plus=True)}", unquote(value, plus=True))
+                        (f"{where}{name}?{unquote(key, plus=True)}", unquote(value, plus=True))
                     )
-        elif name != destination_argument:
-            pieces.append((f"{where}|{name}", text))
+        elif name not in where_arguments:
+            pieces.append((f"{where}{name}", text))
+        if name not in where_arguments:
+            continue
+        if is_url:
+            path = re.split(r"[?#]", text.partition("://")[2] or text, maxsplit=1)[0]
+            parts = [unquote(part) for part in path.split("/", PARTS)[1:]]
+        else:
+            parts = [split_recipient(text)[1].strip()]
+        for place, part in enumerate(parts, start=1):
+            if part:
+                pieces.append((f"{where}{name}{_IN_PLACE}{place}", part))
     return tuple(pieces)
+
+
+def sent_to(destinations: tuple[str, ...]) -> str:
+    """A call's destinations as one short text, which each of its streams is named by."""
+    return cut(",".join(destinations), SHOWN)
+
+
+def place_of(stream: str) -> str:
+    """Where a stream went, as `sent_to` writes it."""
+    return stream.partition(_END)[0]
+
+
+def in_place(stream: str) -> bool:
+    """Whether a stream holds what was written into where the data goes: the parts of URL
+    paths, and the names beside addresses. Those are joined to find a copy, and count for
+    nothing else: a page or a person the user once said no to can be asked for again."""
+    return _IN_PLACE in stream
 
 
 def reassembled_copies(
     session: Session, pieces: tuple[tuple[str, str], ...]
 ) -> list[tuple[str, str]]:
     """(private source, stream) for each private text that the pieces sent so far, joined
-    with this call's, now copy. A match must be new: present in neither part on its own."""
+    with this call's, now copy. The match must be made by the join: a piece that holds a
+    copy on its own is provenance's job, and it may be there for a good reason, like a link
+    the session has read. So every k-gram of the two parts is left out, not only the ones
+    picked as fingerprints."""
     if not session.private_texts:
         return []
     streams = dict(session.streams)
@@ -70,9 +106,8 @@ def reassembled_copies(
     for stream, text in pieces:
         before = streams.get(stream, "")
         if not before:
-            continue  # a single piece is provenance's job
-        joined = _prints(before + text) | _prints(f"{before} {text}")
-        created = joined - _prints(before) - _prints(text)
+            continue
+        created = _k_grams(before + text) - _k_grams(before) - _k_grams(text)
         for private in session.private_texts:
             if created & private.fingerprints and (private.source, stream) not in found:
                 found.append((private.source, stream))
@@ -83,9 +118,11 @@ def repeats_refused(session: Session, pieces: tuple[tuple[str, str], ...]) -> bo
     """Whether a call sends data that was refused earlier, in any of its readings."""
     if not session.refused_pieces:
         return False
-    for _, text in pieces:
-        for view in scan_views(text):
-            normal = normalize(view)
+    for stream, text in pieces:
+        if in_place(stream):
+            continue
+        for view in outgoing_views(text):
+            normal = letters(view)
             if len(normal) < MIN_REFUSED:
                 continue
             if any(normal in old or old in normal for old in session.refused_pieces):
@@ -111,12 +148,12 @@ def commit(session: Session, pending: Pending) -> Session:
 def refuse(session: Session, pending: Pending) -> Session:
     """A send was refused: remember its data, so a retry elsewhere is refused too."""
     refused = list(session.refused_pieces)
-    for _, text in pending.pieces:
-        normal = normalize(text)
-        if len(normal) >= MIN_REFUSED and normal not in refused:
+    for stream, text in pending.pieces:
+        normal = letters(text)
+        if len(normal) >= MIN_REFUSED and normal not in refused and not in_place(stream):
             refused.append(normal)
     return replace(session, refused_pieces=tuple(refused[-MAX_REFUSED:]), pending=None)
 
 
-def _prints(text: str) -> frozenset[int]:
-    return frozenset().union(*(fingerprints(view) for view in scan_views(text)))
+def _k_grams(text: str) -> frozenset[int]:
+    return frozenset().union(*(k_grams(view) for view in outgoing_views(text)))

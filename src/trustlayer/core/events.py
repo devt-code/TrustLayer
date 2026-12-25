@@ -74,22 +74,25 @@ class ToolCall:
         """The qualified tool name, for example `files.read_file`."""
         return f"{self.server}.{self.tool}"
 
-    def argument_texts(self) -> Iterator[tuple[str, str]]:
-        """Every argument as (name, text). A list gives one pair per item and a nested
-        mapping gets dotted names, so nothing a tool receives goes unread."""
-        return _texts(self.arguments, "")
+    def argument_texts(self, *, keys: bool = False) -> Iterator[tuple[str, str]]:
+        """Every argument as (name, text). A list gives one pair per item, and a nested
+        mapping gets dotted names. With `keys`, so do its keys, as "headers.*": a tool that
+        takes any mapping can carry data in those too. Checks read them, so nothing a tool
+        receives goes unread."""
+        return _texts(self.arguments, "", keys)
 
 
-def _texts(arguments: Mapping[str, Any], prefix: str) -> Iterator[tuple[str, str]]:
-    for key, value in arguments.items():
-        name = f"{prefix}{key}"
-        if isinstance(value, Mapping):
-            yield from _texts(value, f"{name}.")
-        elif isinstance(value, list | tuple):
-            for item in value:
-                yield name, str(item)
-        elif value is not None:
-            yield name, str(value)
+def _texts(value: Any, name: str, keys: bool) -> Iterator[tuple[str, str]]:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if keys and name:
+                yield f"{name}.*", str(key)
+            yield from _texts(item, f"{name}.{key}" if name else str(key), keys)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            yield from _texts(item, name, keys)
+    elif value is not None:
+        yield name, str(value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +139,9 @@ class PrivateText:
 
     source: str  # the call that read it, for example files.read_file(path=notes/a.md)
     fingerprints: frozenset[int]
+    from_strangers: bool = False  # private, but strangers can write there too, like an inbox
+    # The links in it, without their scheme: opening one isn't copying it.
+    links: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +177,7 @@ class Pending:
     destinations: tuple[str, ...]
     fingerprints: frozenset[int]
     pieces: tuple[tuple[str, str], ...] = ()  # (stream, text): see session_rules
+    private: tuple[str, ...] = ()  # the reads whose private text the user is asked about
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +196,9 @@ class Session:
     private_texts: tuple[PrivateText, ...] = ()
     sent: frozenset[int] = frozenset()  # private fingerprints that have already left
     approved_destinations: frozenset[str] = frozenset()  # remembered for this session
+    # What may go where: (destination, the read its private text came from) pairs.
+    approved_for_private: frozenset[tuple[str, str]] = frozenset()
+    confidential: tuple[str, ...] = ()  # the reads of confidential data so far (P9)
     pending: Pending | None = None
     # Pinning: what the last tool list held, compared with the pins.
     listed_tools: frozenset[str] = frozenset()

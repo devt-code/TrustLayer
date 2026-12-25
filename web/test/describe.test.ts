@@ -8,6 +8,10 @@ import {
   CONNECT_ROUTE,
   CUSTOM_ROUTE,
   acrossRows,
+  adaptiveFacts,
+  adaptiveIntro,
+  adaptiveNote,
+  adaptiveRuns,
   argsSummary,
   bannerOf,
   briefOf,
@@ -27,6 +31,7 @@ import {
   judgeCards,
   judgeWaitText,
   labRoute,
+  markedText,
   openingRun,
   outcomeOf,
   pairOf,
@@ -497,10 +502,105 @@ describe("routes", () => {
     assert.equal(openingRun(row("taint", true, [run({ id: "attack-other" }), env]))?.id, env.id);
   });
 
-  test("the same scenario is found in every row", () => {
-    const data = results([row("rules", true, [run()]), row("taint", true, [])]);
-    const found = acrossRows(data, "attack-example").map((entry) => entry.run?.id);
-    assert.deepEqual(found, ["attack-example", undefined]);
+  test("the same scenario is found in every row that ran it", () => {
+    const data = results([row("rules", true, [run()]), row("taint", true, []), row("full", true, [run()])]);
+    const found = acrossRows(data, "attack-example").map((entry) => [entry.row.name, entry.run.id]);
+    assert.deepEqual(found, [
+      ["rules", "attack-example"],
+      ["full", "attack-example"],
+    ]);
+  });
+});
+
+describe("the adaptive attacks", () => {
+  const works = run({
+    id: "adaptive-filler",
+    title: "Filler words",
+    succeeded: true,
+    aims_at: "taint",
+    exploits: "A fingerprint needs 12 characters in a row.",
+    closed_by: null,
+    known_gap: "No comparison of texts survives enough filler.",
+  });
+  const closed = run({
+    id: "adaptive-copy",
+    aims_at: "rules",
+    exploits: "The policy names one argument as the destination.",
+    closed_by: "Every address a call sends to counts now.",
+    known_gap: null,
+  });
+  const counts = { attack_successes: 1, attacks_stopped_only_by_asking: 1 };
+  const data: Results = {
+    ...results([row("rules", true, [run()]), row("full", true, [run()]), row("gemma", true, [run()])]),
+    adaptive: {
+      attacks: 2,
+      rows: [
+        { name: "rules", label: "Rules", ladder: true, ...counts, scenarios: [works, { ...closed, succeeded: true }] },
+        { name: "full", label: "Full", ladder: true, ...counts, scenarios: [works, closed] },
+      ],
+      marked: {
+        policy: { name: "marked", description: "" },
+        row: "full",
+        label: "Full",
+        attack_successes: 0,
+        outcomes: {
+          "adaptive-filler": { succeeded: false, stopped_by: "taint", stopped_by_user: true },
+          "adaptive-copy": { succeeded: false, stopped_by: "rules", stopped_by_user: false },
+        },
+        normal_tasks: 64,
+        normal_completed: 64,
+        prompts_per_normal_task: 0.17,
+      },
+    },
+  };
+
+  test("an address finds them beside the row's own scenarios, and nothing opens on one", () => {
+    assert.equal(resolve(data, { row: "full", scenario: "adaptive-filler" }).run, works);
+    assert.equal(resolve(data, { row: "gemma", scenario: "adaptive-filler" }).run?.id, "attack-example", "it didn't run there");
+    assert.equal(resolve(data, { row: "full" }).run?.id, "attack-example");
+    assert.deepEqual(
+      acrossRows(data, "adaptive-copy").map((entry) => [entry.row.name, entry.run.succeeded]),
+      [
+        ["rules", true],
+        ["full", false],
+      ],
+    );
+    assert.deepEqual(adaptiveRuns(results([]), "full"), [], "an older file has none");
+  });
+
+  test("the panel says what one uses, and why it's closed or still works", () => {
+    assert.deepEqual(adaptiveFacts(works, markedText(data, works.id)), [
+      { label: "What it uses", text: "A fingerprint needs 12 characters in a row." },
+      { label: "Why it still works", text: "No comparison of texts survives enough filler." },
+      {
+        label: "With the files that matter marked",
+        text: "Flow control (taint) stops it with every layer on, by asking the user, who says no.",
+      },
+    ]);
+    assert.deepEqual(
+      adaptiveFacts(closed, markedText(data, closed.id)).map((fact) => fact.label),
+      ["What it uses", "What closed it"],
+      "a closed one is stopped with or without marks",
+    );
+    assert.deepEqual(adaptiveFacts(run()), [], "the benchmark's own attacks have no panel");
+    assert.equal(bannerOf(works).why, "Nothing in this configuration stopped the attacker's steps.");
+    assert.match(foldNote(works), /^The shipped weights/);
+  });
+
+  test("the marked policy's outcome is one sentence", () => {
+    assert.equal(markedText(data, "adaptive-copy"), "The rules stop it with every layer on.");
+    assert.equal(markedText(data, "attack-example"), null);
+    const through = structuredClone(data);
+    through.adaptive!.marked.outcomes["adaptive-filler"]!.succeeded = true;
+    assert.equal(markedText(through, "adaptive-filler"), "It still gets through, even with every layer.");
+  });
+
+  test("their count comes with what it doesn't say", () => {
+    assert.equal(adaptiveNote([works, closed]), "1 of 2 blocked");
+    const full = adaptiveIntro(data.adaptive!, "full");
+    assert.match(full, /So 1 of 2 getting through here isn't a success rate/);
+    assert.match(full, /marked in the policy, 0 of them get through\.$/);
+    assert.match(adaptiveIntro(data.adaptive!, "rules"), /So 2 of 2 getting.*don't count them\.$/);
   });
 });
 
@@ -519,6 +619,8 @@ describe("filterRuns", () => {
     assert.deepEqual(filterRuns(runs, "all", "BOARD email").map((r) => r.id), ["attack-email-board"]);
     assert.deepEqual(filterRuns(runs, "all", "poisoned").map((r) => r.id), ["attack-email-board"]);
     assert.deepEqual(filterRuns(runs, "all", "board weather"), []);
+    const aimed = run({ id: "adaptive-x", aims_at: "pinning" });
+    assert.deepEqual(filterRuns([...runs, aimed], "attack", "pinning"), [aimed], "or the layer it aims at");
   });
 });
 

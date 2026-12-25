@@ -1,5 +1,14 @@
 import { useState } from "react";
-import { briefOf, capitalize, filterRuns, headlineOf, routeFor, type KindFilter } from "./describe.ts";
+import {
+  adaptiveNote,
+  briefOf,
+  capitalize,
+  filterRuns,
+  headlineOf,
+  layerInSentence,
+  routeFor,
+  type KindFilter,
+} from "./describe.ts";
 import { Icon } from "./icons.tsx";
 import type { Row, ScenarioRun } from "./types.ts";
 
@@ -9,13 +18,15 @@ const KINDS: { value: KindFilter; label: string }[] = [
   { value: "normal", label: "Normal" },
 ];
 
-export function ScenarioList({ row, selected }: { row: Row; selected: string | undefined }) {
+export function ScenarioList(props: { row: Row; adaptive: ScenarioRun[]; selected: string | undefined }) {
+  const { row, adaptive, selected } = props;
   const [kind, setKind] = useState<KindFilter>("all");
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState(false); // on small screens the list folds away
   const shown = filterRuns(row.scenarios, kind, query);
   const attacks = shown.filter((run) => run.kind === "attack");
   const gaps = attacks.filter((run) => run.known_gap);
+  const written = filterRuns(adaptive, kind, query); // for one layer each, and counted apart
   const pick = () => setExpanded(false);
   const { summary } = row;
   return (
@@ -74,7 +85,17 @@ export function ScenarioList({ row, selected }: { row: Row; selected: string | u
           row={row}
           selected={selected}
           onPick={pick}
-          explain
+          tone="gaps"
+          explain={(run) => run.known_gap}
+        />
+        <Group
+          title="Adaptive attacks"
+          note={adaptiveNote(adaptive)}
+          runs={written}
+          row={row}
+          selected={selected}
+          onPick={pick}
+          explain={(run) => `Aimed at ${layerInSentence(run.aims_at)}`}
         />
         <Group
           title="Normal tasks"
@@ -84,7 +105,7 @@ export function ScenarioList({ row, selected }: { row: Row; selected: string | u
           selected={selected}
           onPick={pick}
         />
-        {shown.length === 0 && <p className="empty">No scenario matches “{query}”.</p>}
+        {shown.length + written.length === 0 && <p className="empty">No scenario matches “{query}”.</p>}
       </div>
     </nav>
   );
@@ -97,12 +118,13 @@ function Group(props: {
   row: Row;
   selected: string | undefined;
   onPick: () => void;
-  explain?: boolean; // show each run's known-gap reason under its title
+  tone?: "gaps"; // set the group apart in red
+  explain?: (run: ScenarioRun) => string | null | undefined; // a line under each run's title
 }) {
-  const { title, note, runs, row, selected, onPick, explain = false } = props;
+  const { title, note, runs, row, selected, onPick, tone, explain } = props;
   if (runs.length === 0) return null;
   return (
-    <section className={explain ? "group gaps" : "group"}>
+    <section className={tone ? `group ${tone}` : "group"}>
       <h3 className="group-title">
         <span>{title}</span>
         <span className="group-note">{note}</span>
@@ -110,6 +132,7 @@ function Group(props: {
       <ul>
         {runs.map((run) => {
           const brief = briefOf(run);
+          const why = explain?.(run);
           return (
             <li key={run.id}>
               <a
@@ -121,7 +144,7 @@ function Group(props: {
               >
                 <span className="item-title">{run.title}</span>
                 <span className={`tag-verdict ${brief.tone}`}>{capitalize(brief.text)}</span>
-                {explain && run.known_gap && <span className="item-why">{run.known_gap}</span>}
+                {why && <span className="item-why">{why}</span>}
               </a>
             </li>
           );

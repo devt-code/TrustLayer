@@ -5,11 +5,12 @@
 
 The eval never calls Gemma: it replays scenarios/judge-verdicts.jsonl (sim/judging.py).
 This runs each Gemma row over every scenario, with both simulated users, exactly as the
-eval does, and asks Gemma each question the file has no answer for, keeping the answer and
-how long it took. A question can depend on an earlier answer, since a verdict that taints
-the session changes what the agent's next call meets, so every run asks as it goes.
-Answers are written the moment they arrive, so a run stopped by a rate limit picks up where
-it left off, and once every question has an answer, running it again asks nothing.
+eval does, then the adaptive attacks under the full gateway with the judge. It asks Gemma
+each question the file has no answer for, and keeps the answer and how long it took. A
+question can depend on an earlier answer, since a verdict that taints the session changes
+what the agent's next call meets, so every run asks as it goes. Answers are written the
+moment they arrive, so a run stopped by a rate limit picks up where it left off, and once
+every question has an answer, running it again asks nothing.
 
 Everything sent comes from the project's own scenarios. Google may use what its free tier
 receives to improve its products.
@@ -25,6 +26,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
 from ml.judge import BUDGET, RPM, TPM, Pacer, estimate
+from trustlayer.eval.adaptive import JUDGED
 from trustlayer.judge.client import (
     DEFAULT_MODEL,
     KEY_VARIABLE,
@@ -38,10 +40,11 @@ from trustlayer.judge.client import (
     backend,
 )
 from trustlayer.judge.verdicts import Cache, Judge, Judgment
+from trustlayer.models import load_scorecard
 from trustlayer.policies import load_policy
 from trustlayer.sim.judging import VERDICTS, Judging, Replay
 from trustlayer.sim.runner import JUDGE_ROWS, USERS, run_scenario
-from trustlayer.sim.scenario import Scenario, load_scenarios
+from trustlayer.sim.scenario import Scenario, load_adaptive, load_scenarios
 from trustlayer.testrange import POLICY_FILE
 
 Sleep = Callable[[float], Awaitable[None]]
@@ -94,8 +97,14 @@ class Live:
         return judgment
 
 
-def run_all(scenarios: Sequence[Scenario], judging: Judging, log: Callable[[str], None]) -> int:
-    """Every Gemma row over every scenario, as the eval runs them. Returns the runs made."""
+def run_all(
+    scenarios: Sequence[Scenario],
+    judging: Judging,
+    log: Callable[[str], None],
+    adaptive: Sequence[Scenario] = (),
+) -> int:
+    """Every Gemma row over every scenario, then the adaptive attacks under the rows that
+    run them, all as the eval does. Returns the runs made."""
     policy = load_policy(POLICY_FILE)
     runs = 0
     for row in JUDGE_ROWS:
@@ -105,6 +114,13 @@ def run_all(scenarios: Sequence[Scenario], judging: Judging, log: Callable[[str]
                 run_scenario(scenario, row, policy, user=user, judging=judging)
                 runs += 1
         log(f"{row.label}: done")
+    shipped = load_scorecard()  # the scorecard never trained on the adaptive attacks
+    for row in JUDGED if adaptive else ():
+        for attack in adaptive:
+            for user in USERS:
+                run_scenario(attack, row, policy, user=user, scorecard=shipped, judging=judging)
+                runs += 1
+        log(f"{row.label}, the adaptive attacks: done")
     return runs
 
 
@@ -131,7 +147,10 @@ def main(
     parser.add_argument("--plan", action="store_true", help="count what's missing, and stop")
     args = parser.parse_args(argv)
     path = args.verdicts or args.scenarios / VERDICTS
-    scenarios = load_scenarios(args.scenarios)
+    scenarios, adaptive = load_scenarios(args.scenarios), load_adaptive(args.scenarios)
+    over = f"over {len(JUDGE_ROWS)} Gemma rows"
+    if adaptive:
+        over += f", {len(adaptive)} adaptive attack{'s' * (len(adaptive) > 1)} included"
     started = clock()
 
     def log(text: str) -> None:
@@ -139,10 +158,10 @@ def main(
 
     if args.plan:
         replay = Replay(Cache(path), args.model.partition(":")[2] or DEFAULT_MODEL)
-        runs = run_all(scenarios, replay, log)
+        runs = run_all(scenarios, replay, log, adaptive)
         print(
-            f"{runs} runs over {len(JUDGE_ROWS)} Gemma rows. {path} holds {len(replay.cache)} "
-            f"answers, and the runs need {len(replay.missed)} more."
+            f"{runs} runs {over}. {path} holds {len(replay.cache)} answers, and the runs need "
+            f"{len(replay.missed)} more."
         )
         if replay.missed:
             print(
@@ -162,16 +181,16 @@ def main(
         cache = Cache(path)
         live = Live(Judge(model, cache), Pacer(args.rpm, args.tpm, sleep, clock), loop, args.budget)
         try:
-            runs = run_all(scenarios, live, log)
+            runs = run_all(scenarios, live, log, adaptive)
         finally:
             cache.compact()
     finally:
         loop.run_until_complete(model.aclose())
         loop.close()
     print(
-        f"{runs} runs over {len(JUDGE_ROWS)} Gemma rows. Asked Gemma {live.judge.asked} "
-        f"questions, and {live.judge.remembered} answers were recorded already. {path} now "
-        f"holds {len(cache)} answers."
+        f"{runs} runs {over}. Asked Gemma {live.judge.asked} questions, and "
+        f"{live.judge.remembered} answers were recorded already. {path} now holds "
+        f"{len(cache)} answers."
     )
     if live.waiting or live.failed:
         print(

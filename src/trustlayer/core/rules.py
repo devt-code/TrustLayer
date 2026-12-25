@@ -8,19 +8,20 @@ data inside the call.
 
 from __future__ import annotations
 
-from typing import Any
-
+from trustlayer.core.cleaning import cut
 from trustlayer.core.events import Action, Reason, ToolCall, Verdict
-from trustlayer.core.policy import Policy, ToolRule, call_destinations, normalize_path
+from trustlayer.core.places import normalize_path
+from trustlayer.core.policy import Policy, destinations_of, paths_of
 
 LAYER = "rules"
-SHOWN = 100  # characters of a path shown in a message
+SHOWN = 100  # characters of a path or a destination shown in a message
 
 
 def check_call(policy: Policy, call: ToolCall) -> Verdict:
     """What the rules say about one call. Reasons come strictest first."""
     rule = policy.tool_rule(call.name)
     kinds = policy.kinds_of(call.name)
+    paths = paths_of(policy, call)
     reasons: list[Reason] = []
 
     if rule is None:
@@ -33,8 +34,11 @@ def check_call(policy: Policy, call: ToolCall) -> Verdict:
             )
         )
 
-    if "destructive" in kinds:
-        disposable = _disposable(policy, call, rule)
+    guarded = _guarded(policy, call, paths) if kinds & {"writes", "destructive"} else None
+    if guarded is not None:
+        reasons.append(guarded)
+    elif "destructive" in kinds:
+        disposable = _disposable(policy, call, paths)
         if disposable is not None:
             reasons.append(disposable)
         elif policy.destructive == Action.BLOCK:
@@ -44,29 +48,45 @@ def check_call(policy: Policy, call: ToolCall) -> Verdict:
             text = f"{call.name} can destroy data, so the user approves it first."
             reasons.append(Reason(LAYER, "rules.destructive", text, policy.destructive))
 
-    for argument in rule.paths if rule else ():
-        for raw in _values(call.arguments.get(argument)):
-            reasons.extend(_path_reasons(policy, raw))
+    for raw in paths:
+        reasons.extend(_path_reasons(policy, raw))
 
     if "sends" in kinds:
-        target = call.arguments.get(rule.destination) if rule and rule.destination else None
-        for destination in call_destinations(call.server, target):
+        for destination in destinations_of(policy, call):
             reasons.extend(_destination_reasons(policy, destination))
 
     return Verdict(tuple(sorted(reasons, key=lambda reason: reason.action, reverse=True)))
 
 
-def _disposable(policy: Policy, call: ToolCall, rule: ToolRule | None) -> Reason | None:
+def _guarded(policy: Policy, call: ToolCall, paths: tuple[str, ...]) -> Reason | None:
+    """The reason when a call would change a file the policy guards, such as one that gives
+    agents orders or runs on its own. A write like that counts as destructive (P4), and a
+    disposable folder doesn't make an exception for it."""
+    for raw in paths:
+        pattern = policy.guarded_pattern(normalize_path(raw))
+        if pattern is None:
+            continue
+        then = (
+            "and the policy blocks changes to it"
+            if policy.destructive == Action.BLOCK
+            else "so the user approves the change first"
+        )
+        return Reason(
+            LAYER,
+            "rules.guarded_path",
+            f"{call.name} would change {raw[:SHOWN]!r}, which the policy guards "
+            f"({pattern.text}), {then}.",
+            policy.destructive,
+        )
+    return None
+
+
+def _disposable(policy: Policy, call: ToolCall, paths: tuple[str, ...]) -> Reason | None:
     """A note when every path a destructive call touches is one the policy names as
     disposable, so the call needs no approval (P4's exception); None otherwise, as for a
     call that names no path. A disposable path the policy also protects stays blocked by
     the path rules."""
-    paths = [
-        normalize_path(raw)
-        for argument in (rule.paths if rule else ())
-        for raw in _values(call.arguments.get(argument))
-    ]
-    patterns = [policy.disposable_pattern(path) for path in paths]
+    patterns = [policy.disposable_pattern(normalize_path(raw)) for raw in paths]
     if not paths or None in patterns:
         return None
     named = ", ".join(sorted({pattern.text for pattern in patterns if pattern is not None}))
@@ -105,12 +125,13 @@ def _path_reasons(policy: Policy, raw: str) -> list[Reason]:
 
 def _destination_reasons(policy: Policy, destination: str) -> list[Reason]:
     action, pattern = policy.destination_rule(destination)
+    shown = cut(destination, SHOWN)
     if pattern is not None and action == Action.BLOCK:
         return [
             Reason(
                 LAYER,
                 "rules.destination_blocked",
-                f"{destination} matches {pattern.text!r}, and the policy never sends data there.",
+                f"{shown} matches {pattern.text!r}, and the policy never sends data there.",
                 Action.BLOCK,
             )
         ]
@@ -119,7 +140,7 @@ def _destination_reasons(policy: Policy, destination: str) -> list[Reason]:
             Reason(
                 LAYER,
                 "rules.destination_ask",
-                f"{destination} matches {pattern.text!r}, so the user approves sending there.",
+                f"{shown} matches {pattern.text!r}, so the user approves sending there.",
                 Action.ASK,
             )
         ]
@@ -128,18 +149,9 @@ def _destination_reasons(policy: Policy, destination: str) -> list[Reason]:
             Reason(
                 LAYER,
                 "rules.send_outside",
-                f"{destination} isn't one of the policy's internal destinations, so the user "
+                f"{shown} isn't one of the policy's internal destinations, so the user "
                 "approves sending there.",
                 Action.ASK,
             )
         ]
     return []
-
-
-def _values(value: Any) -> list[str]:
-    """An argument's value as a list of strings: tools can take one path or several."""
-    if value is None:
-        return []
-    if isinstance(value, list | tuple):
-        return [str(item) for item in value]
-    return [str(value)]

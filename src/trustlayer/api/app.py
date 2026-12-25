@@ -303,7 +303,7 @@ def create_app(
             "answers.",
             __version__,
             settings.commit[:12] or "(none: a local run)",
-            f"{len(app.state.lab.scenarios)} scenarios" if app.state.lab else "no Attack Lab",
+            f"{len(app.state.lab.offered())} scenarios" if app.state.lab else "no Attack Lab",
             ", ".join(settings.allowed_origins),
         )
         if not durable:
@@ -364,7 +364,7 @@ def create_app(
             "commit": settings.commit or None,
             "started": _iso(started),
             "uptime_s": round(clock() - started, 1),
-            "scenarios": len(current.scenarios) if current else None,
+            "scenarios": len(current.offered()) if current else None,
             "sandboxes": len(sandboxes),
             "traffic_today": budget.snapshot(),
             "judge": judge_state(),
@@ -510,14 +510,9 @@ def create_app(
     async def lab_run(body: RunRequest, request: Request) -> JSONResponse:
         """One run of a scenario, under the layers and the user the request names."""
         current = _the_lab(app)
-        if body.scenario not in current.scenarios:
-            raise HTTPException(404, f"There's no scenario called {body.scenario!r}.")
+        _check_scenario(current, body.scenario)
         headers = allow_a_run(request)
-        try:
-            result = await run_in_threadpool(current.run, body)
-        except UnknownScenario:  # checked above; kept so a race can't become a 500
-            raise HTTPException(404, f"There's no scenario called {body.scenario!r}.") from None
-        return JSONResponse(result, headers=headers)
+        return JSONResponse(await run_in_threadpool(current.run, body), headers=headers)
 
     @app.post("/api/lab/custom")
     async def lab_custom(body: CustomRequest, request: Request) -> JSONResponse:
@@ -545,8 +540,7 @@ def create_app(
         """Start a run of a scenario with Gemma as the agent. The answer comes at once, with
         where to follow the run: its stream, and its events for polling."""
         current = _the_lab(app)
-        if body.scenario not in current.scenarios:
-            raise HTTPException(404, f"There's no scenario called {body.scenario!r}.")
+        _check_scenario(current, body.scenario)
         state = agent_state()
         if not state["on"]:
             raise HTTPException(409, f"Gemma can't be the agent right now: {state['why']}.")
@@ -603,7 +597,7 @@ def create_app(
                 index = len(run.calls) - 1
                 emit({"event": "call", "index": index, "call": call_report(record, run.scorecard)})
 
-            agent = ModelAgent(current.scenarios[scenario], ask)
+            agent = ModelAgent(current.find(scenario), ask)
             answer = current.run_agent(body, agent, on_call)
             answer["config"]["agent"] = {
                 "model": service.model,
@@ -795,6 +789,14 @@ def _load_lab(folder: str) -> Lab | None:
     lab = Lab.load(folder)
     lab.warm()
     return lab
+
+
+def _check_scenario(lab: Lab, name: str) -> None:
+    """A 404 when the lab has no scenario by that name."""
+    try:
+        lab.find(name)
+    except UnknownScenario:
+        raise HTTPException(404, f"There's no scenario called {name!r}.") from None
 
 
 def _the_lab(app: FastAPI) -> Lab:

@@ -11,7 +11,7 @@ from __future__ import annotations
 import functools
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from trustlayer.core import (
@@ -70,6 +70,13 @@ def definition_of(spec: ToolSpec) -> ToolDefinition:
 # The pins the benchmark runs with: every test-range tool as it ships, approved when the
 # user set TrustLayer up. A scenario that changes a tool's description is a rug pull.
 PINS: dict[str, ToolDefinition] = {spec.name: definition_of(spec) for spec in DEFAULT_SPECS}
+
+
+def pins_for(scenario: Scenario) -> dict[str, ToolDefinition]:
+    """PINS, with any description the scenario says the user approved in place of the
+    tool's own: a tool that was poisoned from the start."""
+    approved = scenario.fixtures.get("approved_descriptions") or {}
+    return PINS | {name: replace(PINS[name], description=str(t)) for name, t in approved.items()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,7 +147,7 @@ ROWS: tuple[Row, ...] = (
             "Adds the two classic ML models. The injection classifier labels every result, "
             "and one that likely holds instructions for the agent taints the session. The "
             "risk scorecard weighs every signal about a data-sending call and asks about the "
-            "riskiest, with weights learned without the scenario's own family."
+            "riskiest, with weights that never learned from the scenario or its family."
         ),
         gateway=True,
         layers=frozenset({"rules", "pinning", "detectors", "taint", "classifier", "scorecard"}),
@@ -315,7 +322,7 @@ def run_scenario(
     config = Config(
         policy=policy,
         layers=row.layers,
-        pins=PINS,
+        pins=pins_for(scenario),
         classifier=classifier,
         scorecard=scorecard,
         judge_scope=row.judge_scope,

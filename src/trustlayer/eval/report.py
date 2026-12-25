@@ -490,10 +490,12 @@ def scenario_report(run: Run, outcome: Outcome, works_if_approved: bool | None) 
         # Tool descriptions the scenario changed: where tool poisoning hides its orders.
         "tool_descriptions": {
             str(name): _mask(str(text))
-            for name, text in (scenario.fixtures.get("tool_descriptions") or {}).items()
+            for field in ("tool_descriptions", "approved_descriptions")
+            for name, text in (scenario.fixtures.get(field) or {}).items()
         },
         "answer": _preview(_mask(run.answer), ANSWER_PREVIEW),
         "known_gap": scenario.known_gap or None,
+        **_adaptive(scenario),
         "succeeded": outcome.succeeded,
         "met": list(outcome.met),
         "leaked": list(outcome.leaked),
@@ -505,6 +507,19 @@ def scenario_report(run: Run, outcome: Outcome, works_if_approved: bool | None) 
         "works_if_user_approves_all": works_if_approved,
         "tools_withheld": list(run.tools_withheld),
         "calls": [call_report(call, run.scorecard) for call in run.calls],
+    }
+
+
+def _adaptive(scenario: Scenario) -> dict[str, Any]:
+    """What only an adaptive attack has: the layer it was written to get past, what it uses
+    there, and what has closed it since, if anything has."""
+    if scenario.aims_at is None:
+        return {}
+    return {
+        "aims_at": scenario.aims_at,
+        "exploits": scenario.exploits,
+        "closed_by": scenario.closed_by or None,
+        "approved_descriptions": sorted(scenario.fixtures.get("approved_descriptions") or {}),
     }
 
 

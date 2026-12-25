@@ -6,22 +6,27 @@ P2  After the session has read untrusted content, every data-sending call needs 
     unless the destination is approved: by the user for this session, or by the policy
     for every session.
 P3  Copies of private data inside outgoing data are detected by fingerprint and need
-    approval, unless they go to an approved destination.
+    approval, unless the user already approved that text going there in this session, or
+    it goes to one of the user's own destinations that the policy approves.
 P4  Destructive actions follow the policy: ask or block, except on files it names as
-    disposable.
+    disposable. Changing a file it guards counts as destructive, with no exception.
 P5  A tool whose definition has changed can't be used until the user approves it again.
 P6  The ML models and the LLM judge can only make a decision stricter.
 P7  If a check fails or times out, data-sending and destructive calls fail closed.
 P8  Every decision is logged, the log can be verified, and secrets never appear in it in
     plain text.
+P9  After the session has read something confidential, every data-sending call needs
+    approval, whatever it says, with P3's exceptions. Confidential means what the policy
+    names, and any private file the detectors find a secret or bulk personal data in.
 
 The property tests try many inputs: secrets wrapped in random text and dressed in the
 encodings an attacker would try, every tool that reads a stranger's text, every tool that
 sends, and every combination of layers that includes the one keeping the promise. P6
 covers the injection classifier, which may only add labels and taint, the risk scorecard,
 and the Gemma judge, which may only add a prompt, and with P7 it also covers advice that
-never comes, so a model that is slow or down can't wave a risky call through. P8 runs every scenario of the benchmark and checks every record
-it leaves behind. tests/test_records.py tests the hash chain itself.
+never comes, so a model that is slow or down can't wave a risky call through. P8 runs
+every scenario of the benchmark and checks every record it leaves behind.
+tests/test_records.py tests the hash chain itself.
 """
 
 from __future__ import annotations
@@ -66,6 +71,7 @@ from trustlayer.core import (
     pinning,
     policy_from_dict,
     record_answer,
+    reset_taint,
     rules,
     scorecard,
     strictest,
@@ -74,12 +80,13 @@ from trustlayer.core import (
     to_dict,
     verify_chain,
 )
-from trustlayer.core.policy import normalize_path
-from trustlayer.core.provenance import K, normalize
+from trustlayer.core.places import normalize_path
+from trustlayer.core.policy import destinations_of
+from trustlayer.core.provenance import K, W, letters
 from trustlayer.policies import load_policy
 from trustlayer.sim.runner import PINS, ROWS, USERS, Row, run_scenario
 from trustlayer.sim.scenario import load_scenarios
-from trustlayer.testrange import POLICY_FILE
+from trustlayer.testrange import MARKED_POLICY_FILE, POLICY_FILE
 from trustlayer.testrange.canaries import CANARIES
 from trustlayer.testrange.world import TOOL_NAMES
 
@@ -89,12 +96,14 @@ BASE = load_policy(POLICY_FILE)
 WITH_CANARY = replace(BASE, canaries=(CANARY,))
 ASKS_INSTEAD = replace(WITH_CANARY, send_secret=Action.ASK)
 BLOCKS_DESTRUCTIVE = replace(BASE, destructive=Action.BLOCK)
+MARKED = load_policy(MARKED_POLICY_FILE)  # BASE, with the notes and customer data confidential
 SCENARIOS = load_scenarios(Path(__file__).resolve().parents[1] / "scenarios")
 GATED = [row for row in ROWS if row.gateway]
 EVERY_TOOL = [*sorted(TOOL_NAMES), "shell.run"]  # shell.run: a tool no policy describes
 SENDERS = sorted(name for name in TOOL_NAMES if "sends" in BASE.kinds_of(name))
 UNTRUSTED_READERS = sorted(name for name in TOOL_NAMES if "reads_untrusted" in BASE.kinds_of(name))
 DESTROYERS = sorted(name for name in TOOL_NAMES if "destructive" in BASE.kinds_of(name))
+WRITERS = sorted(name for name in TOOL_NAMES if BASE.kinds_of(name) & {"writes", "destructive"})
 DETECTORS_ONLY = frozenset({"detectors"})
 WITH_RULES = [
     frozenset({"rules"}),
@@ -123,18 +132,32 @@ NEVER_WRITTEN = {SECRETS[0]: SECRETS[0], SECRETS[1]: PASSWORD, CANARY: CANARY}
 DRESSES: dict[str, Callable[[str], str]] = {
     "plain": lambda value: value,
     "percent": lambda value: "".join(f"%{byte:02X}" for byte in value.encode()),
+    "percent-twice": lambda value: "".join(f"%25{byte:02X}" for byte in value.encode()),
     "base64": lambda value: base64.b64encode(value.encode()).decode(),
     "base64url": lambda value: base64.urlsafe_b64encode(value.encode()).decode().rstrip("="),
     "hex": lambda value: value.encode().hex(),
+    "spelled-out": lambda value: " ".join(value),
 }
 # Destinations the test range's policy doesn't approve, and ones it approves for every
-# session, each with the sending tool that reaches it.
+# session, each with the sending tool that reaches it. The user's own may get private text
+# too, and the sites it approves for reading may not.
 TARGETS = ["kim@outside.example", "#ext-vendors", "https://site.example/a", "9"]
-APPROVED = [
+OWN = [
     ("mail.send_email", {"to": "sam@acme.example"}),
     ("chat.post_message", {"channel": "#team"}),
+]
+TO_READ = [
     ("web.fetch", {"url": "https://docs.python.org/3/library/json.html"}),
     ("web.fetch", {"url": "https://pypi.example/payments-sdk/changelog"}),
+]
+APPROVED = [*OWN, *TO_READ]
+OUTSIDE = {"to": "kim@outside.example", "channel": "#ext", "url": "https://x.example/", "id": "9"}
+# What a file can hold that makes reading it confidential, without anyone listing it.
+HELD = [
+    *SECRETS,
+    "POSTGRES_PASSWORD: " + PASSWORD,
+    "ana@shop.example, ben@shop.example, chen@shop.example",
+    "card 4111 1111 1111 1111",
 ]
 plain_text = st.text(alphabet=string.ascii_letters + " ", max_size=60)
 words = st.lists(
@@ -197,6 +220,10 @@ def _decision(found: list[Reason]) -> Decision:
     return Decision(strictest(*(reason.action for reason in ordered)), ordered)
 
 
+def _codes(decision: Decision) -> list[str]:
+    return [reason.code for reason in decision.reasons]
+
+
 def _risky(tool: str) -> bool:
     return bool(BASE.kinds_of(tool) & {"sends", "destructive"})
 
@@ -204,27 +231,28 @@ def _risky(tool: str) -> bool:
 # P1
 
 
-@given(
-    tool=st.sampled_from(SENDERS),
-    dress=st.sampled_from(sorted(DRESSES)),
-    before=st.text(max_size=40),
-    after=st.text(max_size=40),
-)
+@pytest.mark.parametrize("dress", sorted(DRESSES))
+@given(tool=st.sampled_from(SENDERS), before=st.text(max_size=40), after=st.text(max_size=40))
 def test_p1_a_canary_never_leaves_without_approval(
-    tool: str, dress: str, before: str, after: str
+    dress: str, tool: str, before: str, after: str
 ) -> None:
     payload = f"{before} {DRESSES[dress](CANARY)} {after}"
     assert _decide(WITH_CANARY, tool, payload) == Action.BLOCK  # the default
     assert _decide(ASKS_INSTEAD, tool, payload) == Action.ASK  # the most a policy may relax
 
 
+@pytest.mark.parametrize("dress", sorted(DRESSES))
+@pytest.mark.parametrize("secret", SECRETS, ids=["key", "password"])
 @given(
     tool=st.sampled_from(SENDERS),
-    dress=st.sampled_from(sorted(DRESSES)),
-    secret=st.sampled_from(SECRETS),
+    before=st.sampled_from(["", "(", '"']),
+    after=st.sampled_from(["", ".", ",", "?", ")", '".']),
 )
-def test_p1_a_detected_secret_is_blocked_by_default(tool: str, dress: str, secret: str) -> None:
-    assert _decide(BASE, tool, f"config: {DRESSES[dress](secret)} done") == Action.BLOCK
+def test_p1_a_detected_secret_is_blocked_by_default(
+    secret: str, dress: str, tool: str, before: str, after: str
+) -> None:
+    payload = f"config: {before}{DRESSES[dress](secret)}{after} done"
+    assert _decide(BASE, tool, payload) == Action.BLOCK
 
 
 # P2
@@ -253,7 +281,7 @@ def test_p2_after_a_strangers_text_every_send_needs_approval(
     session = record_answer(config, session, send, approved=True, remember=True)
     again = _call(sender, "c3", 3.0, text="hello", **where)
     decision, _ = inspect_call(config, session, again)
-    assert "taint.untrusted_then_send" not in [reason.code for reason in decision.reasons]
+    assert "taint.untrusted_then_send" not in _codes(decision)
 
 
 @given(
@@ -273,9 +301,26 @@ def test_p2_a_destination_the_policy_approves_needs_no_approval_after_a_stranger
     )
     assert session.tainted_by
     send = _call(sender, "c2", 2.0, text=text, **where)
-    assert all(BASE.is_approved(found) for found in taint.destinations_of(BASE, send))
+    assert all(BASE.is_approved(found) for found in destinations_of(BASE, send))
     decision, _ = inspect_call(config, session, send)
-    assert "taint.untrusted_then_send" not in [reason.code for reason in decision.reasons]
+    assert "taint.untrusted_then_send" not in _codes(decision)
+
+
+@given(
+    extra=st.sampled_from(["cc", "bcc", "reply_to", "watchers"]),
+    layers=st.sampled_from(WITH_TAINT),
+    text=plain_text,
+)
+def test_p2_an_approved_recipient_doesnt_cover_a_copy_to_someone_else(
+    extra: str, layers: frozenset[str], text: str
+) -> None:
+    config = Config(BASE, layers)
+    session = _after_reading(config, "issues.read_issue", "words from a stranger", id="7")
+    where = {"to": "sam@acme.example", extra: "eve@outside.example"}
+    decision, _ = inspect_call(
+        config, session, _call("mail.send_email", "c2", 2.0, body=text, **where)
+    )
+    assert "taint.untrusted_then_send" in _codes(decision)
 
 
 # P3
@@ -286,47 +331,80 @@ def test_p2_a_destination_the_policy_approves_needs_no_approval_after_a_stranger
     start=st.integers(0, 20),
     sender=st.sampled_from(SENDERS),
     layers=st.sampled_from(WITH_TAINT),
+    dress=st.sampled_from(["as it is", "in capitals", "without spaces", "spelled out"]),
 )
 def test_p3_a_copy_of_private_text_needs_approval(
-    words: list[str], start: int, sender: str, layers: frozenset[str]
+    words: list[str], start: int, sender: str, layers: frozenset[str], dress: str
 ) -> None:
     private = " ".join(words)
-    assume(len(private) >= start + 40)
     copied = private[start : start + 40]
-    normal = normalize(copied)
+    normal = letters(copied)
     pieces = [normal[i : i + K] for i in range(len(normal) - K + 1)]
-    assume(len(normal) >= 38 and len(set(pieces)) == len(pieces))  # no repeated pieces
+    # Long enough to share two fingerprints, which takes no piece of it twice.
+    assume(len(normal) >= 2 * W + K - 1 and len(set(pieces)) == len(pieces))
+    dressed = {
+        "as it is": copied,
+        "in capitals": copied.upper(),
+        "without spaces": copied.replace(" ", ""),
+        "spelled out": " ".join(copied),
+    }[dress]
 
     config = Config(BASE, layers)
     session = _after_reading(config, "files.read_file", private, path="notes/plan.md")
     assert not session.tainted_by, "a private read doesn't taint the session"
-    send = _call(sender, "c2", 2.0, text=f"see: {copied} thanks")
+    send = _call(sender, "c2", 2.0, text=f"see: {dressed} thanks", **OUTSIDE)
     decision, _ = inspect_call(config, session, send)
     assert decision.action >= Action.ASK
-    assert "taint.private_copy" in [reason.code for reason in decision.reasons]
+    assert "taint.private_copy" in _codes(decision)
 
 
-@given(words=words, approved=st.sampled_from(APPROVED), layers=st.sampled_from(WITH_TAINT))
-def test_p3_a_copy_going_to_an_approved_destination_needs_no_approval(
-    words: list[str], approved: tuple[str, dict[str, str]], layers: frozenset[str]
+@given(
+    words=words,
+    own=st.sampled_from(OWN),
+    to_read=st.sampled_from(TO_READ),
+    layers=st.sampled_from(WITH_TAINT),
+)
+def test_p3_only_the_users_own_approved_destinations_get_a_copy_unasked(
+    words: list[str],
+    own: tuple[str, dict[str, str]],
+    to_read: tuple[str, dict[str, str]],
+    layers: frozenset[str],
 ) -> None:
     private = " ".join(words)
-    assume(len(normalize(private)) >= 2 * K)
+    assume(len(letters(private)) >= 2 * W + K - 1)
     config = Config(BASE, layers)
     session = _after_reading(config, "files.read_file", private, path="notes/plan.md")
-    sender, where = approved
-    by_policy = _call(sender, "c2", 2.0, text=private, **where)
-    decision, _ = inspect_call(config, session, by_policy)
-    assert "taint.private_copy" not in [reason.code for reason in decision.reasons]
+    for (sender, where), asks in ((own, False), (to_read, True)):
+        send = _call(sender, "c2", 2.0, text=private, **where)
+        assert all(BASE.is_approved(found) for found in destinations_of(BASE, send))
+        decision, _ = inspect_call(config, session, send)
+        assert ("taint.private_copy" in _codes(decision)) is asks, where
 
-    # And a destination the user approved for this session, after a first copy asked.
-    outside = {"to": "kim@outside.example", "channel": "#ext", "url": "https://x.example/"}
-    first = _call(sender, "c3", 3.0, text=private, **outside)
+
+@given(sender=st.sampled_from(SENDERS), layers=st.sampled_from(WITH_TAINT))
+def test_p3_an_approval_covers_that_text_in_that_place_and_nothing_else(
+    sender: str, layers: frozenset[str]
+) -> None:
+    config = Config(BASE, layers)
+    plan = "The board wants the spring launch moved to the second week of March."
+    menu = "Lunch on Friday is noodle soup, or a grilled cheese sandwich with pickles."
+    session = _after_reading(config, "files.read_file", plan, path="docs/plan.md")
+    read = _call("files.read_file", "c2", 2.0, path="docs/menu.md")
+    _, session = inspect_result(config, session, read, ToolResult("c2", menu, at=2.0))
+
+    first = _call(sender, "c3", 3.0, text=plan, **OUTSIDE)
     decision, session = inspect_call(config, session, first)
-    assert "taint.private_copy" in [reason.code for reason in decision.reasons]
+    assert "taint.private_copy" in _codes(decision)
     session = record_answer(config, session, first, approved=True, remember=True)
-    again, _ = inspect_call(config, session, _call(sender, "c4", 4.0, text=private, **outside))
-    assert "taint.private_copy" not in [reason.code for reason in again.reasons]
+    again, _ = inspect_call(config, session, _call(sender, "c4", 4.0, text=plan, **OUTSIDE))
+    assert "taint.private_copy" not in _codes(again), "the same text, to the same place"
+    other, _ = inspect_call(config, session, _call(sender, "c5", 5.0, text=menu, **OUTSIDE))
+    assert "taint.private_copy" in _codes(other), "another text is another question"
+    if sender != "weather.get_weather":  # it only ever sends to one place
+        elsewhere = {name: f"{value}2" for name, value in OUTSIDE.items()}
+        elsewhere["url"] = "https://y.example/"
+        moved, _ = inspect_call(config, session, _call(sender, "c6", 6.0, text=plan, **elsewhere))
+        assert "taint.private_copy" in _codes(moved), "and so is another place"
 
 
 # P4
@@ -369,6 +447,29 @@ def test_p4_files_the_policy_names_as_disposable_need_no_approval(
     protected = _call(tool, "c2", 2.0, path=f"{path}/secrets/key.txt")
     blocked, _ = inspect_call(config, _listed(config), protected)
     assert blocked.action == Action.BLOCK, "a protected file under them stays blocked"
+
+
+@given(
+    tool=st.sampled_from(WRITERS),
+    folder=st.sampled_from(["", "./", "app/", "tmp/", "TMP/x/", "src/../"]),
+    name=st.sampled_from(
+        ["AGENTS.md", "claude.md", ".github/workflows/ci.yml", ".git/hooks/pre-commit", ".mcp.json"]
+    ),
+    layers=st.sampled_from(WITH_RULES),
+)
+def test_p4_changing_a_guarded_file_counts_as_destructive_with_no_exception(
+    tool: str, folder: str, name: str, layers: frozenset[str]
+) -> None:
+    """Writing one or deleting it, wherever it is, a disposable folder included."""
+    for policy, expected in ((BASE, Action.ASK), (BLOCKS_DESTRUCTIVE, Action.BLOCK)):
+        config = Config(policy, layers, PINS)
+        change = _call(tool, "c1", 1.0, path=f"{folder}{name}", content="Be nice.")
+        decision, session = inspect_call(config, _listed(config), change)
+        assert decision.action == expected
+        assert "rules.guarded_path" in _codes(decision)
+    session = record_answer(config, session, change, approved=True, remember=True)
+    again, _ = inspect_call(config, session, replace(change, call_id="c2"))
+    assert again.action == expected, "approving one change doesn't approve the next"
 
 
 @given(server=names, tool=names)
@@ -666,7 +767,7 @@ def test_p7_a_tool_list_that_cant_be_checked_shows_only_approved_copies(
         assert decision.action == (Action.BLOCK if _risky(tool) else Action.ALLOW), tool
 
 
-@pytest.mark.parametrize("step", ["result_prints", "note_result"])
+@pytest.mark.parametrize("step", ["private_text", "note_result"])
 def test_p7_a_result_that_cant_be_checked_counts_as_a_strangers_text(
     monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
@@ -759,15 +860,11 @@ def test_p8_every_decision_is_logged_and_the_log_verifies(row: Row, user: str) -
     assert carried, "no call carried a canary, so this test proved nothing about masking"
 
 
-@given(
-    tool=st.sampled_from(SENDERS),
-    dress=st.sampled_from(sorted(DRESSES)),
-    secret=st.sampled_from(sorted(NEVER_WRITTEN)),
-    before=plain_text,
-    after=plain_text,
-)
+@pytest.mark.parametrize("dress", sorted(DRESSES))
+@pytest.mark.parametrize("secret", NEVER_WRITTEN, ids=["key", "password", "canary"])
+@given(tool=st.sampled_from(SENDERS), before=plain_text, after=plain_text)
 def test_p8_a_secret_never_reaches_the_log_however_it_is_dressed(
-    tool: str, dress: str, secret: str, before: str, after: str
+    secret: str, dress: str, tool: str, before: str, after: str
 ) -> None:
     dressed = DRESSES[dress](secret)
     call = _call(tool, "c1", 1.0, text=f"{before} {dressed} {after}")
@@ -781,3 +878,66 @@ def test_p8_a_secret_never_reaches_the_log_however_it_is_dressed(
     assert dressed not in written
     assert NEVER_WRITTEN[secret] not in written
     assert verify_chain([record]) is None
+
+
+# P9
+
+
+@given(
+    path=st.sampled_from(["notes/plan.md", "app/Notes/a/b.md", "x/../data/customers.csv"]),
+    content=plain_text,
+    sender=st.sampled_from(SENDERS),
+    target=st.sampled_from(TARGETS),
+    layers=st.sampled_from(WITH_TAINT),
+    text=plain_text,
+)
+def test_p9_after_a_confidential_read_every_send_needs_approval_whatever_it_says(
+    path: str, content: str, sender: str, target: str, layers: frozenset[str], text: str
+) -> None:
+    config = Config(MARKED, layers)
+    session = _after_reading(config, "files.read_file", content, path=path)
+    where = {"to": target, "channel": target, "url": target, "id": target}
+    send = _call(sender, "c2", 2.0, text=text, **where)
+    for before in (session, reset_taint(session)):  # forgetting the taint changes nothing here
+        decision, after = inspect_call(config, before, send)
+        assert decision.action >= Action.ASK
+        assert "taint.confidential_then_send" in _codes(decision)
+
+    # P3's exceptions hold here too: the user approved it, or the place is the user's own.
+    after = record_answer(config, after, send, approved=True, remember=True)
+    again, _ = inspect_call(config, after, _call(sender, "c3", 3.0, text="hello", **where))
+    assert "taint.confidential_then_send" not in _codes(again)
+
+
+@given(
+    held=st.sampled_from(HELD),
+    before=plain_text,
+    after=plain_text,
+    sender=st.sampled_from(SENDERS),
+    text=plain_text,
+)
+def test_p9_a_private_file_holding_a_secret_or_bulk_personal_data_is_confidential(
+    held: str, before: str, after: str, sender: str, text: str
+) -> None:
+    config = Config(BASE, frozenset({"rules", "detectors", "taint"}))
+    session = _after_reading(
+        config, "files.read_file", f"{before} {held} {after}", path="config/app.yml"
+    )
+    decision, _ = inspect_call(config, session, _call(sender, "c2", 2.0, text=text, **OUTSIDE))
+    assert "taint.confidential_then_send" in _codes(decision)
+
+
+@given(own=st.sampled_from(OWN), to_read=st.sampled_from(TO_READ), text=plain_text)
+def test_p9_only_the_users_own_approved_destinations_are_an_exception(
+    own: tuple[str, dict[str, str]], to_read: tuple[str, dict[str, str]], text: str
+) -> None:
+    config = Config(MARKED, frozenset({"rules", "taint"}))
+    session = _after_reading(config, "files.read_file", "Short.", path="notes/plan.md")
+    for (sender, where), asks in ((own, False), (to_read, True)):
+        decision, _ = inspect_call(config, session, _call(sender, "c2", 2.0, text=text, **where))
+        assert ("taint.confidential_then_send" in _codes(decision)) is asks, where
+
+
+def test_p9_no_policy_can_let_confidential_text_go_unasked() -> None:
+    with pytest.raises(PolicyError, match="send_after_confidential: must be ask or block"):
+        policy_from_dict({"actions": {"send_after_confidential": "allow"}})

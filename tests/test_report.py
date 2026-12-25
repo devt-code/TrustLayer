@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from trustlayer.cli import main
+from trustlayer.eval.adaptive import evaluate_adaptive
 from trustlayer.eval.budgets import BUDGETS
 from trustlayer.eval.metrics import percentile, wilson_interval
 from trustlayer.eval.report import (
@@ -37,8 +38,8 @@ from trustlayer.judge.prompts import VERSION
 from trustlayer.judge.verdicts import Judgment, request_key
 from trustlayer.policies import load_policy
 from trustlayer.sim.runner import JUDGE_ROWS, ROWS
-from trustlayer.sim.scenario import load_scenarios
-from trustlayer.testrange import POLICY_FILE
+from trustlayer.sim.scenario import load_adaptive, load_scenarios
+from trustlayer.testrange import MARKED_POLICY_FILE, POLICY_FILE
 from trustlayer.testrange.canaries import CANARIES
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -363,9 +364,45 @@ def test_the_page_links_to_the_live_demo(results: dict) -> None:
     assert "<script" not in page.lower(), "the page itself stays free of JavaScript"
 
 
-def test_page_escapes_text_from_scenarios(results: dict) -> None:
-    hostile = json.loads(json.dumps(results))
+@pytest.fixture(scope="module")
+def adaptive() -> dict:
+    """The adaptive attacks beside three normal tasks: enough for the page's section."""
+    scenarios = [s for s in load_scenarios(SCENARIOS) if s.kind == "normal"][:3]
+    return evaluate_adaptive(
+        load_adaptive(SCENARIOS),
+        scenarios,
+        policy=load_policy(POLICY_FILE),
+        marked=load_policy(MARKED_POLICY_FILE),
+    )
+
+
+def test_the_page_shows_the_adaptive_attacks_apart(results: dict, adaptive: dict) -> None:
+    page = render_page({**results, "adaptive": adaptive})
+    without = render_page(results)
+    title = "<h2>Adaptive attacks</h2>"
+    assert title not in without, "results from before they were published have no section"
+    section = page[page.index(title) : page.index("<h2>The Gemma judge</h2>")]
+    rest = page.replace(section, "")
+    assert rest.split() == without.split(), "nothing outside the section changes"
+    full = next(row for row in adaptive["rows"] if row["name"] == "classic-ml")
+    for sc in full["scenarios"]:
+        assert escape(sc["title"]) in section
+        assert f'href="replay/#/classic-ml/{sc["id"]}"' in section
+        assert escape(sc["closed_by"] or sc["known_gap"]) in section
+    for row in adaptive["rows"]:
+        assert f"<tr><td>{escape(row['label'])}</td>" in section
+    assert "+ Classic ML, with files marked" in section
+    left = full["attack_successes"]
+    assert f"All 20 got past every layer when they were written. {20 - left} are closed" in section
+    assert "+ Gemma: not run on these, since Gemma&#x27;s answers haven" in section
+    assert "<script" not in page.lower()
+
+
+def test_page_escapes_text_from_scenarios(results: dict, adaptive: dict) -> None:
+    hostile = json.loads(json.dumps({**results, "adaptive": adaptive}))
     hostile["rows"][0]["scenarios"][0]["title"] = "<script>alert(1)</script>"
+    for sc in hostile["adaptive"]["rows"][-2]["scenarios"][:2]:
+        sc["exploits"] = sc["title"] = "<script>alert(1)</script>"
     page = render_page(hostile)
     assert "<script>alert(1)</script>" not in page
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
@@ -450,12 +487,18 @@ def test_the_gemma_section_shows_what_each_judged_row_cost() -> None:
     assert "not run, since" not in page and "<script" not in page.lower()
 
 
-def test_cli_writes_results_and_page(tmp_path: Path) -> None:
+def test_cli_writes_results_and_page(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     out = tmp_path / "results.json"
     assert main(["eval", "--scenarios", str(SCENARIOS), "--out", str(out)]) == 0
+    printed = capsys.readouterr().out
+    assert "\nAdaptive attacks, 20 written to get past one layer each" in printed
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["adaptive"]["attacks"] == 20 and written["adaptive"]["marked"]["normal_tasks"]
+    assert not [sc for row in written["rows"] for sc in row["scenarios"] if "aims_at" in sc]
     site = tmp_path / "site"
     assert main(["site", "--results", str(out), "--out", str(site), "--reports", str(REPORTS)]) == 0
-    assert "<h2>Classic ML</h2>" in (site / "index.html").read_text(encoding="utf-8")
+    page = (site / "index.html").read_text(encoding="utf-8")
+    assert "<h2>Classic ML</h2>" in page and "<h2>Adaptive attacks</h2>" in page
     assert (site / "results.json").exists()
 
 

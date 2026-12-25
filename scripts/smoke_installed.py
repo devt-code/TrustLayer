@@ -59,6 +59,7 @@ def main() -> None:
         "models/injection.npz",
         "models/scorecard.json",
         "testrange/policy.yaml",
+        "testrange/policy-marked.yaml",
     ):
         check(package.joinpath(data).is_file(), f"the package carries {data}")
 

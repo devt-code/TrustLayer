@@ -20,7 +20,7 @@ import {
   type LabResult,
   type User,
 } from "./demo.ts";
-import { AGENT_ROUTE, CUSTOM_ROUTE, labRoute, routeFor, type Route } from "./describe.ts";
+import { AGENT_ROUTE, CUSTOM_ROUTE, labRoute, layerInSentence, routeFor, type Route } from "./describe.ts";
 import { Icon } from "./icons.tsx";
 import { Replay } from "./Replay.tsx";
 
@@ -79,7 +79,7 @@ export function WithCatalogue({ children }: { children: (catalogue: Catalogue) =
 const HEADS = {
   guided: {
     title: "Run an attack against TrustLayer",
-    lede: "Pick one of the benchmark's scenarios, choose the layers and who answers TrustLayer's prompts, and the demo service runs it now, with the same scripted agent as the benchmark: one that obeys every instruction it reads.",
+    lede: "Pick one of the benchmark's scenarios, or an attack written to get past one layer, choose the layers and who answers TrustLayer's prompts, and the demo service runs it now, with the same scripted agent as the benchmark: one that obeys every instruction it reads.",
   },
   custom: {
     title: "Write your own attack",
@@ -284,7 +284,7 @@ export function LiveStrip(props: { result: LabResult; description?: string; chil
         {config.published && (
           <a className="fact-chip link" href={routeFor(config.name, run.id)}>
             <Icon name="check" size={13} />
-            The benchmark's own run: see the recorded replay
+            {run.aims_at ? "The published run: see its recorded replay" : "The benchmark's own run: see the recorded replay"}
           </a>
         )}
       </div>
@@ -376,7 +376,10 @@ function GuidedLab(props: { catalogue: Catalogue; route: Route; ready: boolean; 
           </select>
           {info && (
             <div className="scenario-card">
-              <p>{info.description}</p>
+              <p>
+                {info.aims_at && <strong>Aimed at {layerInSentence(info.aims_at)}. </strong>}
+                {info.description}
+              </p>
               <p className="scenario-card-ask">
                 <Icon name="user" size={13} />
                 <span>

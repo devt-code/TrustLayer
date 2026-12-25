@@ -29,13 +29,14 @@ from typing import Any
 from trustlayer import __version__
 from trustlayer.core import PolicyError
 from trustlayer.eval import budgets as budget_checks
+from trustlayer.eval.adaptive import evaluate_adaptive, format_adaptive
 from trustlayer.eval.report import evaluate, format_summary, write_results
 from trustlayer.eval.site import build_site, read_judge_report, read_reports
 from trustlayer.gateway.setup import CLIENTS
 from trustlayer.policies import load_policy
 from trustlayer.sim.judging import VERDICTS, Replay
-from trustlayer.sim.scenario import ScenarioError, load_scenarios
-from trustlayer.testrange import POLICY_FILE
+from trustlayer.sim.scenario import ScenarioError, load_adaptive, load_scenarios
+from trustlayer.testrange import MARKED_POLICY_FILE, POLICY_FILE
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -206,14 +207,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _eval(scenarios_dir: str, policy_source: str, out: str, verdicts: str | None = None) -> int:
     try:
         scenarios = load_scenarios(scenarios_dir)
+        attacks = load_adaptive(scenarios_dir)
         policy = load_policy(policy_source)
+        marked = load_policy(MARKED_POLICY_FILE)
         judging = Replay.from_file(Path(verdicts or Path(scenarios_dir) / VERDICTS))
     except (ScenarioError, PolicyError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     results = evaluate(scenarios, policy=policy, judging=judging)
+    if attacks:
+        results["adaptive"] = evaluate_adaptive(
+            attacks, scenarios, policy=policy, marked=marked, judging=judging
+        )
     path = write_results(results, out)
     print(format_summary(results))
+    if attacks:
+        print("\n" + format_adaptive(results["adaptive"]))
     print(f"\nWrote {path}")
     return 0
 

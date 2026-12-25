@@ -1,11 +1,12 @@
 // The demo service's status, for the chip in the navigation bar. Every page asks once, so a
 // visitor who starts on a recorded replay finds the service awake by the time they open the
 // lab. Free hosting puts it to sleep after 15 minutes without visitors, and a sleeping
-// service answers its first request once it has woken up, about a minute later.
+// service answers its first request once it has woken up, about a minute later. What the
+// service says about itself also tells the live pages which of their features are off.
 
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, getHealth } from "./api.ts";
-import { judgeBanner, serviceChip, wakeDelay, type JudgeState, type Service } from "./demo.ts";
+import { afterFailure, judgeBanner, serviceChip, wakeDelay, type JudgeState, type Service } from "./demo.ts";
 import { Icon } from "./icons.tsx";
 
 const SLOW_MS = 2_500; // no answer by then: it's probably waking up
@@ -33,13 +34,13 @@ export function useService(): { service: Service; retry: () => void } {
         setService({ state: "live", health });
       } catch (error) {
         if (cancelled) return;
-        const refused = error instanceof ApiError && error.status >= 400 && error.status < 500;
-        if (refused || Date.now() - started > GIVE_UP_MS) {
-          window.clearTimeout(slow);
+        window.clearTimeout(slow);
+        const next = error instanceof ApiError ? afterFailure(error.status, error.message) : afterFailure(0, "");
+        if (next.state === "unreachable" || Date.now() - started > GIVE_UP_MS) {
           setService({ state: "unreachable" });
           return;
         }
-        setService({ state: "waking" });
+        setService(next);
         timer = window.setTimeout(() => void attempt(count + 1), wakeDelay(count) * 1000);
       }
     };
@@ -75,6 +76,22 @@ export function ServiceChip({ service, retry }: { service: Service; retry: () =>
     <span className={`service ${chip.tone}`} title={chip.title} role="status" aria-label={chip.title}>
       {content}
     </span>
+  );
+}
+
+/** What a live page shows in place of its controls while the demo can't run them: why, and
+ * what still works. */
+export function Closed({ why }: { why: string }) {
+  return (
+    <div className="live-wait closed" role="status">
+      <p>
+        {why} The recorded replays and results don't need it: they still work.
+      </p>
+      <a className="btn-secondary" href="#/">
+        <Icon name="play" size={14} />
+        See the recorded replays
+      </a>
+    </div>
   );
 }
 

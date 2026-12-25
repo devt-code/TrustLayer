@@ -52,8 +52,10 @@ _LIST_SEPARATORS = re.compile(r"[,;\r\n]+")
 # an encoded word in it, like =?utf-8?q?eve=40y.example?=, may be, and so may what's written
 # in front of anything but an address.
 _QUOTED_NAME = re.compile(r'"(?:(?!=\?)[^"<>@])*"\s*(?=<[^<>]*@)')
-_NAMED = re.compile(r"(?:(?!=\?)[^<>@])*<([^<>]*@[^<>]*)>")
-_SPACED = re.compile(r"\s*([.@])\s*")  # mail programs allow spaces around these in an address
+_NAMED = re.compile(r"(?:(?!=\?)[^<>@])*+<(?=[^<>@]*@)([^<>]*+)>")
+# Mail programs allow spaces around these two in an address. A run of spaces is tried once,
+# from its start.
+_SPACED = re.compile(r"(?:(?<!\s)\s++)?([.@])\s*+")
 # An address, whatever is written around it. It's made of every character that can't end
 # one, so a look-alike letter stays part of the address it's in.
 _IN_ADDRESS = r"[^\s@,;:<>()\[\]\"?&=/\\]"
@@ -61,8 +63,9 @@ _ADDRESS = re.compile(rf"(?<!{_IN_ADDRESS}){_IN_ADDRESS}+@{_IN_ADDRESS}+")
 # A word that means nothing but the addresses in it: kim@x.example, <kim@x.example>, or
 # mailto:kim@x.example?cc=sam@y.example.
 _PLAIN_WORD = re.compile(
-    rf"[<\"']*(?:mailto:)?{_IN_ADDRESS}+@{_IN_ADDRESS}+"
-    rf"(?:[?&](?:to|b?cc)={_IN_ADDRESS}+@{_IN_ADDRESS}+)*[>\"']*",
+    # A local part can be all quotes, like '@x.example: the last of those in front is then it.
+    rf"[<\"']*+(?:(?:mailto:)?+{_IN_ADDRESS}++|(?<='))@{_IN_ADDRESS}++"
+    rf"(?:[?&](?:to|b?cc)={_IN_ADDRESS}++@{_IN_ADDRESS}++)*+[>\"']*+",
     re.IGNORECASE,
 )
 

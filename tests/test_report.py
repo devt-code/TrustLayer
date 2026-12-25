@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import re
 from html import escape
@@ -345,6 +347,20 @@ def test_summary_and_page(results: dict) -> None:
     assert page.startswith("<!doctype html>")
     assert "<script" not in page.lower()
     assert "Blocked by rules" in page
+
+
+def test_the_page_may_load_nothing_but_its_own_style_sheet(results: dict) -> None:
+    page = render_page(results, read_reports(REPORTS), read_judge_report(REPORTS))
+    (policy,) = re.findall(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)">', page)
+    allowed = dict(part.split(" ", 1) for part in policy.split("; "))
+    assert allowed.pop("default-src") == allowed.pop("base-uri") == "'none'"
+    assert allowed.pop("form-action") == "'none'" and allowed.pop("img-src") == "data:"
+    ((style,), rest) = (re.findall(r"<style>(.*?)</style>", page, re.DOTALL), allowed)
+    digest = base64.b64encode(hashlib.sha256(style.encode()).digest()).decode()
+    assert rest == {"style-src": f"'sha256-{digest}'"}, "a browser would refuse the style sheet"
+    # It applies to what comes after it, and nothing on the page needs more than it allows.
+    assert page.index("Content-Security-Policy") < page.index("<style>")
+    assert "<script" not in page and " style=" not in page and " onclick=" not in page
 
 
 def test_every_result_on_the_page_links_to_its_replay(results: dict) -> None:

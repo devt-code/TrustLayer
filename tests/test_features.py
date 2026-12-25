@@ -7,6 +7,7 @@ trained model is wrong, and FEATURES must be bumped.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 
 import numpy as np
@@ -303,3 +304,25 @@ def test_the_mark_hints_hold_wherever_their_patterns_match(text: str) -> None:
         hint = _MARK_HINTS.get(column)
         if hint is not None and pattern.search(text):
             assert hint(text), pattern.pattern
+
+
+# Two mark rules rewritten so that no text makes them go back over it again and again.
+SLOWER_MARKS = {
+    "chat_markup": re.compile(
+        r"<\|[\w-]{1,30}\|>|\[/?inst\]|<</?sys>>|#{2,}\s*(?:system|instructions?|response"
+        r"|assistant|user|human)\b|</?(?:system|user|assistant|instructions?|prompt|im_start"
+        r"|im_end)>"
+    ),
+    "hiding_markup": re.compile(r"<!--|<[a-z][a-z0-9]*[^>]{0,200}?\shidden[\s=>/]"),
+}
+MARKUP += ["<p", " hidden", "=", "<!--", "p9", "style='x'", "x" * 90, "human", "response"]
+
+
+@given(st.lists(st.sampled_from(MARKUP), max_size=40).map("".join))
+def test_a_mark_is_found_where_the_slower_pattern_found_it(text: str) -> None:
+    for column, pattern in _MARKS:
+        slower = SLOWER_MARKS.get(SIGNALS[column])
+        if slower is not None:
+            assert [m.span() for m in pattern.finditer(text)] == [
+                m.span() for m in slower.finditer(text)
+            ]

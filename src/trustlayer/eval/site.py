@@ -1,7 +1,8 @@
 """Builds the static results page from a results file.
 
-The page is plain HTML and CSS: no JavaScript, nothing loaded from anywhere else. Every
-piece of text taken from the results is escaped, so a scenario can never inject markup.
+The page is plain HTML and CSS: no JavaScript, nothing loaded from anywhere else, and its
+Content-Security-Policy holds the browser to that. Every piece of text taken from the
+results is escaped, so a scenario can never inject markup.
 Each scenario's result links to the replay viewer, a separate app built from `web/` into
 the site's `replay/` folder. The same app holds the live demo's pages, which call the demo
 service; the page links to them and stays static itself.
@@ -9,6 +10,8 @@ service; the page links to them and stays static itself.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 from html import escape
 from pathlib import Path
@@ -257,11 +260,22 @@ def render_page(
     return (
         "<!doctype html>\n"
         '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        f'<meta http-equiv="Content-Security-Policy" content="{_policy()}">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         "<title>TrustLayer results</title>\n"
         '<meta name="description" content="Benchmark results for TrustLayer, '
         'a security gateway for AI agents.">\n'
+        '<link rel="icon" href="data:,">\n'
         f"<style>{CSS}</style>\n</head>\n<body>\n{body}\n</body>\n</html>\n"
+    )
+
+
+def _policy() -> str:
+    """What the page may load: its own style sheet, known by its hash, and the empty icon."""
+    digest = base64.b64encode(hashlib.sha256(CSS.encode("utf-8")).digest()).decode("ascii")
+    return (
+        f"default-src 'none'; style-src 'sha256-{digest}'; img-src data:; base-uri 'none'; "
+        "form-action 'none'"
     )
 
 

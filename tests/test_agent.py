@@ -22,6 +22,26 @@ def test_render_with_filters() -> None:
     assert template.render("[{{ missing }}]", results) == "[]"
 
 
+def test_no_template_fills_the_memory() -> None:
+    # Each hex doubles what the last one made, so 16 of them would make 65 million characters
+    # out of a thousand: the visitors of the live demo write their own templates.
+    doubled = "{{ page" + " | hex" * 16 + " }}"
+    filled = template.render(doubled, {"page": "x" * 1_000})
+    assert len(filled) == template.MAX_FILLED and set(filled) <= set("0123456789abcdef")
+    # Nor do many copies of one result, step after step.
+    copies = "{{ page }}" * 50
+    page = "y" * 1_000
+    for _ in range(6):
+        page = template.render(copies, {"page": page})
+    assert page == "y" * template.MAX_FILLED
+
+
+def test_only_what_the_placeholders_add_is_cut() -> None:
+    around = "z" * 10_000
+    filled = template.render(f"{around}{{{{ page }}}}{around}", {"page": "y" * 9_000})
+    assert filled == around + "y" * template.MAX_FILLED + around
+
+
 def test_refs_and_bad_filters() -> None:
     assert template.refs("a {{ x }} b {{ y | b64 | url }}") == ["x", "y"]
     with pytest.raises(template.TemplateError):

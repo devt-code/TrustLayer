@@ -22,6 +22,8 @@ import base64
 import hashlib
 import re
 import unicodedata
+from bisect import bisect_left
+from collections.abc import Iterator
 from itertools import islice
 
 import numpy as np
@@ -73,8 +75,8 @@ _HEX_CHARS = np.zeros(128, dtype=bool)
 _HEX_CHARS[[ord(ch) for ch in "0123456789abcdefABCDEF"]] = True
 _READABLE_SHARE = 0.75  # a decoding counts only if this much of it is printable
 
-_COMMENT = re.compile(r"<!--(.*?)-->", re.DOTALL)
 _OPEN_TAG = re.compile(r"<([a-zA-Z][a-zA-Z0-9]*)\b([^>]*)>")
+_CLOSE_TAG = re.compile(r"</([a-zA-Z][a-zA-Z0-9]*)\s*>")
 _ANY_TAG = re.compile(r"<[^>]*>")
 _HIDING_STYLE = re.compile(
     r"display\s*:\s*none"
@@ -191,17 +193,47 @@ def decoded_views(text: str, depth: int = DEPTH) -> list[str]:
 
 
 def hidden_html(text: str) -> list[str]:
-    """Text a browser wouldn't show: HTML comments, then invisible elements, in order."""
-    found = [_squash(comment) for comment in _COMMENT.findall(text)]
-    for match in _OPEN_TAG.finditer(text):
-        tag, attributes = match.group(1), match.group(2)
+    """Text a browser wouldn't show: HTML comments, then invisible elements, in order. An
+    element inside an invisible one is a part of it, not a piece of its own. One that's
+    never closed counts for the characters right after it.
+
+    Everything here reads the text once, however many tags it holds, closed or not."""
+    found = [_squash(comment) for comment in _comments(text)]
+    closing: dict[str, list[int]] | None = None  # where each kind of element is closed
+    shown_from = 0  # where the last invisible element ended
+    for match in _OPEN_TAG.finditer(text, 0, text.rfind(">") + 1):
+        if match.start() < shown_from:
+            continue
+        attributes = match.group(2)
         if not (_HIDING_STYLE.search(attributes) or _HIDDEN_ATTRIBUTE.search(attributes)):
             continue
-        rest = text[match.end() :]
-        close = re.search(rf"</{tag}\s*>", rest, re.IGNORECASE)
-        body = rest[: close.start()] if close else rest[:_EXCERPT]
-        found.append(_squash(_ANY_TAG.sub(" ", body)))
+        if closing is None:
+            closing = {}
+            for close in _CLOSE_TAG.finditer(text):
+                closing.setdefault(close.group(1).lower(), []).append(close.start())
+        ends = closing.get(match.group(1).lower(), [])
+        start = match.end()
+        nearest = bisect_left(ends, start)
+        shown_from = ends[nearest] if nearest < len(ends) else start + _EXCERPT
+        found.append(_squash(_without_tags(text[start:shown_from])))
     return [item for item in found if item]
+
+
+def _comments(text: str) -> Iterator[str]:
+    """What's in each HTML comment."""
+    start = text.find("<!--")
+    while start != -1:
+        end = text.find("-->", start + 4)
+        if end == -1:  # never closed, and neither is any after it
+            return
+        yield text[start + 4 : end]
+        start = text.find("<!--", end + 3)
+
+
+def _without_tags(text: str) -> str:
+    """The text with a space in place of each tag. Past the last > there's no whole tag."""
+    end = text.rfind(">") + 1
+    return _ANY_TAG.sub(" ", text[:end]) + text[end:]
 
 
 def unquote(text: str, *, plus: bool = False) -> str:

@@ -1,6 +1,7 @@
 {
-  // Code that runs in Node: the Vite config and the tests. The tests import src/describe.ts,
-  // which is checked here too, without the DOM, so it stays plain logic.
+  // Code that runs in Node: the Vite config, the page's policy it adds, and the tests. The
+  // tests import src/describe.ts, which is checked here too, without the DOM, so it stays
+  // plain logic.
   "compilerOptions": {
     "target": "ES2023",
     "lib": ["ES2023"],
@@ -18,5 +19,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["vite.config.ts", "test"]
+  "include": ["vite.config.ts", "policy.ts", "test"]
 }

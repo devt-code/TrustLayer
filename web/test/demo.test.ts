@@ -9,6 +9,7 @@ import {
   EMPTY_AGENT,
   JUDGE_NOTICE_LAB,
   OFFLINE,
+  afterFailure,
   apiMessage,
   attackBody,
   agentLine,
@@ -16,8 +17,10 @@ import {
   attackProblems,
   chainSentence,
   classicLayers,
+  closedNote,
   copyAttack,
   eventView,
+  eventsAfter,
   foldAgent,
   inOrder,
   judgeBanner,
@@ -32,6 +35,7 @@ import {
   scenarioGroups,
   serviceChip,
   storedLink,
+  taintedBy,
   templateProblem,
   timeLeft,
   toggled,
@@ -39,12 +43,15 @@ import {
   validLink,
   waitingCall,
   wakeDelay,
+  watchDelay,
   withTool,
   type AttackDraft,
   type AuditEvent,
   type Catalogue,
   type Choice,
   type AgentEvent,
+  type FeatureState,
+  type Health,
   type JudgeState,
   type LabResult,
   type PublishedRow,
@@ -393,6 +400,33 @@ describe("the watch view", () => {
     assert.ok(shown.endsWith(`… (${body.length.toLocaleString("en-US")} characters in all)`));
   });
 
+  test("an argument the service cut keeps the length the service gave it", () => {
+    const cut = `content=${"x".repeat(2_000)}… (15,130 characters in all)`;
+    assert.match(previewArgument(cut), /^content=x{192}… \(15,130 characters in all\)$/);
+  });
+
+  test("a page where nothing happens asks less and less often, then not at all", () => {
+    assert.deepEqual([0, 119, 120, 599, 600, 1_799].map((quiet) => watchDelay(quiet)), [3, 3, 10, 10, 30, 30]);
+    assert.equal(watchDelay(1_800), null);
+    // Each failure in a row doubles the wait, up to a minute, and never shortens it.
+    assert.deepEqual([1, 2, 3, 4, 5, 50].map((failures) => watchDelay(0, failures)), [6, 12, 24, 48, 60, 60]);
+    assert.equal(watchDelay(700, 1), 30);
+    assert.equal(watchDelay(1_800, 1), null);
+  });
+
+  test("it asks for the records after the last one, or the newest it can show", () => {
+    assert.equal(eventsAfter(3, -1, 500), -1);
+    assert.equal(eventsAfter(20, 9, 500), 9);
+    assert.equal(eventsAfter(1_200, -1, 500), 699); // the newest 500: 700 to 1,199
+    assert.equal(eventsAfter(1_200, 900, 500), 900);
+  });
+
+  test("a long list of what tainted a session ends with how many more there are", () => {
+    assert.equal(taintedBy({ tainted_by: ["web.fetch(a)", "web.fetch(b)"] }), "web.fetch(a), web.fetch(b)");
+    assert.equal(taintedBy({ tainted_by: ["web.fetch(a)"], tainted_reads: 1 }), "web.fetch(a)");
+    assert.equal(taintedBy({ tainted_by: ["web.fetch(a)", "web.fetch(b)"], tainted_reads: 30 }), "web.fetch(a), web.fetch(b) and 28 more");
+  });
+
   test("a call that comes back with the chat's answer reads as a repeat, not a second question", () => {
     const send = {
       tool: "mail.send_email",
@@ -432,23 +466,29 @@ describe("the watch view", () => {
   });
 });
 
+const HEALTH: Health = {
+  ok: true,
+  service: "trustlayer-demo",
+  version: "0.1.0",
+  commit: "396015a0c0ffee",
+  started: "2026-12-14T16:38:37Z",
+  uptime_s: 3,
+  scenarios: 117,
+  sandboxes: 0,
+  traffic_today: { used: 0, limit: 120_000_000 },
+};
+
 describe("the service chip", () => {
-  test("it says whether the demo service is up, waking or unreachable", () => {
+  test("it says whether the demo service is up, busy, waking or unreachable", () => {
     assert.equal(serviceChip({ state: "checking" }).tone, "plain");
     assert.equal(serviceChip({ state: "waking" }).label, "Waking the demo");
     assert.equal(serviceChip({ state: "unreachable" }).tone, "bad");
-    const health = {
-      ok: true,
-      service: "trustlayer-demo",
-      version: "0.1.0",
-      commit: "396015a0c0ffee",
-      started: "2026-12-14T16:38:37Z",
-      uptime_s: 3,
-      scenarios: 65,
-      sandboxes: 0,
-      traffic_today: { used: 0, limit: 150_000_000 },
-    };
-    assert.deepEqual(serviceChip({ state: "live", health }), {
+    assert.deepEqual(serviceChip({ state: "busy", why: "The demo is busy. Try again in 5 s." }), {
+      tone: "warn",
+      label: "Demo busy",
+      title: "The demo is busy. Try again in 5 s.",
+    });
+    assert.deepEqual(serviceChip({ state: "live", health: HEALTH }), {
       tone: "good",
       label: "Demo live",
       title: "TrustLayer 0.1.0 at 396015a is up.",
@@ -457,6 +497,37 @@ describe("the service chip", () => {
 
   test("a sleeping service is asked again soon, then less often", () => {
     assert.deepEqual([0, 1, 2, 3, 4, 5, 9].map(wakeDelay), [2, 4, 8, 15, 20, 30, 30]);
+  });
+
+  test("a check that failed says whether the service is asleep, busy or wrong", () => {
+    assert.deepEqual(afterFailure(0, ""), { state: "waking" }); // no answer the page can read
+    assert.deepEqual(afterFailure(500, "Something broke."), { state: "waking" });
+    for (const status of [429, 503]) assert.deepEqual(afterFailure(status, "Later."), { state: "busy", why: "Later." });
+    for (const status of [403, 404]) assert.deepEqual(afterFailure(status, "No."), { state: "unreachable" });
+  });
+});
+
+describe("what's switched off", () => {
+  const off: FeatureState = { on: false, state: "switched_off", why: "TRUSTLAYER_LAB switches it off on this service" };
+
+  test("a page says when its feature is off, in words for visitors", () => {
+    assert.equal(closedNote("The Attack Lab", off, HEALTH), "The Attack Lab is switched off on the demo service for now.");
+    const missing: FeatureState = { on: false, state: "no_scenarios", why: "this service has no scenarios to run" };
+    assert.equal(
+      closedNote("The Attack Lab", missing, HEALTH),
+      "The Attack Lab isn't available: this service has no scenarios to run.",
+    );
+  });
+
+  test("so does a day whose traffic is spent, for every page", () => {
+    const spent: Health = { ...HEALTH, traffic_today: { used: 120_000_000, limit: 120_000_000 } };
+    assert.match(closedNote("The connector", { on: true, state: "on", why: null }, spent) ?? "", /until 00:00 UTC\.$/);
+  });
+
+  test("nothing shows while a feature is on, or before the service has said", () => {
+    assert.equal(closedNote("The Attack Lab", { on: true, state: "on", why: null }, HEALTH), null);
+    assert.equal(closedNote("The Attack Lab", undefined, HEALTH), null); // an older service
+    assert.equal(closedNote("The Attack Lab", undefined, undefined), null);
   });
 });
 

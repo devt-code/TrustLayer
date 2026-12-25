@@ -27,7 +27,13 @@ from trustlayer.core.engine import Config
 from trustlayer.gateway import server as server_module
 from trustlayer.gateway.guard import LAYERS, Guard
 from trustlayer.gateway.server import ALLOW_ONCE, ALLOW_SESSION, DECLINE, as_text, build_gateway
-from trustlayer.gateway.state import ALPHABET, CODE_LENGTH, StateError, StateStore
+from trustlayer.gateway.state import (
+    ALPHABET,
+    CODE_LENGTH,
+    MAX_WAITING,
+    StateError,
+    StateStore,
+)
 from trustlayer.gateway.testrange import range_servers
 from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
@@ -300,9 +306,25 @@ def test_secrets_are_masked_in_the_prompt() -> None:
 
 def test_codes_are_short_unambiguous_and_unique(tmp_path: Path) -> None:
     state = StateStore(tmp_path / "state.db")
-    codes = {state.hold("s", f"key{n}", "mail.send_email", (), ()).code for n in range(200)}
+    codes = {state.hold(f"s{n % 10}", f"key{n}", "t", (), ()).code for n in range(200)}
     assert len(codes) == 200
     assert all(len(code) == CODE_LENGTH and set(code) <= set(ALPHABET) for code in codes)
+
+
+def test_a_session_holds_only_so_many_calls_at_once(tmp_path: Path) -> None:
+    now = [0.0]
+    state = StateStore(tmp_path / "state.db", clock=lambda: now[0])
+    first = state.hold("s", "key0", "t", (), ())
+    for n in range(1, MAX_WAITING):
+        state.hold("s", f"key{n}", "t", (), ())
+    with pytest.raises(StateError, match=f"{MAX_WAITING} calls are waiting"):
+        state.hold("s", "one more", "t", (), ())
+    state.hold("another session", "key", "t", (), ())
+    assert len(state.waiting("s")) == MAX_WAITING and len(state.waiting()) == MAX_WAITING + 1
+    state.answer(first.code, approved=False)  # an answered one makes room for another
+    state.hold("s", "one more", "t", (), ())
+    state.forget("s")  # as when the demo drops a link's sandbox
+    assert state.waiting("s") == [] and len(state.waiting()) == 1
 
 
 def test_an_answer_is_taken_once_and_an_expired_hold_can_t_be_answered(tmp_path: Path) -> None:

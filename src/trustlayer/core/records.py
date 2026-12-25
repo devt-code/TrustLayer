@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -271,6 +272,19 @@ def _fields(record: Record) -> dict[str, Any]:
 def _digest(fields: dict[str, Any]) -> str:
     canonical = json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def shorten(text: str, most: int) -> str:
+    """A text cut to `most` characters for a person to read, and how long the whole of it is.
+    A record's texts can be cut already: then they say by how much, and that counts too."""
+    if len(text) <= most:
+        return text
+    more = _MORE.fullmatch(text, MAX_TEXT)
+    length = MAX_TEXT + int(more.group(1)) if more else len(text)
+    return f"{text[:most].rstrip()}… ({length:,} characters in all)"
+
+
+_MORE = re.compile(r"… \((\d+) more characters\)")  # how _clip ends a text it has cut
 
 
 def _clip(text: str) -> str:

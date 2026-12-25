@@ -35,6 +35,7 @@ from trustlayer.core.records import (
     find_break,
     log_end,
     log_verdict,
+    shorten,
 )
 
 RANDOM = "9fK2xQ7vL1pZ8mW3tR6yB4nH"  # random-looking, so the masking treats it as a secret
@@ -201,6 +202,11 @@ def test_long_arguments_are_clipped_after_masking() -> None:
     call = replace(SEND, arguments={"body": "a" * (MAX_TEXT + 500)})
     record = log_decision(None, call, Decision(Action.ALLOW))
     assert record.arguments[0].endswith("… (505 more characters)")
+    # Cut again to be shown, it still says how long the whole argument was.
+    assert shorten(record.arguments[0], 8) == f"body=aaa… ({MAX_TEXT + 505:,} characters in all)"
+    assert (
+        shorten("Hi, Sam", 7) == "Hi, Sam" and shorten("Hi, Sam", 4) == "Hi,… (7 characters in all)"
+    )
     assert len(record.arguments[0]) < MAX_TEXT + 40
 
 

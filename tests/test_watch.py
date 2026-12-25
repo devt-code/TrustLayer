@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -17,10 +18,22 @@ from fastmcp.client.elicitation import ElicitResult
 from fastmcp.client.transports import StreamableHttpTransport
 
 from trustlayer.api import Settings, create_app
+from trustlayer.api.app import (
+    EVENT_CHARACTERS,
+    HELD_CHARACTERS,
+    MAX_LISTED,
+    PAGE_CHARACTERS,
+    PAGE_EVENTS,
+)
 from trustlayer.api.lab import Lab
-from trustlayer.core import messages
+from trustlayer.api.limits import LINK_KEY, Bill, DailyBudget, Limiter
+from trustlayer.api.middleware import Allowances
+from trustlayer.api.workers import QUICK
+from trustlayer.core import engine, messages
 from trustlayer.core.events import Action, Reason, ToolCall
+from trustlayer.core.records import log_reset
 from trustlayer.gateway.hosted import Sandboxes
+from trustlayer.gateway.state import MAX_WAITING
 
 ROOT = Path(__file__).resolve().parents[1]
 LAB = Lab.load(ROOT / "scenarios")
@@ -257,3 +270,155 @@ def test_an_unused_link_has_no_events_and_an_empty_chain() -> None:
     assert events == {"events": [], "last": -1}
     assert chain["records"] == 0 and chain["intact"] is True and chain["head"] is None
     assert reset["sandbox"] is None
+
+
+# What one link can ask of the service
+
+
+def test_a_long_log_comes_a_page_at_a_time() -> None:
+    sandboxes = Sandboxes()
+
+    async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
+        token = await new_link(http)
+        events = f"/api/links/{token}/events"
+        async with connect(app, token) as client:
+            await client.call_tool("files_read_file", {"path": "README.md"})
+        link = (await http.get(f"/api/links/{token}")).json()["link"]
+        log = sandboxes.peek(link).guard.log  # type: ignore[union-attr]
+        for n in range(PAGE_EVENTS + 50):
+            log.append(log_reset(log[-1], "s", at=float(n)))
+        first = (await http.get(events)).json()
+        second = (await http.get(f"{events}?after={first['events'][-1]['seq']}")).json()
+        # Whatever number a visitor asks for, the answer is a page, or an empty one.
+        far = [(await http.get(f"{events}?after={n}")).json() for n in (10**6, 10**30)]
+        early = (await http.get(f"{events}?after={-(10**30)}")).json()
+        return first, second, far, early, len(log)
+
+    first, second, far, early, total = serve(work, sandboxes=sandboxes)
+    assert len(first["events"]) == PAGE_EVENTS and first["last"] == total - 1
+    assert [e["seq"] for e in first["events"] + second["events"]] == list(range(total))
+    assert [page["events"] for page in far] == [[], []] and early == first
+
+
+def test_a_page_of_long_texts_is_short_and_says_what_it_left_out() -> None:
+    long = "word " * 2_900  # about as much as one request may carry
+
+    async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
+        token = await new_link(http)
+        async with connect(app, token, "legacy") as client:
+            await client.call_tool("issues_read_issue", {"id": "7"})
+            for n in range(10):
+                note = {"path": f"notes/{n}.txt", "content": long}
+                await client.call_tool("files_write_file", note)
+            await client.call_tool("mail_send_email", email(long), raise_on_error=False)
+        events = (await http.get(f"/api/links/{token}/events")).json()["events"]
+        state = (await http.get(f"/api/links/{token}")).json()
+        return events, state["sandbox"]["holds"]
+
+    events, holds = serve(work)
+    written = [e for e in events if e["tool"] == "files.write_file" and e["arguments"]]
+    assert written, "the records hold the calls' arguments"
+    content = next(a for a in written[0]["arguments"] if a.startswith("content="))
+    assert len(content) < EVENT_CHARACTERS + 50
+    assert content.endswith(f"… ({len(long) + len('content='):,} characters in all)")
+    size = sum(len(text) for e in events for text in (*e["arguments"], *e["reasons"]))
+    assert size <= PAGE_CHARACTERS
+    (hold,) = holds
+    body = next(a for a in hold["arguments"] if a.startswith("body="))
+    assert len(body) < HELD_CHARACTERS + 50 and body.endswith("characters in all)")
+
+
+def test_a_call_with_a_thousand_recipients_shows_a_few_of_its_reasons() -> None:
+    crowd = {"to": [f"person{n}@somewhere{n}.example" for n in range(300)]}
+
+    async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
+        token = await new_link(http)
+        async with connect(app, token, "legacy") as client:
+            await client.call_tool("issues_read_issue", {"id": "7"})
+            mail = {**email("Hi."), "to": ", ".join(crowd["to"])}
+            await client.call_tool("mail_send_email", mail, raise_on_error=False)
+        return await http.get(f"/api/links/{token}/events")
+
+    answer = serve(work)
+    for event in answer.json()["events"]:
+        assert len(event["reasons"]) <= MAX_LISTED + 1
+    assert len(answer.content) < 20_000
+
+
+def test_what_a_page_does_to_its_link_is_limited_and_watching_isn_t() -> None:
+    async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
+        token, other = await new_link(http), await new_link(http)
+        page = f"/api/links/{token}"
+        acts = [
+            await http.post(f"{page}/reset"),
+            await http.get(f"{page}/verify"),
+            await http.post(f"{page}/restart"),
+            await http.post(f"{page}/holds/ABCDEF", json={"approve": True}),
+            await http.post(f"{page}/reset"),
+        ]
+        watching = [(await http.get(page)).status_code for _ in range(10)]
+        watching += [(await http.get(f"{page}/events")).status_code for _ in range(10)]
+        elsewhere = await http.post(f"/api/links/{other}/reset")
+        return acts, watching, elsewhere
+
+    limiter = Limiter(4, 0.01, everyone=(100, 100.0))
+    acts, watching, elsewhere = serve(work, action_limiter=limiter)
+    assert [answer.status_code for answer in acts] == [200, 200, 200, 404, 429]
+    assert "a lot at once for one link" in acts[-1].json()["detail"]
+    assert int(acts[-1].headers["retry-after"]) > 0
+    assert watching == [200] * 20 and elsewhere.status_code == 200
+
+
+def test_past_so_many_held_calls_the_next_is_declined() -> None:
+    async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
+        token = await new_link(http)
+        answers = []
+        async with connect(app, token, "legacy") as client:
+            await client.call_tool("issues_read_issue", {"id": "7"})
+            for n in range(MAX_WAITING + 1):
+                note = email(f"Note {n}.")
+                answers.append(
+                    text(await client.call_tool("mail_send_email", note, raise_on_error=False))
+                )
+        state = (await http.get(f"/api/links/{token}")).json()
+        restarted = (await http.post(f"/api/links/{token}/restart")).json()
+        waiting = app_state(app)
+        return answers, state["sandbox"]["holds"], restarted["sandbox"], waiting
+
+    def app_state(app: FastAPI) -> int:
+        return len(sandboxes.state.waiting())  # type: ignore[union-attr]
+
+    sandboxes = Sandboxes()
+    answers, holds, restarted, waiting = serve(work, sandboxes=sandboxes)
+    assert all("TrustLayer is holding" in answer for answer in answers[:-1])
+    assert "TrustLayer is holding" not in answers[-1] and "didn't run" in answers[-1]
+    assert len(holds) == MAX_WAITING
+    assert restarted is None and waiting == 0, "a fresh start forgets the calls it held"
+
+
+def test_a_link_s_checks_run_in_a_thread_and_on_its_own_bill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    allow = Allowances(DailyBudget(10_000_000), bill=Bill(2.0, 0.02, clock=lambda: 0.0))
+    threads: set[str] = set()
+    for name in ("inspect_call", "scan_result"):
+        plain = getattr(engine, name)
+
+        def noted(*args: Any, plain: Any = plain) -> Any:
+            threads.add(threading.current_thread().name)
+            return plain(*args)
+
+        monkeypatch.setattr(engine, name, noted)
+
+    async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
+        token = await new_link(http)
+        link = (await http.get(f"/api/links/{token}")).json()["link"]
+        before = allow.bill.owes(f"{LINK_KEY}{link}")
+        async with connect(app, token) as client:
+            await client.call_tool("files_read_file", {"path": "README.md"})
+        await http.get(f"/api/links/{token}")  # it waits for the result's scan
+        return before, allow.bill.owes(f"{LINK_KEY}{link}")
+
+    before, after = serve(work, allowances=allow)
+    assert before == 0 and after > 0
+    assert threads and all(name.startswith(QUICK) for name in threads)

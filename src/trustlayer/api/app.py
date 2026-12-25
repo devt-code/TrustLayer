@@ -21,9 +21,19 @@
 - `/c/<token>/mcp`: the connector itself, the gateway's hosted mode, behind the link's
   checks (see `trustlayer.api.connector` and `trustlayer.gateway.hosted`).
 
-Runs are limited per visitor and for everyone, and the day's traffic has a budget (see
-`trustlayer.api.limits`). Answers over 1 KB are compressed when the client accepts gzip,
-and the budget counts the bytes that actually leave.
+Runs are limited per visitor and for everyone, and so are new links, the connector's calls
+and what a page can do to a link (see `trustlayer.api.limits`). What every request passes
+through on its way here, and back, is in `trustlayer.api.middleware`: the gate, which
+bounds what any request can take; the headers every answer carries; the log's one line per
+request; and the count of the day's traffic. Work that keeps the processor busy runs in a
+few threads (`trustlayer.api.workers`), so the service still answers while it goes on.
+Answers over 1 KB are compressed when the client accepts gzip.
+
+Each feature has an off switch, an environment variable set to `off`: `TRUSTLAYER_LAB` (the
+Attack Lab, its real-agent mode included), `TRUSTLAYER_CONNECTOR` (personal links and
+everything under them), `TRUSTLAYER_AGENT` (the real-agent mode alone) and
+`TRUSTLAYER_JUDGE` (every request to Gemma). `/healthz` says what's on, and why the rest
+is off, so the pages can show it. The recorded replays need no service at all.
 
 The Gemma judge runs when the service has a key (GEMINI_API_KEY) and TRUSTLAYER_JUDGE
 doesn't switch it off: one judge for the whole service, within the project's free-tier
@@ -33,47 +43,39 @@ turns it on. When its day's quota is used up, it's off until midnight Pacific ti
 everything runs on the classic layers, and /healthz says why, so the pages can show it.
 The Lab's real-agent mode asks the same model, within the share of its limits that the
 judge's questions don't keep for themselves: a couple of runs at once at most, and a few
-an hour. `TRUSTLAYER_AGENT=off` switches it off on its own.
+an hour.
 
-Every answer gets:
-- security headers: no content sniffing, no referrer, no framing, and a content policy
-  that allows nothing, since the service only ever sends JSON or plain text;
-- `Cache-Control: no-store`, so no cache keeps an answer meant for one visitor;
-- `Server-Timing`: how long the service took before it started to answer;
-- CORS for the demo pages' origin only, so another site's scripts can't read the answers.
-
-Each request is logged on one line: the method, the path, the status and the time taken.
-The log never holds the visitor's address or anything they sent, and a personal link's
-token is cut to its first four characters. Successful health checks aren't logged at all,
-since Render sends them every few seconds.
+CORS lets scripts on the demo pages' origin read the answers, and no other site's. An
+invalid request gets a 422 that names its first problems and never repeats what was sent.
 
 A trailing slash gets a 404, never a redirect: MCP clients such as claude.ai don't follow
-redirects. Request bodies are capped at 16 KB. FastAPI's interactive docs are off, because
-they load scripts from a CDN; the API's OpenAPI description stays at /openapi.json.
+redirects. FastAPI's interactive docs are off, because they load scripts from a CDN; the
+API's OpenAPI description stays at /openapi.json.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import gzip
+import json
 import logging
 import os
 import re
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
-import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
-from starlette.concurrency import run_in_threadpool
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from trustlayer import __version__
 from trustlayer.api import stream
@@ -87,12 +89,27 @@ from trustlayer.api.lab import (
     RunRequest,
     UnknownScenario,
 )
-from trustlayer.api.limits import CountBytes, DailyBudget, Limiter, client_address
+from trustlayer.api.limits import LINK_KEY, DailyBudget, Limiter, visitor
 from trustlayer.api.links import NAME as CONNECTOR_NAME
-from trustlayer.api.links import Links, address, install_link
-from trustlayer.core.records import Record, find_break
+from trustlayer.api.links import Link, Links, address, install_link
+from trustlayer.api.middleware import (
+    HEALTH,
+    AccessLog,
+    Allowances,
+    CountBytes,
+    Gate,
+    SecurityHeaders,
+)
+from trustlayer.api.workers import LONG, WAITING, Workers
+from trustlayer.core.records import Record, find_break, shorten
 from trustlayer.eval.report import call_report
-from trustlayer.gateway.hosted import Sandbox, Sandboxes, build_hosted_gateway, hosted_app
+from trustlayer.gateway.hosted import (
+    NO_ROOM,
+    Sandbox,
+    Sandboxes,
+    build_hosted_gateway,
+    hosted_app,
+)
 from trustlayer.gateway.state import Hold, StateError, StateStore
 from trustlayer.judge.client import (
     DEFAULT_MODEL,
@@ -112,10 +129,11 @@ from trustlayer.sim.scenario import ScenarioError
 SERVICE = "trustlayer-demo"
 SITE = "https://devt-code.github.io/TrustLayer/"
 SITE_ORIGIN = "https://devt-code.github.io"  # the demo pages' origin: the published site
-HEALTH = "/healthz"
-MAX_BODY = 16 * 1024  # bytes in one request body; the API's requests are small JSON
-DEFAULT_PORT = 8000
-DAILY_BYTES = 150_000_000  # about 5 GB over a month of 31 days: Render's free allowance
+LAB_SWITCH = "TRUSTLAYER_LAB"
+CONNECTOR_SWITCH = "TRUSTLAYER_CONNECTOR"
+# 3.7 GB over a month of 31 days. Render's free plan allows 5, and counts what this can't
+# see: the refusals sent once a day's budget is gone, and what a restart forgets.
+DAILY_BYTES = 120_000_000
 RUNS_PER_VISITOR = (20, 0.5)  # a burst of 20 runs, then one every 2 seconds
 RUNS_FOR_EVERYONE = (60, 5.0)  # a burst of 60, then 5 a second: what a tenth of a CPU runs
 CATALOGUE_MAX_AGE = 300  # seconds a browser may keep the list of scenarios
@@ -123,25 +141,24 @@ LINKS_PER_VISITOR = (5, 5 / 3_600)  # a burst of 5 new links, then 5 an hour
 LINKS_FOR_EVERYONE = (60, 1.0)
 CALLS_PER_LINK = (60, 1.0)  # a burst of 60 requests to the connector, then one a second
 CALLS_FOR_EVERYONE = (240, 20.0)
+ACTIONS_PER_LINK = (20, 1 / 3)  # what a page does to a link: a burst of 20, then 20 a minute
+ACTIONS_FOR_EVERYONE = (120, 10.0)
 # Custom attacks that ask the Gemma judge, whose free quota every visitor shares.
 GEMMA_RUNS_PER_VISITOR = (10, 1 / 30)  # a burst of 10, then one every 30 seconds
-GEMMA_RUNS_FOR_EVERYONE = (30, 0.25)  # a burst of 30, then 15 a minute
+GEMMA_RUNS_FOR_EVERYONE = (10, 0.25)  # a burst of 10, then 15 a minute
 STREAM_CHECKS_PER_VISITOR = (5, 0.1)  # a burst of 5 stream checks, then one every 10 seconds
 STREAM_CHECKS_FOR_EVERYONE = (30, 1.0)
 AGENT_RUNS_PER_VISITOR = (2, 1 / 1_800)  # a burst of 2 runs with Gemma, then one every half hour
 AGENT_RUNS_FOR_EVERYONE = (10, 10 / 3_600)  # a burst of 10, then 10 an hour
 TURN_SECONDS = 30.0  # the longest one of the agent's turns may take, rate-limit waits included
+PAGE_EVENTS = 200  # audit records in one answer, at most...
+PAGE_CHARACTERS = 64_000  # ...and about how much text
+HELD_CHARACTERS = 1_000  # characters of one argument of a held call, as a page shows it
+EVENT_CHARACTERS = 2_000  # and of one argument or reason of an audit record
+MAX_LISTED = 20  # arguments, reasons or reads in one list
+MAX_PROBLEMS = 5  # problems an invalid request is told about
 
 log = logging.getLogger("trustlayer.api")
-
-_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
-    (b"x-content-type-options", b"nosniff"),
-    (b"referrer-policy", b"no-referrer"),
-    (b"x-frame-options", b"DENY"),
-    (b"content-security-policy", b"default-src 'none'; frame-ancestors 'none'; base-uri 'none'"),
-)
-# A personal link's token is the path segment after /c/ or /api/links/.
-_SECRET_SEGMENT = re.compile(r"(/(?:c|api/links)/)([^/]{1,4})[^/]*")
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +171,9 @@ class Settings:
     daily_bytes: int = DAILY_BYTES  # bytes the service may send in one UTC day
     service_url: str = ""  # the service's public address, as Render gives it
     link_secret: str = field(default="", repr=False)  # signs personal links; never printed
+    behind_cloudflare: bool = False  # on Render: CF-Connecting-IP is the visitor's address
+    lab: bool = True  # False when TRUSTLAYER_LAB switches the Attack Lab off
+    connector: bool = True  # False when TRUSTLAYER_CONNECTOR switches the links off
     judge: bool = True  # False when TRUSTLAYER_JUDGE switches the Gemma judge off
     agent: bool = True  # False when TRUSTLAYER_AGENT switches the real-agent mode off
     gemini_key: str = field(default="", repr=False)  # the judge's key; never printed
@@ -165,11 +185,12 @@ class Settings:
         """`TRUSTLAYER_ALLOWED_ORIGINS`, separated by commas or spaces (the published site
         when unset); `RENDER_GIT_COMMIT`, which Render sets; `TRUSTLAYER_SCENARIOS`, the
         folder of scenario files; `TRUSTLAYER_DAILY_BYTES`, the day's traffic budget;
+        `RENDER`, which Render sets to `true`, and which says Cloudflare is in front;
         `RENDER_EXTERNAL_URL`, the service's address; `TRUSTLAYER_LINK_SECRET`, which
-        signs personal links; and for the Gemma judge, `GEMINI_API_KEY`,
-        `TRUSTLAYER_JUDGE` (on or off), `TRUSTLAYER_JUDGE_MODEL` and the project's limits,
-        `TRUSTLAYER_JUDGE_RPM`, `_TPM` and `_RPD`; and `TRUSTLAYER_AGENT` (on or off), for
-        the Lab's real-agent mode."""
+        signs personal links; the off switches `TRUSTLAYER_LAB`, `TRUSTLAYER_CONNECTOR`,
+        `TRUSTLAYER_AGENT` and `TRUSTLAYER_JUDGE` (on or off); and for the Gemma judge,
+        `GEMINI_API_KEY`, `TRUSTLAYER_JUDGE_MODEL` and the project's limits,
+        `TRUSTLAYER_JUDGE_RPM`, `_TPM` and `_RPD`."""
         env = os.environ if environ is None else environ
         origins = tuple(
             origin.rstrip("/")
@@ -186,6 +207,9 @@ class Settings:
             daily_bytes=int(budget) if budget else DAILY_BYTES,
             service_url=env.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/"),
             link_secret=env.get("TRUSTLAYER_LINK_SECRET", "").strip(),
+            behind_cloudflare=env.get("RENDER", "").strip() == "true",
+            lab=not switched_off(env, LAB_SWITCH),
+            connector=not switched_off(env, CONNECTOR_SWITCH),
             judge=not switched_off(env),
             agent=not switched_off(env, AGENT_SWITCH),
             gemini_key=env.get(KEY_VARIABLE, "").strip(),
@@ -223,6 +247,8 @@ def create_app(
     stream_limiter: Limiter | None = None,
     agent_runs: AgentRuns | None = None,
     agent_limiter: Limiter | None = None,
+    action_limiter: Limiter | None = None,
+    allowances: Allowances | None = None,
 ) -> FastAPI:
     """The demo service, with `settings` from the environment unless they're given. The
     lab is loaded from the settings' scenario folder as the service starts, unless one is
@@ -237,7 +263,9 @@ def create_app(
         backend = GeminiBackend(settings.judge_model, key=settings.gemini_key)
         judge = JudgeService(backend, limits=settings.judge_limits)
     started = clock()
-    budget = DailyBudget(settings.daily_bytes, clock=clock)
+    if allowances is None:
+        allowances = Allowances(DailyBudget(settings.daily_bytes, clock=clock))
+    workers = Workers(allowances.bill)
     if limiter is None:
         limiter = Limiter(*RUNS_PER_VISITOR, everyone=RUNS_FOR_EVERYONE)
     if link_limiter is None:
@@ -247,6 +275,7 @@ def create_app(
         links, durable = Links.from_secret(settings.link_secret, clock=clock)
     if sandboxes is None:
         sandboxes = Sandboxes(clock=clock, judge=judge)
+    sandboxes.work = lambda link: partial(workers.run, f"{LINK_KEY}{link}")
     connector = hosted_app(build_hosted_gateway(sandboxes))
     if call_limiter is None:
         call_limiter = Limiter(*CALLS_PER_LINK, everyone=CALLS_FOR_EVERYONE)
@@ -258,9 +287,27 @@ def create_app(
         agent_runs = AgentRuns(clock=clock)
     if agent_limiter is None:
         agent_limiter = Limiter(*AGENT_RUNS_PER_VISITOR, everyone=AGENT_RUNS_FOR_EVERYONE)
+    if action_limiter is None:
+        action_limiter = Limiter(*ACTIONS_PER_LINK, everyone=ACTIONS_FOR_EVERYONE)
+
+    def lab_state() -> dict[str, Any]:
+        """Whether the Attack Lab runs here, and if not, why."""
+        if not settings.lab:
+            return _off("switched_off", f"{LAB_SWITCH} switches it off on this service")
+        if app.state.lab is None:
+            return _off("no_scenarios", "this service has no scenarios to run")
+        return {"on": True, "state": "on", "why": None}
+
+    def connector_state() -> dict[str, Any]:
+        """Whether personal links and the connector work here, and if not, why."""
+        if not settings.connector:
+            return _off("switched_off", f"{CONNECTOR_SWITCH} switches it off on this service")
+        return {"on": True, "state": "on", "why": None}
 
     def agent_state() -> dict[str, Any]:
         """Whether Gemma can be the agent now, and if not, why."""
+        if not lab_state()["on"]:
+            return {**lab_state(), "model": None}
         if not settings.agent:
             why = "TRUSTLAYER_AGENT switches it off on this service"
             return {"on": False, "state": "switched_off", "why": why, "model": None}
@@ -297,7 +344,8 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        app.state.lab = lab if lab is not None else _load_lab(settings.scenarios)
+        if settings.lab:
+            app.state.lab = lab if lab is not None else _load_lab(settings.scenarios)
         log.info(
             "TrustLayer demo %s is up, at commit %s, with %s. Scripts from %s may read its "
             "answers.",
@@ -322,6 +370,7 @@ def create_app(
             log.info("The Gemma judge is off: %s.", absent[1])
         current: Lab | None = app.state.lab
         if current is not None:
+            app.state.catalogue = _packed(current.catalogue())
             loop = asyncio.get_running_loop()
             current.live = LiveJudge(judge, loop) if judge is not None else None
             current.judge_off = f"the Gemma judge is off on this demo service: {absent[1]}"
@@ -333,6 +382,7 @@ def create_app(
         finally:
             if current is not None:
                 current.live = None
+            workers.close()
             if judge is not None:
                 await judge.aclose()
 
@@ -342,20 +392,34 @@ def create_app(
         docs_url=None,
         redoc_url=None,
         redirect_slashes=False,
-        max_body_size=MAX_BODY,
         # No traces, metrics or log records: nothing would collect them, and the free
         # instance has a tenth of a CPU to spare.
         telemetry={"tracing": False, "metrics": False, "logs": False},
         lifespan=lifespan,
     )
     app.state.settings = settings
-    app.state.lab = lab
+    app.state.lab = lab if settings.lab else None
+    app.state.catalogue = (b"", b"")  # the lab's list of scenarios, plain and gzipped
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request: Request, exc: RequestValidationError) -> JSONResponse:
+        """What's wrong with a request, without repeating it: FastAPI's own answer holds
+        what was sent, again for each problem."""
+        problems = [
+            {
+                "loc": [p if isinstance(p, int) else shorten(str(p), 80) for p in found["loc"][:6]],
+                "msg": shorten(str(found["msg"]), 300),
+            }
+            for found in exc.errors()[:MAX_PROBLEMS]
+        ]
+        return JSONResponse({"detail": problems}, status_code=422)
 
     @app.get(HEALTH)
     @app.head(HEALTH, include_in_schema=False)  # for uptime checkers that only ask for headers
     async def health() -> dict[str, Any]:
-        """Whether the service is up, what it runs, and how much of today's traffic budget
-        it has used."""
+        """Whether the service is up, what it runs, how much of today's traffic budget it
+        has used, and how busy it is: the requests and streams it's answering now, and how
+        many it has refused since it started, by why."""
         current: Lab | None = app.state.lab
         return {
             "ok": True,
@@ -366,7 +430,14 @@ def create_app(
             "uptime_s": round(clock() - started, 1),
             "scenarios": len(current.offered()) if current else None,
             "sandboxes": len(sandboxes),
-            "traffic_today": budget.snapshot(),
+            "traffic_today": allowances.budget.snapshot(),
+            "load": {
+                "requests": allowances.at_once.total,
+                "streams": allowances.streams.total,
+                "refused": dict(sorted(allowances.refused.items())),
+            },
+            "lab": lab_state(),
+            "connector": connector_state(),
             "judge": judge_state(),
             "agent": agent_state(),
         }
@@ -375,7 +446,7 @@ def create_app(
     async def new_link(request: Request) -> JSONResponse:
         """A personal link for the connector, good for 7 days, with claude.ai's link that
         opens the "add custom connector" dialog already filled in."""
-        verdict = link_limiter.take(client_address(request))
+        verdict = link_limiter.take(request.state.visitor)
         if not verdict.allowed:
             raise HTTPException(
                 429,
@@ -396,20 +467,33 @@ def create_app(
             }
         )
 
-    def linked(token: str) -> tuple[str, Sandbox | None]:
-        """The link a token stands for, and its sandbox if it has one; a 404 otherwise."""
+    def linked(token: str, *, acting: bool = False) -> tuple[Link, Sandbox | None]:
+        """The link a token stands for, and its sandbox if it has one; a 404 otherwise. What
+        a page does to a link (`acting`), rather than read about it, has a limit."""
         link = links.check(token)
         if link is None:
             raise HTTPException(404, "That isn't a valid link, or it has expired.")
-        return link.id, sandboxes.peek(link.id)
+        if acting:
+            verdict = action_limiter.take(link.id)
+            if not verdict.allowed:
+                raise HTTPException(
+                    429,
+                    f"That's a lot at once for one link. Try again in {verdict.retry_after} s.",
+                    {"Retry-After": str(verdict.retry_after)},
+                )
+        return link, sandboxes.peek(link.id)
 
-    def state_of(token: str) -> dict[str, Any]:
-        link = links.check(token)
-        assert link is not None  # every caller checked it first
+    def not_full(sandbox: Sandbox) -> None:
+        """A 409 when the sandbox has no room for one more record."""
+        if sandbox.full:
+            raise HTTPException(409, f"This link's sandbox is full: {sandbox.full}. Start it over.")
+
+    def state_of(link: Link) -> dict[str, Any]:
         sandbox = sandboxes.peek(link.id)
         facts = sandbox.facts() if sandbox else None
         if facts and sandbox:
             facts["created"], facts["seen"] = _iso(facts["created"]), _iso(facts["seen"])
+            facts["tainted_by"] = facts["tainted_by"][:MAX_LISTED]
             facts["holds"] = [_hold(hold, clock()) for hold in sandboxes.holds(sandbox)]
         return {
             "link": link.id,
@@ -424,27 +508,28 @@ def create_app(
         calls, what tainted the session, and the calls it holds for the user. A link that
         hasn't been used has no sandbox. Results still being checked reach the session
         first, so the state includes them."""
-        _, sandbox = linked(token)
+        link, sandbox = linked(token)
         if sandbox is not None:
             await sandbox.guard.settle()
-        return state_of(token)
+        return state_of(link)
 
     @app.get("/api/links/{token}/events")
     async def link_events(token: str, after: int = -1) -> dict[str, Any]:
-        """The sandbox's audit records after the one numbered `after`, at most 200 at a time,
-        masked as the log keeps them: what the demo's page shows beside the chat."""
+        """The sandbox's audit records after the one numbered `after`, masked as the log
+        keeps them: what the demo's page shows beside the chat. One answer holds at most
+        PAGE_EVENTS of them, and about PAGE_CHARACTERS of text; the page asks again for the
+        rest."""
         _, sandbox = linked(token)
         records = sandbox.guard.log if sandbox else []
-        newer = [_event(record) for record in records if record.seq > after][:200]
-        return {"events": newer, "last": records[-1].seq if records else -1}
+        return {"events": _page(records, after), "last": records[-1].seq if records else -1}
 
     @app.get("/api/links/{token}/verify")
     async def link_verify(token: str) -> dict[str, Any]:
         """The sandbox's records checked as `trustlayer verify` checks a log: whether the
         chain holds, where it breaks if it doesn't, and its latest digest."""
-        _, sandbox = linked(token)
-        records = sandbox.guard.log if sandbox else []
-        broken = find_break(records)
+        link, sandbox = linked(token, acting=True)
+        records = list(sandbox.guard.log) if sandbox else []
+        broken = await workers.run(f"{LINK_KEY}{link.id}", find_break, records)
         return {
             "records": len(records),
             "intact": broken is None,
@@ -457,54 +542,68 @@ def create_app(
     async def link_answer(token: str, code: str, answer: HoldAnswer) -> dict[str, Any]:
         """The user's answer to a call the sandbox holds. The agent's retry of that exact
         call then runs once, or is declined."""
-        _, sandbox = linked(token)
+        link, sandbox = linked(token, acting=True)
         state = sandboxes.state
         hold = state.get(code) if state and sandbox else None
         if hold is None or sandbox is None or hold.session_id != sandbox.guard.session.session_id:
-            raise HTTPException(404, f"This link holds no call {code.strip().upper()}.")
+            raise HTTPException(
+                404, f"This link holds no call {shorten(code.strip().upper(), 12)}."
+            )
         assert state is not None  # a hold was found in it
         try:
             state.answer(code, approved=answer.approve, remember=answer.remember)
         except StateError as exc:
             raise HTTPException(409, str(exc)) from None
-        return state_of(token)
+        return state_of(link)
 
     @app.post("/api/links/{token}/reset")
     async def link_reset(token: str) -> dict[str, Any]:
         """Forget the session's taint and refusals now, as `trustlayer reset` does locally.
         What it remembers of private text, refused data and approvals stays."""
-        _, sandbox = linked(token)
+        link, sandbox = linked(token, acting=True)
         if sandbox is not None:
+            not_full(sandbox)
             await sandbox.guard.reset()
-        return state_of(token)
+        return state_of(link)
 
     @app.post("/api/links/{token}/restart")
     async def link_restart(token: str) -> dict[str, Any]:
         """Drop the link's sandbox: its next call starts a fresh one, with a clean session."""
-        link_id, _ = linked(token)
-        sandboxes.drop(link_id)
-        return state_of(token)
+        link, _ = linked(token, acting=True)
+        sandboxes.drop(link.id)
+        return state_of(link)
 
     @app.post("/api/links/{token}/judge")
     async def link_judge(token: str, body: JudgeSwitch) -> dict[str, Any]:
         """Turn the Gemma judge on or off for the link's sandbox, from its next call. It
         starts off, since Google's free tier may use what the judge is sent. A link with no
         sandbox yet gets one now."""
-        link_id, _ = linked(token)
+        link, _ = linked(token, acting=True)
         if sandboxes.judge is None:
             why = judge_state()["why"]
             raise HTTPException(409, f"This demo service has no Gemma judge to turn on: {why}.")
-        sandbox = sandboxes.get(link_id)
+        if not sandboxes.room(link.id):
+            raise HTTPException(503, NO_ROOM, {"Retry-After": "300"})
+        sandbox = sandboxes.get(link.id)
+        not_full(sandbox)
         turned = "on" if body.on else "off"
         await sandbox.guard.set_judge_on(body.on, f"The link's visitor turned it {turned}.")
-        return state_of(token)
+        return state_of(link)
 
     @app.get("/api/lab/scenarios")
-    async def lab_scenarios() -> JSONResponse:
-        """What the lab can run: its scenarios, layers, answers and published rows."""
-        catalogue = _the_lab(app).catalogue()
-        headers = {"Cache-Control": f"public, max-age={CATALOGUE_MAX_AGE}"}
-        return JSONResponse(catalogue, headers=headers)
+    async def lab_scenarios(request: Request) -> Response:
+        """What the lab can run: its scenarios, layers, answers and published rows. It's the
+        service's longest answer and never changes, so it's made once, as it starts."""
+        _the_lab(app)
+        plain, packed = app.state.catalogue
+        headers = {
+            "Cache-Control": f"public, max-age={CATALOGUE_MAX_AGE}",
+            "Vary": "Accept-Encoding",
+        }
+        if "gzip" in request.headers.get("accept-encoding", ""):
+            headers["Content-Encoding"] = "gzip"
+            plain = packed
+        return Response(plain, media_type="application/json", headers=headers)
 
     @app.post("/api/lab/run")
     async def lab_run(body: RunRequest, request: Request) -> JSONResponse:
@@ -512,15 +611,17 @@ def create_app(
         current = _the_lab(app)
         _check_scenario(current, body.scenario)
         headers = allow_a_run(request)
-        return JSONResponse(await run_in_threadpool(current.run, body), headers=headers)
+        found = await workers.run(request.state.visitor, current.run, body)
+        return JSONResponse(found, headers=headers)
 
     @app.post("/api/lab/custom")
     async def lab_custom(body: CustomRequest, request: Request) -> JSONResponse:
         """One run of the visitor's own attack, under the layers and the user it names."""
         current = _the_lab(app)
         headers = allow_a_run(request)
-        if "judge" in body.layers and judge is not None and judge.availability().on:
-            verdict = gemma_limiter.take(client_address(request))
+        judged = "judge" in body.layers and judge is not None and judge.availability().on
+        if judged:
+            verdict = gemma_limiter.take(request.state.visitor)
             if not verdict.allowed:
                 headers["Retry-After"] = str(verdict.retry_after)
                 raise HTTPException(
@@ -530,9 +631,10 @@ def create_app(
                     headers,
                 )
         try:
-            result = await run_in_threadpool(current.run_custom, body)
+            lane = WAITING if judged else LONG
+            result = await workers.run(request.state.visitor, current.run_custom, body, lane=lane)
         except ScenarioError as exc:  # the form's checks catch nearly everything first
-            raise HTTPException(422, str(exc), headers) from None
+            raise HTTPException(422, shorten(str(exc), 300), headers) from None
         return JSONResponse(result, headers=headers)
 
     @app.post("/api/lab/agent", status_code=202)
@@ -544,13 +646,6 @@ def create_app(
         state = agent_state()
         if not state["on"]:
             raise HTTPException(409, f"Gemma can't be the agent right now: {state['why']}.")
-        if budget.exhausted():
-            raise HTTPException(
-                503,
-                "The demo has used today's traffic allowance, so it runs nothing more until "
-                "00:00 UTC. The recorded replays on the site still work.",
-                headers={"Retry-After": str(budget.seconds_left_today())},
-            )
         if agent_runs.full:
             raise HTTPException(
                 429,
@@ -558,7 +653,7 @@ def create_app(
                 "Try again in a minute.",
                 {"Retry-After": "60"},
             )
-        verdict = agent_limiter.take(client_address(request))
+        verdict = agent_limiter.take(request.state.visitor)
         if not verdict.allowed:
             raise HTTPException(
                 429,
@@ -628,10 +723,11 @@ def create_app(
     @app.get("/api/lab/agent/{run_id}/stream")
     async def agent_stream(run_id: str, request: Request) -> StreamingResponse:
         """A run's events as server-sent events, from the start, or after the last one the
-        browser saw if it's coming back (Last-Event-ID), until the run ends."""
+        browser saw if it's coming back (Last-Event-ID), until the run ends. A stream ends
+        on its own after a couple of minutes, and the browser comes back for the rest."""
         found = agent_run(run_id)
         last = request.headers.get("last-event-id", "").strip()
-        after = int(last) if last.isdigit() else -1
+        after = int(last) if re.fullmatch(r"[0-9]{1,9}", last) else -1
 
         async def events() -> Any:
             yield f"retry: {stream.RETRY_MS}\n\n".encode()
@@ -651,16 +747,9 @@ def create_app(
         return {"events": found.after(after)[:200], "done": found.done}
 
     def allow_a_run(request: Request) -> dict[str, str]:
-        """The day's budget and the visitor's limits, for one run: the headers that say how
-        many runs are left, or a 503 or a 429 that says when to try again."""
-        if budget.exhausted():
-            raise HTTPException(
-                503,
-                "The demo has used today's traffic allowance, so it runs nothing more until "
-                "00:00 UTC. The recorded replays on the site still work.",
-                headers={"Retry-After": str(budget.seconds_left_today())},
-            )
-        verdict = limiter.take(client_address(request))
+        """The visitor's limits, for one run: the headers that say how many runs are left, or
+        a 429 that says when to try again."""
+        verdict = limiter.take(request.state.visitor)
         headers = {
             "RateLimit-Limit": str(verdict.limit),
             "RateLimit-Remaining": str(verdict.remaining),
@@ -697,14 +786,7 @@ def create_app(
         """A few small events a moment apart, as server-sent events or newline-delimited
         JSON: the post-deploy smoke test reads them, to see whether a stream reaches it as
         the service sends it. It asks no model."""
-        if budget.exhausted():
-            raise HTTPException(
-                503,
-                "The demo has used today's traffic allowance, so it sends nothing more until "
-                "00:00 UTC.",
-                headers={"Retry-After": str(budget.seconds_left_today())},
-            )
-        verdict = stream_limiter.take(client_address(request))
+        verdict = stream_limiter.take(request.state.visitor)
         if not verdict.allowed:
             raise HTTPException(
                 429,
@@ -717,9 +799,21 @@ def create_app(
             headers=stream.HEADERS,
         )
 
-    # Each middleware added wraps the ones before it. So the access log times and logs
-    # every answer, the security headers go on every answer, CORS preflights included, and
-    # the budget counts the bytes after compression.
+    app.mount("/c", LinkGate(connector, links, call_limiter, sandboxes.room))
+    # Each middleware added wraps the ones before it, so the gate is the innermost: what it
+    # refuses still carries the headers, and is logged and counted (see the middleware).
+    closed = {}
+    if not settings.lab:
+        closed["/api/lab"] = (
+            "The Attack Lab is switched off on this demo service for now. The recorded "
+            "replays on the site still work."
+        )
+    if not settings.connector:
+        closed["/api/links"] = closed["/c"] = (
+            "The connector is switched off on this demo service for now. The recorded "
+            "replays on the site still work."
+        )
+    app.add_middleware(Gate, allow=allowances, closed=closed)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.allowed_origins),
@@ -727,13 +821,13 @@ def create_app(
         allow_headers=["Content-Type"],
         max_age=600,
     )
-    app.mount("/c", LinkGate(connector, links, call_limiter, budget))
     # Streams stay uncompressed: a proxy may hold back a compressed stream to pack it whole.
     unpacked = (*DEFAULT_EXCLUDED_CONTENT_TYPES, stream.NDJSON)
     app.add_middleware(GZipMiddleware, minimum_size=1000, exclude_content_types=unpacked)
-    app.add_middleware(CountBytes, budget=budget)
     app.add_middleware(SecurityHeaders)
     app.add_middleware(AccessLog)
+    who = partial(visitor, links=links, behind_cloudflare=settings.behind_cloudflare)
+    app.add_middleware(CountBytes, budget=allowances.budget, who=who)
     return app
 
 
@@ -759,8 +853,8 @@ def _hold(hold: Hold, now: float) -> dict[str, Any]:
     return {
         "code": hold.code,
         "tool": hold.tool,
-        "arguments": list(hold.arguments),
-        "reasons": list(hold.reasons),
+        "arguments": _brief(hold.arguments, HELD_CHARACTERS),
+        "reasons": _brief(hold.reasons, HELD_CHARACTERS),
         "expires": _iso(hold.expires),
         "minutes_left": hold.minutes_left(now),
     }
@@ -773,10 +867,43 @@ def _event(record: Record) -> dict[str, Any]:
         "at": _iso(record.at),
         "tool": record.tool,
         "outcome": record.outcome,
-        "reasons": list(record.reasons),
-        "arguments": list(record.arguments),
+        "reasons": _brief(record.reasons, EVENT_CHARACTERS),
+        "arguments": _brief(record.arguments, EVENT_CHARACTERS),
         "digest": record.digest[:12],
     }
+
+
+def _page(records: Sequence[Record], after: int) -> list[dict[str, Any]]:
+    """The records after the one numbered `after`, as many as one answer holds: always one,
+    so a page that asks again gets on."""
+    page: list[dict[str, Any]] = []
+    size = 0
+    for record in records[max(after + 1, 0) :]:  # they're numbered from 0, as they stand
+        event = _event(record)
+        size += sum(len(text) for text in (*event["arguments"], *event["reasons"]))
+        if page and (len(page) >= PAGE_EVENTS or size > PAGE_CHARACTERS):
+            break
+        page.append(event)
+    return page
+
+
+def _brief(texts: Sequence[str], each: int) -> list[str]:
+    """A record's texts as an answer carries them: at most MAX_LISTED, each cut at `each`
+    characters. The record itself keeps them whole."""
+    shown = [shorten(text, each) for text in texts[:MAX_LISTED]]
+    if len(texts) > MAX_LISTED:
+        shown.append(f"… and {len(texts) - MAX_LISTED} more")
+    return shown
+
+
+def _packed(answer: Mapping[str, Any]) -> tuple[bytes, bytes]:
+    """An answer as it's sent: its JSON, and the same gzipped."""
+    plain = json.dumps(answer, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return plain, gzip.compress(plain, mtime=0)
+
+
+def _off(state: str, why: str) -> dict[str, Any]:
+    return {"on": False, "state": state, "why": why}
 
 
 def _load_lab(folder: str) -> Lab | None:
@@ -804,123 +931,6 @@ def _the_lab(app: FastAPI) -> Lab:
     if current is None:
         raise HTTPException(503, "The Attack Lab isn't available here: there are no scenarios.")
     return current
-
-
-class SecurityHeaders:
-    """Adds the security headers, and `Cache-Control: no-store` unless an answer sets its
-    own caching."""
-
-    def __init__(self, app: ASGIApp) -> None:
-        self.app = app
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-
-        async def send_with_headers(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                headers = list(message.get("headers", []))
-                present = {name.lower() for name, _ in headers}
-                headers += [
-                    (name, value) for name, value in _SECURITY_HEADERS if name not in present
-                ]
-                if b"cache-control" not in present:
-                    headers.append((b"cache-control", b"no-store"))
-                message = {**message, "headers": headers}
-            await send(message)
-
-        await self.app(scope, receive, send_with_headers)
-
-
-class AccessLog:
-    """Logs one line per request, and adds the `Server-Timing` header."""
-
-    def __init__(self, app: ASGIApp, clock: Callable[[], float] = time.perf_counter) -> None:
-        self.app = app
-        self.clock = clock
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-        start = self.clock()
-        status = 500  # unless an answer starts: an error the app didn't handle
-
-        async def send_timed(message: Message) -> None:
-            nonlocal status
-            if message["type"] == "http.response.start":
-                status = message["status"]
-                took = (self.clock() - start) * 1000
-                timing = (b"server-timing", f"app;dur={took:.1f}".encode())
-                message = {**message, "headers": [*message.get("headers", []), timing]}
-            await send(message)
-
-        try:
-            await self.app(scope, receive, send_timed)
-        finally:
-            path = scope.get("path", "")
-            if not (path == HEALTH and status < 400):
-                took = (self.clock() - start) * 1000
-                log.info("%s %s %d %.1fms", scope.get("method", "?"), mask_path(path), status, took)
-
-
-def mask_path(path: str) -> str:
-    """A path as the access log writes it: a personal link's token cut to its first four
-    characters."""
-    return _SECRET_SEGMENT.sub(lambda match: f"{match.group(1)}{match.group(2)}…", path)
-
-
-def default_port(environ: Mapping[str, str] | None = None) -> int:
-    """The port in `PORT`, as Render sets it, or 8000 for a local run."""
-    env = os.environ if environ is None else environ
-    raw = env.get("PORT", "").strip()
-    if not raw:
-        return DEFAULT_PORT
-    if not raw.isdigit() or not 0 < int(raw) < 65536:
-        raise ValueError(f"PORT must be a port number, not {raw!r}")
-    return int(raw)
-
-
-# Everything goes to standard output, where Render keeps the service's log.
-LOG_CONFIG: dict[str, Any] = {
-    "version": 1,
-    "disable_existing_loggers": False,
-    "formatters": {"plain": {"format": "%(levelname)s %(name)s: %(message)s"}},
-    "handlers": {
-        "stdout": {
-            "class": "logging.StreamHandler",
-            "formatter": "plain",
-            "stream": "ext://sys.stdout",
-        }
-    },
-    "loggers": {
-        "uvicorn.error": {"handlers": ["stdout"], "level": "INFO", "propagate": False},
-        "trustlayer.api": {"handlers": ["stdout"], "level": "INFO", "propagate": False},
-        "trustlayer.judge": {"handlers": ["stdout"], "level": "INFO", "propagate": False},
-    },
-}
-
-
-def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT) -> None:
-    """Run the service with uvicorn until it's stopped.
-
-    Always one worker: the service keeps its state in memory, and a second process would
-    keep a state of its own. Left alone, uvicorn takes its worker count from
-    `WEB_CONCURRENCY`, which Render may set. Proxy headers are ignored, because the
-    address a client claims in X-Forwarded-For can be forged, and the log holds none.
-    """
-    uvicorn.run(
-        create_app(),
-        host=host,
-        port=port,
-        workers=1,
-        proxy_headers=False,
-        server_header=False,
-        access_log=False,
-        log_config=LOG_CONFIG,
-        timeout_graceful_shutdown=20,
-    )
 
 
 def _iso(timestamp: float) -> str:

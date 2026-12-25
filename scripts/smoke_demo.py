@@ -13,8 +13,10 @@ with `--started-after` (when the deploy was asked for) it also waits for an inst
 that started after that. Then it checks what every visitor relies on:
 
 1. /healthz names the service, its version and its commit, and isn't cached. It says
-   whether the Gemma judge is on, and if not, why, and the same of Gemma as the agent;
-2. every answer carries the security headers and the server's timing;
+   whether the Attack Lab, the connector, the Gemma judge and Gemma as the agent are on,
+   and if not, why, and how many requests the service has refused since it started. The
+   checks of a feature that's switched off are skipped, once its address has said so;
+2. every answer carries the security headers and the server's timing, errors included;
 3. the demo pages' origin may read the answers, and another site's scripts may not;
 4. search engines are turned away, and a trailing slash gets a 404, not a redirect;
 5. the Attack Lab lists its scenarios and seven layers, the Gemma judge last; blocks the
@@ -26,10 +28,11 @@ that started after that. Then it checks what every visitor relies on:
    smoke test never spends the judge's free quota. Asking for a run with Gemma as the
    agent while the agent is off gets a 409 that says why; while it's on, that's skipped
    too;
-7. runs come compressed and say how many more are allowed. Behind Cloudflare, a forged
-   CF-Connecting-IP header doesn't buy more runs: Cloudflare refuses the request (error
-   1000), or, if it ever let one through, would replace the header with the real address,
-   so the run would count against the real address's runs;
+7. runs come compressed and say how many more are allowed. A request that makes no sense
+   gets a 422 that doesn't repeat it, and one too long for the service gets a 413. Behind
+   Cloudflare, a forged CF-Connecting-IP header doesn't buy more runs: Cloudflare refuses
+   the request (error 1000), or, if it ever let one through, would replace the header with
+   the real address, so the run would count against the real address's runs;
 8. a personal link works: through it, a real MCP client sees the 13 test-range tools on
    both protocol versions, issue #7 holds the demo attack, reading .env is blocked, and an
    email after the issue asks first and runs once approved. A client on the older protocol,
@@ -99,6 +102,16 @@ STREAM_TICKS, STREAM_GAP = 4, 0.5  # the stream check's events, and the seconds 
 JUDGE_STATES = ("on", "quota", "refused", "switched_off", "no_key")
 NO_JUDGE = ("switched_off", "no_key")  # states in which the service has no judge at all
 LINK_CALLS = 10  # tool calls through a link, for the server's time per call
+TOO_LONG = 20_000  # characters in a request the service must refuse: it takes 16 KB
+SECURITY_HEADERS = {  # what every answer carries: each header, and a part of its value
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "x-frame-options": "DENY",
+    "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+    "cross-origin-resource-policy": "same-origin",
+    "strict-transport-security": "max-age=",
+    "server-timing": "app;dur=",
+}
 FIRST_EVENT_BUDGET_MS = 1_000.0  # docs/PLAN.md, section 8: a run's first event, server awake
 CONNECTOR_BUDGET_MS = 100.0  # the same table: the connector's server time per call, p95
 
@@ -324,6 +337,20 @@ def check(condition: bool, what: str, report: Report) -> None:
     report.ok(what)
 
 
+def missing_headers(answer: Answer) -> list[str]:
+    """The headers every answer should carry, that this one doesn't."""
+    return [
+        name for name, part in SECURITY_HEADERS.items() if part not in answer.headers.get(name, "")
+    ]
+
+
+def check_headers(what: str, answer: Answer, report: Report) -> None:
+    missing = missing_headers(answer)
+    if missing:
+        raise SmokeFailure(f"{what} lacks {', '.join(missing)}")
+    report.ok(f"{what} carries the security headers and the server's timing")
+
+
 def run_checks(
     base: str,
     commit: str | None,
@@ -367,17 +394,21 @@ def run_checks(
             f"{(agent or {}).get('why')}"
         )
     check(_judge_state_ok(agent), said, report)
+    for name, what in (("lab", "the Attack Lab"), ("connector", "the connector")):
+        found = health.get(name) or {}
+        said = "is on" if found.get("on") else f"is off, and why: {found.get('why')}"
+        check(_feature_state_ok(found), f"/healthz says {what} {said}", report)
+    refused = (health.get("load") or {}).get("refused")
+    check(
+        isinstance(refused, dict),
+        f"it has refused {sum(refused.values())} requests since it started"
+        if isinstance(refused, dict)
+        else "/healthz says how many requests the service has refused",
+        report,
+    )
 
     for path in ("/healthz", "/", "/no-such-page"):
-        headers = fetch(f"{base}{path}").headers
-        check(
-            headers.get("x-content-type-options") == "nosniff"
-            and headers.get("referrer-policy") == "no-referrer"
-            and "default-src 'none'" in headers.get("content-security-policy", "")
-            and headers.get("server-timing", "").startswith("app;dur="),
-            f"{path} carries the security headers and the server's timing",
-            report,
-        )
+        check_headers(path, fetch(f"{base}{path}"), report)
 
     allowed = fetch(f"{base}/healthz", headers={"Origin": origin})
     check(
@@ -415,6 +446,31 @@ def run_checks(
     slash = fetch(f"{base}/healthz/")
     check(slash.status == 404, "a trailing slash gets a 404, not a redirect", report)
     return health
+
+
+def _feature_state_ok(feature: Mapping[str, object]) -> bool:
+    """Whether /healthz's account of a feature holds together: on, or off with a reason."""
+    if not isinstance(feature.get("on"), bool):
+        return False
+    return feature["on"] == (feature.get("state") == "on") and (
+        bool(feature["on"]) or bool(feature.get("why"))
+    )
+
+
+def runs_here(
+    health: Mapping[str, object], name: str, what: str, address: str, report: Report
+) -> bool:
+    """Whether a feature is on. When it's off, its address must say so with a 503."""
+    feature = health.get(name)
+    if isinstance(feature, dict) and feature.get("on"):
+        return True
+    answer = fetch(address)
+    check(
+        answer.status == 503 and bool(answer.json().get("detail")),
+        f"skipped {what}, which is off here: its address says so with a 503",
+        report,
+    )
+    return False
 
 
 def _judge_state_ok(judge: object) -> bool:
@@ -477,6 +533,17 @@ def check_lab(
         "runs say how many more are allowed",
         report,
     )
+    nonsense = "nonsense" * 100
+    wrong = fetch(run_url, method="POST", body={"scenario": nonsense})
+    check(
+        wrong.status == 422 and nonsense not in wrong.body.decode("utf-8", "replace"),
+        "a request that makes no sense gets a 422 that doesn't repeat it",
+        report,
+    )
+    check_headers("that 422", wrong, report)
+    long = fetch(run_url, method="POST", body={"scenario": "x" * TOO_LONG})
+    check(long.status == 413, "a request too long for the service gets a 413", report)
+    check_headers("that 413", long, report)
 
     open_run = fetch(run_url, method="POST", body={"scenario": OPENING, "layers": []}).json()
     check(
@@ -918,13 +985,18 @@ def main(argv: list[str] | None = None) -> int:
         health = run_checks(base, args.commit, args.origin, report, args.started_after)
         judge = health.get("judge") if isinstance(health.get("judge"), dict) else {}
         agent = health.get("agent") if isinstance(health.get("agent"), dict) else {}
-        check_lab(base, report, judge, agent)
+        lab = runs_here(health, "lab", "the Attack Lab", f"{base}/api/lab/scenarios", report)
+        if lab:
+            check_lab(base, report, judge, agent)
         check_stream(base, report)
-        if args.published:
+        if not lab:
+            report.ok("skipped the published replays: they need the Attack Lab")
+        elif args.published:
             check_published(base, health, args.published, report)
         else:
             report.ok("skipped the published replays: no --published")
-        check_connector(base, report, judge)
+        if runs_here(health, "connector", "the connector", f"{base}/api/links/none", report):
+            check_connector(base, report, judge)
         report_live_budgets(report)
         times = [report.time("/healthz", fetch(f"{base}/healthz")).seconds * 1000 for _ in range(5)]
         if judge.get("on"):  # visitors may ask meanwhile, so this only reports

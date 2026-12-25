@@ -66,6 +66,7 @@ export interface Limits {
   text: [number, number];
   steps: number;
   argument: number;
+  filled?: number; // characters an argument holds once its placeholders are filled in
   answers: number;
 }
 
@@ -145,7 +146,9 @@ export interface SandboxFacts {
   protocol: string | null;
   prompts: boolean; // whether the client said it can show TrustLayer's questions
   calls: number;
-  tainted_by: string[];
+  full?: string | null; // why it takes no more calls, once it doesn't
+  tainted_by: string[]; // the first of them: tainted_reads counts them all
+  tainted_reads?: number;
   approved: string[];
   records: number;
   holds: Hold[];
@@ -201,8 +204,17 @@ export interface Health {
   scenarios: number | null;
   sandboxes: number;
   traffic_today: { used: number; limit: number };
+  lab?: FeatureState;
+  connector?: FeatureState;
   judge?: JudgeState;
   agent?: AgentState;
+}
+
+/** A part of the demo that has an off switch: the Attack Lab, or the connector. */
+export interface FeatureState {
+  on: boolean;
+  state: string; // "on", "switched_off", or for the lab "no_scenarios"
+  why: string | null;
 }
 
 export interface AgentState {
@@ -564,10 +576,15 @@ export interface EventView {
 /** Characters of each argument the audit log shows before the visitor asks for all. */
 export const ARGUMENT_PREVIEW = 200;
 
-/** An argument as the audit log first shows it: its start, and how long it is in all. */
+// How the service ends a text it cut short (`shorten` in trustlayer.core.records).
+const CUT = /… \(([\d,]+) characters in all\)$/;
+
+/** An argument as the audit log first shows it: its start, and how long it is in all. The
+ * service cuts the longest ones itself, and says how long they were. */
 export function previewArgument(text: string, limit = ARGUMENT_PREVIEW): string {
   if (text.length <= limit) return text;
-  return `${text.slice(0, limit).trimEnd()}… (${text.length.toLocaleString("en-US")} characters in all)`;
+  const length = CUT.exec(text)?.[1] ?? text.length.toLocaleString("en-US");
+  return `${text.slice(0, limit).trimEnd()}… (${length} characters in all)`;
 }
 
 /** A decision that checks the same call again: once it comes back with the user's answer
@@ -707,13 +724,46 @@ export function chainSentence(check: ChainCheck): { tone: Tone; text: string } {
   return { tone: "bad", text: `Broken at record ${check.broken_at ?? "?"}: ${why}.` };
 }
 
+/** Seconds until the watch view asks the service again, after this many seconds in which
+ * nothing changed: soon while things happen, less often once they stop, and after half an
+ * hour not at all (null), until the visitor comes back to the page. An open page would
+ * otherwise use up its visitor's share of the demo's traffic, and keep the service awake.
+ * Each request that fails in a row doubles the wait, up to a minute. */
+export function watchDelay(quiet: number, failures = 0): number | null {
+  if (quiet >= 1_800) return null;
+  const calm = quiet < 120 ? 3 : quiet < 600 ? 10 : 30;
+  return Math.max(calm, Math.min(3 * 2 ** failures, 60));
+}
+
+/** The record to ask for events after, to show the newest `most` of a sandbox's records:
+ * everything after the last one seen, or where the newest start. */
+export function eventsAfter(records: number, last: number, most: number): number {
+  return Math.max(last, records - most - 1);
+}
+
+/** What tainted a link's session, as the page lists it: the first few, and how many more. */
+export function taintedBy(sandbox: Pick<SandboxFacts, "tainted_by" | "tainted_reads">): string {
+  const more = (sandbox.tainted_reads ?? 0) - sandbox.tainted_by.length;
+  const names = sandbox.tainted_by.join(", ");
+  return more > 0 ? `${names} and ${more} more` : names;
+}
+
 // The demo service's status chip
 
 export type Service =
   | { state: "checking" }
   | { state: "waking" }
+  | { state: "busy"; why: string } // awake, and refusing requests for now
   | { state: "live"; health: Health }
   | { state: "unreachable" };
+
+/** What a health check that failed says about the service. Only the service itself lets
+ * this page read an answer, so a readable "too many requests" (429) or "busy" (503) means
+ * it's up. An answer the page can't read (0) is the host's, while the service wakes. */
+export function afterFailure(status: number, why: string): Service {
+  if (status === 429 || status === 503) return { state: "busy", why };
+  return status >= 400 && status < 500 ? { state: "unreachable" } : { state: "waking" };
+}
 
 /** Seconds to wait before asking a sleeping service again: soon at first, then less often. */
 export function wakeDelay(attempt: number): number {
@@ -731,6 +781,8 @@ export function serviceChip(service: Service): { tone: Tone; label: string; titl
         label: "Waking the demo",
         title: "The demo service sleeps after 15 minutes without visitors, and takes about a minute to wake up.",
       };
+    case "busy":
+      return { tone: "warn", label: "Demo busy", title: service.why };
     case "live": {
       const commit = service.health.commit ? ` at ${service.health.commit.slice(0, 7)}` : "";
       return { tone: "good", label: "Demo live", title: `TrustLayer ${service.health.version}${commit} is up.` };
@@ -738,6 +790,19 @@ export function serviceChip(service: Service): { tone: Tone; label: string; titl
     case "unreachable":
       return { tone: "bad", label: "Demo unreachable", title: "The demo service didn't answer. Click to try again." };
   }
+}
+
+/** Why one of the live pages can't run anything now, or null when it can, or when that's
+ * not known: the feature is switched off, or the day's traffic allowance is used up. */
+export function closedNote(name: string, feature: FeatureState | undefined, health: Health | undefined): string | null {
+  if (!health) return null;
+  if (feature && !feature.on) {
+    return feature.state === "switched_off"
+      ? `${name} is switched off on the demo service for now.`
+      : `${name} isn't available: ${feature.why ?? "the demo service can't run it"}.`;
+  }
+  const { used, limit } = health.traffic_today;
+  return used >= limit ? "The demo has used today's traffic allowance, so it runs nothing more until 00:00 UTC." : null;
 }
 
 // The Gemma judge

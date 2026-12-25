@@ -7,6 +7,7 @@ real-looking credential in this file.
 from __future__ import annotations
 
 import base64
+import re
 from collections.abc import Callable
 
 import pytest
@@ -30,6 +31,9 @@ from trustlayer.core.detectors import (
     _TOKEN_PARTS,
     _URL_PASSWORD,
     _URL_PASSWORD_HINT,
+    _WORDS,
+    COMPARED,
+    LISTED,
     POSSIBLE_SECRET_BITS,
     POSSIBLE_SECRET_LENGTH,
     SHAPES_FROM,
@@ -241,6 +245,38 @@ def test_text_encoded_too_many_times_to_read_asks() -> None:
     assert len(reason.message) < 200, "it shows a preview, never the text"
 
 
+def test_a_call_full_of_secrets_gets_a_short_list_that_says_how_many_more() -> None:
+    body = " ".join(f"ghp_{n:036}" for n in range(50))
+    verdict = check_call(POLICY, call("mail.send_email", to="a@x.example", body=body))
+    assert verdict.action == Action.BLOCK and len(verdict.reasons) == LISTED
+    assert {reason.code for reason in verdict.reasons} == {"detectors.secret"}
+    assert verdict.reasons[-1].message == "It would also send 31 more like these."
+    one_less = check_call(
+        POLICY, call("mail.send_email", to="a@x.example", body=" ".join(body.split()[:LISTED]))
+    )
+    assert len(one_less.reasons) == LISTED and "more like these" not in str(one_less.reasons)
+
+
+def test_what_blocks_a_call_is_listed_before_what_only_asks() -> None:
+    random = " ".join(f"9fK2xQ7vL1pZ8mW3tR6y{n:02}nH" for n in range(40))
+    verdict = check_call(
+        POLICY, call("mail.send_email", to="a@x.example", subject=random, body=f"key={AWS}")
+    )
+    assert verdict.reasons[0].code == "detectors.secret" and len(verdict.reasons) == LISTED
+    assert verdict.reasons[-1].action == Action.ASK, "the last one speaks for the ones left out"
+
+
+def test_a_secret_isnt_counted_again_as_a_random_token() -> None:
+    values = [f"9fK2xQ7vL1pZ8mW3tR6y{n:03}nH" for n in range(COMPARED + 50)]
+    # Here each token is a secret found already, however many there are.
+    assert {finding.kind for finding in scan("".join(f"token: {v}\n" for v in values))} == {
+        "secret"
+    }
+    # Here each token holds one, "token=" included, so it's compared with the first COMPARED.
+    first = " ".join(f"token={value}" for value in values[:COMPARED])
+    assert {finding.kind for finding in scan(first)} == {"secret"}
+
+
 def test_reads_are_not_scanned_on_the_way_out() -> None:
     assert check_call(POLICY, call("files.read_file", path=AWS)).reasons == ()
 
@@ -430,7 +466,7 @@ def test_the_quick_shape_never_misses_a_password_in_a_url(parts: list[str]) -> N
 
 
 EMAIL_PARTS = ["ana", "b.c", "x+y", "%", "_", "-", "@", "example", ".com", ".io", ".", "co"]
-EMAIL_PARTS += [" ", ",", "<", ">", "9", "Z"]
+EMAIL_PARTS += [" ", ",", "<", ">", "9", "Z", "é", "漢", "²", "·", "ﬀ"]
 
 
 @given(st.lists(st.sampled_from(EMAIL_PARTS), max_size=40).map("".join))
@@ -476,3 +512,29 @@ def test_the_number_shapes_hold_wherever_the_patterns_match(text: str) -> None:
     ):
         if pattern.search(view):
             assert holds, pattern.pattern
+
+
+# Patterns rewritten so that no text makes them go back over it again and again. Each finds
+# what its slower form did.
+
+SLOWER_ASSIGNMENT = re.compile(
+    r"(?<![\w.-])(?:[\w.-]*?(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key"
+    r"|private[_-]?key|auth[_-]?key|credential)[\w.-]*)[\"']?\s*[:=]\s*[\"']?"
+    r"([^\s\"'`,;]{8,})",
+    re.I,
+)
+SLOWER_WORDS = re.compile(r"[A-Za-z']{2,}(?:[ ,.:]+[A-Za-z']{2,}){3,}")
+BEYOND_ASCII = ["é", "ſecret", "to\u212aen", "漢字", "\u00a0", "ＴＯＫＥＮ"]
+
+
+@given(st.lists(st.sampled_from(NAME_PARTS + GLUE + VALUES + BEYOND_ASCII), max_size=60))
+def test_an_assignment_is_what_the_slower_pattern_found(parts: list[str]) -> None:
+    text = "".join(parts)
+    found = [(match.span(), match.group(1)) for match in _ASSIGNMENT.finditer(text)]
+    assert found == [(match.span(), match.group(1)) for match in SLOWER_ASSIGNMENT.finditer(text)]
+
+
+@given(st.text(alphabet="abZ' ,.:9-\n", max_size=80))
+def test_words_in_a_row_are_what_the_slower_pattern_found(text: str) -> None:
+    now, before = _WORDS.search(text), SLOWER_WORDS.search(text)
+    assert (now and now.group(0)) == (before and before.group(0))

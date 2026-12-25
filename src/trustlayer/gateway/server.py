@@ -120,7 +120,7 @@ class GuardMiddleware(Middleware):
             definitions.append(definition)
             live[definition.name] = tool
         listing = await self.guard.check_tools(definitions)
-        return [_as_approved(live[shown.name], shown) for shown in listing.tools]
+        return [as_approved(live[shown.name], shown) for shown in listing.tools]
 
     async def on_call_tool(self, context: MiddlewareContext, call_next: Any) -> ToolResult:
         parts = self.guard.split(context.message.name)
@@ -451,7 +451,7 @@ def _ask_client(prompt: str, key: str) -> mt.InputRequiredResult:
     )
 
 
-def _as_approved(tool: Tool, approved: ToolDefinition) -> Tool:
+def as_approved(tool: Tool, approved: ToolDefinition) -> Tool:
     """The tool as the agent gets to see it: the approved description and input schema,
     and none of the extras a server can change without changing the pinned definition."""
     return tool.model_copy(

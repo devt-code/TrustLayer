@@ -23,7 +23,7 @@ from trustlayer.core import (
     record_answer,
     reset_taint,
 )
-from trustlayer.core.taint import EARLIER, MAX_CONFIDENTIAL, describe
+from trustlayer.core.taint import EARLIER, MAX_CONFIDENTIAL, MAX_PRIVATE_TEXTS, describe
 
 POLICY = policy_from_dict(
     {
@@ -582,6 +582,17 @@ def test_writing_to_a_confidential_file_reads_nothing() -> None:
     assert agent.session.confidential == ()
     agent.call("files.read_file", result="1. Welcome", path="board/agenda.md")
     assert agent.session.confidential == ("files.read_file(path=board/agenda.md)",)
+
+
+def test_reading_one_file_over_and_over_pushes_no_other_out() -> None:
+    agent = Agent()
+    agent.call("files.read_file", result=NOTES, path="notes/plan.md")
+    agent.call("files.read_file", result=OTHER, path="notes/release.md")
+    for _ in range(MAX_PRIVATE_TEXTS + 5):
+        agent.call("files.read_file", result=OTHER, path="notes/release.md")
+    assert len(agent.session.private_texts) == 2, "the same text is kept once"
+    copied = agent.call("mail.send_email", to="sam@acme.example", body=f"Fwd: {NOTES}")
+    assert copied.action == Action.ASK and "taint.private_copy" in codes(copied)
 
 
 def test_a_confidential_read_isnt_forgotten_in_a_long_session() -> None:

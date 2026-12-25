@@ -20,7 +20,9 @@ A held call works like this. The agent tells the user to run
 
 The command shows the held call, arguments masked, and asks. Once approved, the same call
 from the same session runs once, if it comes back before the hold expires. A declined hold
-answers that call with a no. Codes leave out letters and digits that look alike.
+answers that call with a no. Codes leave out letters and digits that look alike. A session
+holds at most MAX_WAITING calls at once: past that, nobody could tell which one to approve,
+so the next is declined until some are answered or expire.
 
 The file is SQLite in WAL mode, `state.db` next to the audit log, so every gateway process
 and every `trustlayer` command can share it. Unlike the audit log, these rows change; the
@@ -50,6 +52,7 @@ KEEP_DAYS = 1  # held calls, ended sessions and resets older than this are delet
 TOOLS_KEEP_DAYS = 30  # tools no session has listed for this long are forgotten
 TOUCH_SECONDS = 5.0  # how often a session's "last seen" time is written, at most
 CODE_LENGTH = 6
+MAX_WAITING = 20  # held calls one session can have waiting for an answer
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0, O, 1 or I
 
 _CREATE = """
@@ -203,8 +206,11 @@ class StateStore:
         reasons: Sequence[str],
         minutes: int = HOLD_MINUTES,
     ) -> Hold:
-        """Hold a call for approval under a fresh code."""
+        """Hold a call for approval under a fresh code. Raises StateError when the session has
+        MAX_WAITING calls waiting already."""
         now = self._clock()
+        if len(self.waiting(session_id)) >= MAX_WAITING:
+            raise StateError(f"{MAX_WAITING} calls are waiting for an answer already")
         for _ in range(20):
             code = "".join(secrets.choice(ALPHABET) for _ in range(CODE_LENGTH))
             hold = Hold(
@@ -252,14 +258,19 @@ class StateStore:
         ).fetchone()
         return None if row is None else _hold(row)
 
-    def waiting(self) -> list[Hold]:
-        """Held calls still waiting for an answer, oldest first."""
+    def waiting(self, session_id: str | None = None) -> list[Hold]:
+        """Held calls still waiting for an answer, oldest first: one session's, or all."""
         rows = self._db.execute(
             f"SELECT {_COLUMNS} FROM holds WHERE status = 'waiting' AND expires > ? "
-            "ORDER BY created",
-            (self._clock(),),
+            "AND (session_id = ? OR ? IS NULL) ORDER BY created",
+            (self._clock(), session_id, session_id),
         ).fetchall()
         return [_hold(row) for row in rows]
+
+    def forget(self, session_id: str) -> None:
+        """Delete every call the session holds, answered or not: the session is over."""
+        with self._db:
+            self._db.execute("DELETE FROM holds WHERE session_id = ?", (session_id,))
 
     def answer(self, code: str, *, approved: bool, remember: bool = False) -> Hold:
         """Record the user's answer to a held call. Raises StateError."""

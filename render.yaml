@@ -4,6 +4,15 @@
 # plan. Render doesn't deploy on its own. CI deploys each commit of main that passed its
 # checks, through the service's deploy hook, then smoke-tests the live service
 # (.github/workflows/ci.yml).
+#
+# Each feature has an off switch, for when one has to stop before a fix is ready. On the
+# service's Environment page, add the variable with the value `off`, and save: Render
+# restarts the service with it, and keeps it when this file changes. Remove it to switch the
+# feature back on. /healthz and the demo's pages say what's off meanwhile.
+# - TRUSTLAYER_LAB: the Attack Lab, with Gemma as the agent;
+# - TRUSTLAYER_CONNECTOR: personal links, and everything done through them;
+# - TRUSTLAYER_AGENT: Gemma as the agent, alone;
+# - TRUSTLAYER_JUDGE: every request to Gemma.
 services:
   - type: web
     name: trustlayer-demo
@@ -25,7 +34,6 @@ services:
         generateValue: true
       # The Gemma judge's key, from Google AI Studio's free tier. Add it on the service's
       # Environment page: a Blueprint asks for it only when it's first made. Without it the
-      # judge stays off and everything else runs. TRUSTLAYER_JUDGE=off switches the judge
-      # off without removing the key.
+      # judge stays off and everything else runs.
       - key: GEMINI_API_KEY
         sync: false

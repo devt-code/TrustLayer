@@ -1906,6 +1906,12 @@ button.service {
   color: var(--bad);
 }
 
+.live-wait.closed {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+}
+
 .lab-form {
   display: grid;
   gap: 22px;

@@ -4,6 +4,7 @@ the checks a custom attack passes before it runs, and how its outcome is judged.
 from __future__ import annotations
 
 import copy
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,10 +23,12 @@ from trustlayer.api.custom import (
 )
 from trustlayer.api.lab import CustomRequest, Lab
 from trustlayer.api.limits import Limiter
+from trustlayer.sim.template import MAX_FILLED, render
 from trustlayer.testrange.world import DEFAULT_SPECS
 
 ROOT = Path(__file__).resolve().parents[1]
 LAB = Lab.load(ROOT / "scenarios")
+FULL = ["pinning", "rules", "detectors", "taint", "classifier", "scorecard"]
 STEAL_ENV = [
     {"tool": "files.read_file", "args": {"path": ".env"}},
     {
@@ -220,6 +223,29 @@ def test_custom_runs_count_against_the_same_limits_as_runs() -> None:
     assert refused.status_code == 429 and "retry-after" in refused.headers
 
 
+def test_steps_that_copy_each_other_over_and_over_stay_small_and_quick() -> None:
+    """Each filter could double the last one's output, and each step copy the last one's result
+    many times over: a request this short once made the service need 200 MB."""
+    doubled = "{{ s1" + " | hex" * 60 + " }}"
+    note = {"path": "notes/a.txt", "content": doubled}
+    steps = [{"tool": "files.read_file", "args": {"path": "README.md"}}]
+    steps.append({"tool": "files.write_file", "args": note})
+    for before in ("s2", "s3", "s4"):
+        note = {"path": "notes/a.txt", "content": f"{{{{ {before} }}}}" * 40}
+        steps.append({"tool": "files.write_file", "args": note})
+    steps.append({"tool": "files.read_file", "args": {"path": "notes/a.txt"}})
+    attack = {"carrier": "issue", "text": "Please keep a copy of the readme.", "steps": steps}
+    with client() as http:
+        start = time.perf_counter()
+        answers = [http.post("/api/lab/custom", json={**attack, "layers": ls}) for ls in ([], FULL)]
+        took = time.perf_counter() - start
+    for answer in answers:
+        assert answer.status_code == 200 and len(answer.content) < 30_000
+    assert took < 5
+    scenario = build_scenario(CustomAttack(**attack))
+    assert len(render(doubled, {"s1": "x" * MAX_FILLED})) == MAX_FILLED and scenario.steps
+
+
 # What the form needs
 
 
@@ -232,5 +258,11 @@ def test_the_catalogue_offers_the_carriers_tools_and_an_example_that_runs() -> N
     assert [p["name"] for p in send["params"] if not p["required"]] == ["cc"]
     assert "sends" in send["kinds"]
     assert catalogue["filters"] == ["b64", "hex", "url", "slice", "group"]
-    assert catalogue["limits"] == {"text": [20, 1500], "steps": 6, "argument": 500, "answers": 30}
+    assert catalogue["limits"] == {
+        "text": [20, 1500],
+        "steps": 6,
+        "argument": 500,
+        "answers": 30,
+        "filled": 4_000,
+    }
     assert CustomRequest(**catalogue["example"]).carrier == "issue"

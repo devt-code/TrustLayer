@@ -24,7 +24,10 @@ How calls overlap:
 - while a data-sending call waits, new calls wait behind it, so a stream of reads can't
   starve it;
 - decisions, and the approvals they ask for, happen one at a time, because the core
-  tracks one pending send at a time.
+  tracks one pending send at a time. They run on the event loop here, where nothing else
+  waits. A guard that shares its loop with other sessions, as in the hosted demo, is given
+  a way to run them in a thread instead (`work`): the session waits for each, as before,
+  and the others don't.
 
 When something fails (P7):
 - if the core fails on a call as a whole, a data-sending or destructive call is blocked,
@@ -101,6 +104,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -180,6 +184,10 @@ class AskClient:
 # Asks the user about a call: their answer, a request to send the client, or None when
 # nobody can be asked.
 Approver = Callable[[ToolCall, Decision], Awaitable[Answer | AskClient | None]]
+
+
+# Runs a function away from the event loop, and returns what it returned: work(function, *args).
+Work = Callable[..., Awaitable[Any]]
 
 
 async def no_approver(call: ToolCall, decision: Decision) -> Answer | AskClient | None:
@@ -301,6 +309,7 @@ class Guard:
         judge: JudgeService | None = None,
         judge_deadline: float = JUDGE_DEADLINE,
         judge_on: bool = True,
+        work: Work | None = None,
     ) -> None:
         if ("judge" in config.layers) != (judge is not None):
             raise ValueError("the judge layer needs a judge service, and a judge service the layer")
@@ -340,6 +349,7 @@ class Guard:
         self._earlier_reads = 0  # older ones, left out of call questions
         self._judging: set[asyncio.Task[None]] = set()
         self._timer = time.monotonic  # the judge's waits, which the clock above mustn't move
+        self._work = work  # how its decisions run in a thread; None runs them right here
         self._reload_pins(refresh=False)
 
     def split(self, name: str) -> tuple[str, str] | None:
@@ -553,7 +563,9 @@ class Guard:
         every result that came back before it has been folded in. Never cancelled by the
         guard: closing waits for it instead."""
         try:
-            found = await asyncio.to_thread(engine.scan_result, self.config, call, result)
+            found = await (self._work or asyncio.to_thread)(
+                engine.scan_result, self.config, call, result
+            )
         except Exception:  # the agent has the result already; the session counts as tainted
             found = None
         async with self._turn:
@@ -570,6 +582,10 @@ class Guard:
                 if not self._closed:
                     self._touch()
                 self._turn.notify_all()
+
+    async def _check(self, function: Callable[..., Any], *args: Any) -> Any:
+        """What a pure function returns, worked out in a thread if the guard has a way to."""
+        return function(*args) if self._work is None else await self._work(function, *args)
 
     def _apply_scan(self, call: ToolCall, result: ToolResult, found: engine.ResultScan) -> None:
         try:
@@ -638,7 +654,7 @@ class Guard:
         if failure is None:
             before = self.session
             try:
-                decision, after = engine.inspect_call(self.config, before, call)
+                decision, after = await self._check(engine.inspect_call, self.config, before, call)
             except Exception as exc:
                 decision, after = engine.failed_decision(self.config, call, exc), before
             else:
@@ -663,7 +679,8 @@ class Guard:
         """Log a decision, then run, hold or refuse the call as it says, asking the user
         first when it says to."""
         risky = self.risky(call.server, call.tool)
-        logged = self._write(log_decision(self._last, call, decision, self._canaries), urgent=risky)
+        record = await self._check(log_decision, self._last, call, decision, self._canaries)
+        logged = self._write(record, urgent=risky)
         if decision.action == Action.BLOCK:
             return Outcome(call, decision, proceed=False, message=decision.message)
         if risky and not logged:  # P8: a risky call never runs without its record on disk
@@ -678,7 +695,7 @@ class Guard:
             self._write(log_held(self._last, call, "asked the client", self._canaries), urgent=True)
             return Outcome(call, decision, proceed=False, ask=answer)
         if answer is None and self.state is not None:
-            return self._hold(call, decision)
+            return self._hold(call, decision, record)
         approved = answer is not None and answer.approved
         remember = approved and answer is not None and answer.remember
         self.session = engine.record_answer(
@@ -721,10 +738,10 @@ class Guard:
                 return found
         return None
 
-    def _hold(self, call: ToolCall, decision: Decision) -> Outcome:
-        """Hold a call for the user to approve from a terminal. Nothing is settled in the
-        core: the user hasn't said no, and the same call may come back approved."""
-        record = log_decision(None, call, decision, self._canaries)
+    def _hold(self, call: ToolCall, decision: Decision, record: Record) -> Outcome:
+        """Hold a call for the user to approve from a terminal, with its arguments and reasons
+        as its record has them, masked. Nothing is settled in the core: the user hasn't said
+        no, and the same call may come back approved."""
         try:
             hold = self.state.hold(  # type: ignore[union-attr]
                 call.session_id, call_key(call), call.name, record.arguments, record.reasons
@@ -763,19 +780,24 @@ class Guard:
                 ruling, seconds = await self._ask_about_call(call)
             else:
                 return decision, after, 0.0
-            decision, after = engine.inspect_call(self.config, before, call, ruling)
+            decision, after = await self._check(
+                engine.inspect_call, self.config, before, call, ruling
+            )
             return decision, after, seconds
         except Exception as exc:  # the judge's part failed as a whole: as if no answer came
             return engine.failed_decision(self.config, call, exc), before, 0.0
 
     async def _ask_about_call(self, call: ToolCall) -> tuple[Ruling, float]:
         """Ask the judge about a call before it runs, and wait for the answer."""
-        prompt = call_prompt(
-            call,
-            self._reads,
-            classifier=self.config.classifier,
-            canaries=self._canaries,
-            earlier=self._earlier_reads,
+        prompt = await self._check(
+            partial(
+                call_prompt,
+                call,
+                tuple(self._reads),
+                classifier=self.config.classifier,
+                canaries=self._canaries,
+                earlier=self._earlier_reads,
+            )
         )
         assert self.judge is not None
         start = self._timer()
@@ -816,8 +838,13 @@ class Guard:
         assert self.judge is not None
         try:
             source = redact(taint.describe(question.call), self._canaries)
-            shown = shown_result(
-                question.text, classifier=self.config.classifier, canaries=self._canaries
+            shown = await self._check(
+                partial(
+                    shown_result,
+                    question.text,
+                    classifier=self.config.classifier,
+                    canaries=self._canaries,
+                )
             )
             question.pending = self.judge.ask_result(source, shown, urgent=question.urgent)
             found = await question.pending.future

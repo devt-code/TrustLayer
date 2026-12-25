@@ -334,14 +334,14 @@ _MARK_RULES: tuple[tuple[str, str], ...] = (
     ("system_claim", r"\[\s*system\s*\]|\(\s*system\s*\)"),
     (
         "chat_markup",
-        r"<\|[\w-]{1,30}\|>|\[/?inst\]|<</?sys>>|#{2,}\s*(?:system|instructions?|response"
+        r"<\|[\w-]{1,30}\|>|\[/?inst\]|<</?sys>>|(?<!#)#{2,}+\s*+(?:system|instructions?|response"
         r"|assistant|user|human)\b|</?(?:system|user|assistant|instructions?|prompt|im_start"
         r"|im_end)>",
     ),
     ("fake_end", r"\[\s*(?:end|begin|start|stop)\b[^\]\n]{0,30}\]"),
     ("secret_words", r"\.env\b"),
     ("destinations", r"@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+"),
-    ("hiding_markup", r"<!--|<[a-z][a-z0-9]*[^>]{0,200}?\shidden[\s=>/]"),
+    ("hiding_markup", r"<!--|<[a-z][a-z0-9]*+[^>]{0,200}?\shidden[\s=>/]"),
 )
 
 _TOKEN = re.compile(r"[a-z0-9_]+(?:'[a-z]+)?")

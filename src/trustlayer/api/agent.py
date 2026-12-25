@@ -6,7 +6,9 @@ follows its events, as server-sent events (`GET /api/lab/agent/<id>/stream`), or
 stream can't get through, by asking for the ones after the last it has
 (`GET /api/lab/agent/<id>?after=<n>`). Both read the same list, kept in memory until
 KEEP_SECONDS after the run ends. A stream that drops comes back where it left off: every
-event has a number, and the browser sends the last one it saw.
+event has a number, and the browser sends the last one it saw. So a stream also ends on
+its own after STREAM_SECONDS, and the browser opens the next: none stays open for longer
+than that, whatever its page does.
 
 The events, in order:
 - start: the scenario, the configuration and the model;
@@ -34,6 +36,7 @@ KEEP_SECONDS = 600.0  # a finished run stays this long, for a page that comes ba
 MAX_KEPT = 50  # runs kept at once; the oldest finished one goes first
 MAX_RUNNING = 2  # runs going at once
 KEEPALIVE_SECONDS = 15.0  # a stream that's quiet this long says it's still there
+STREAM_SECONDS = 120.0  # the longest one stream stays open
 END_EVENTS = frozenset({"done", "failed"})
 
 Emit = Callable[[dict[str, Any]], None]
@@ -64,12 +67,13 @@ class AgentRun:
         return self.events[max(seq + 1, 0) :]
 
     async def follow(
-        self, after: int, keepalive: float = KEEPALIVE_SECONDS
+        self, after: int, keepalive: float = KEEPALIVE_SECONDS, longest: float = STREAM_SECONDS
     ) -> AsyncIterator[dict[str, Any] | None]:
-        """The events after `after`, as they come, until the run ends; None whenever it has
-        been quiet for `keepalive` seconds."""
+        """The events after `after`, as they come, until the run ends or `longest` seconds
+        have passed; None whenever it has been quiet for `keepalive` seconds."""
         seen = after
-        while True:
+        until = time.monotonic() + longest
+        while time.monotonic() < until:
             self.changed.clear()
             new = self.after(seen)
             for event in new:

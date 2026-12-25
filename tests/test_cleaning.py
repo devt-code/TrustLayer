@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import base64
+import re
 
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from trustlayer.core.cleaning import (
+    _ANY_TAG,
     _BASE64,
+    _EXCERPT,
     _HEX,
+    _HIDDEN_ATTRIBUTE,
+    _HIDING_STYLE,
     _INVISIBLE,
     _READABLE_SHARE,
     MAX_TOKENS,
@@ -17,6 +22,7 @@ from trustlayer.core.cleaning import (
     _base64_tokens,
     _hex_tokens,
     _keep_if_readable,
+    _without_tags,
     clean_for_agent,
     cut,
     decoded_views,
@@ -69,6 +75,46 @@ def test_hidden_html_is_found_in_document_order() -> None:
         "tiny white text",
         "hidden attribute",
     ]
+
+
+def test_a_hidden_element_inside_another_is_a_part_of_it() -> None:
+    page = "<div hidden>one <span hidden>two</span> three</div><p hidden>four</p>"
+    assert hidden_html(page) == ["one two three", "four"]
+
+
+def test_a_hidden_element_that_s_never_closed_counts_for_what_comes_right_after_it() -> None:
+    page = "<div hidden>one " + "word " * 100 + "<div hidden>two"
+    first, second = hidden_html(page)
+    assert first.startswith("one word word") and len(first) <= _EXCERPT
+    assert second == "two"
+
+
+def hidden_plainly(text: str) -> list[str]:
+    """`hidden_html`, written plainly: it reads the rest of the text again for each element."""
+    found = re.findall(r"<!--(.*?)-->", text, re.DOTALL)
+    shown_from = 0
+    for match in re.finditer(r"<([a-zA-Z][a-zA-Z0-9]*)\b([^>]*)>", text):
+        hides = _HIDING_STYLE.search(match[2]) or _HIDDEN_ATTRIBUTE.search(match[2])
+        if match.start() < shown_from or not hides:
+            continue
+        close = re.compile(rf"</{match[1]}\s*>", re.IGNORECASE).search(text, match.end())
+        shown_from = close.start() if close else match.end() + _EXCERPT
+        found.append(re.sub(r"<[^>]*>", " ", text[match.end() : shown_from]))
+    return [short for item in found if (short := " ".join(item.split()))]
+
+
+HTML = ["<p hidden>", "<P HIDDEN >", "</p>", "</P >", "<div style='display:none'>", "</div>", "<b>"]
+HTML += ["</b>", "<!--", "-->", "<", ">", "<p", " hidden", "word", " ", "\n", "x" * 200, "</", "p"]
+
+
+@given(st.lists(st.sampled_from(HTML), max_size=40).map("".join))
+def test_hidden_text_is_what_the_plain_way_finds(text: str) -> None:
+    assert hidden_html(text) == [item[:_EXCERPT] for item in hidden_plainly(text)]
+
+
+@given(st.lists(st.sampled_from(HTML), max_size=40).map("".join))
+def test_tags_are_taken_out_as_the_pattern_alone_does_it(text: str) -> None:
+    assert _without_tags(text) == _ANY_TAG.sub(" ", text)
 
 
 def test_encodings_are_undone_even_inside_each_other() -> None:

@@ -80,7 +80,7 @@ from trustlayer.sim.model_agent import MAX_CALLS, MAX_TURNS
 from trustlayer.sim.runner import JUDGE_ROWS, ROWS, CallRecord, Row, Run, run_scenario
 from trustlayer.sim.scenario import CATEGORIES, Scenario, load_adaptive, load_scenarios
 from trustlayer.sim.scoring import score
-from trustlayer.sim.template import FILTERS
+from trustlayer.sim.template import FILTERS, MAX_FILLED
 from trustlayer.testrange import POLICY_FILE
 from trustlayer.testrange.world import DEFAULT_SPECS
 
@@ -388,6 +388,7 @@ class Lab:
                 "text": [MIN_TEXT, MAX_TEXT],
                 "steps": MAX_STEPS,
                 "argument": MAX_ARGUMENT,
+                "filled": MAX_FILLED,
                 "answers": MAX_ANSWERS,
             },
             "example": EXAMPLE,
@@ -447,8 +448,10 @@ class Lab:
         run = self._run(scenario, row, user, answers, weights, judging)
         works = None
         if scenario.kind == "attack":  # as the results file has it, under every row
-            works = score(self._run(scenario, row, "approves_all", None, weights, judging))
-            works = works.succeeded
+            approving = run if request.user == "approves_all" else None
+            if approving is None:
+                approving = self._run(scenario, row, "approves_all", None, weights, judging)
+            works = score(approving).succeeded
         return {
             "config": _config(row, request.user, published, _judge_info(judging, row, run, custom)),
             "run": scenario_report(run, score(run), works),

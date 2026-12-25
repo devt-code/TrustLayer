@@ -1,8 +1,9 @@
 // The Attack Lab with Gemma as the agent: one of the benchmark's scenarios, done by a real
 // model instead of the scripted agent, through the same layers. The run takes a while, one
 // request to the model per turn, so the service starts it and this page follows its events
-// as they come: a stream of server-sent events, or, if the stream doesn't get through,
-// asking for the new ones every couple of seconds. Once it's done, it plays like any replay.
+// as they come: a stream of server-sent events, or, if the stream doesn't get through or
+// the service turns it away, asking for the new ones every couple of seconds. Once it's
+// done, it plays like any replay.
 
 import { useEffect, useRef, useState } from "react";
 import { agentEvents, agentStreamUrl, messageOf, startAgent } from "./api.ts";
@@ -33,12 +34,12 @@ const QUIET_MS = 6_000; // no event from the stream by then: poll instead
 const POLL_MS = 1_500;
 const USERS: readonly User[] = ["careful", "approves_all"];
 
-export function AgentPage(props: { ready: boolean; agent?: AgentState; judge?: JudgeState }) {
-  const { ready, agent, judge } = props;
+export function AgentPage(props: { ready: boolean; closed: string | null; agent?: AgentState; judge?: JudgeState }) {
+  const { ready, closed, agent, judge } = props;
   return (
     <div className="lab">
       <LabHead mode="agent" />
-      <WithCatalogue>
+      <WithCatalogue closed={closed}>
         {(catalogue) => <AgentLab catalogue={catalogue} ready={ready} agent={agent} judge={judge} />}
       </WithCatalogue>
     </div>
@@ -107,8 +108,10 @@ function useAgentRun() {
     }
     source.onerror = () => {
       // Before any event, the stream isn't getting through: poll. After one, the browser
-      // reconnects by itself and the service carries on from the last event it sent.
-      if (current.last < 0) {
+      // reconnects by itself, as when the service ends a stream that has been open for a
+      // couple of minutes, and the service carries on from the last event it sent. But a
+      // refused reconnection closes the stream for good: poll then too.
+      if (current.last < 0 || source?.readyState === EventSource.CLOSED) {
         window.clearTimeout(quiet);
         fallBack();
       }

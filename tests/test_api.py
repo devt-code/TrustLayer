@@ -31,10 +31,12 @@ from fastapi.testclient import TestClient
 
 from trustlayer import __version__
 from trustlayer.api import Settings, create_app, default_port, mask_path
-from trustlayer.api.app import DAILY_BYTES, MAX_BODY, SITE, SITE_ORIGIN
+from trustlayer.api.app import DAILY_BYTES, SITE, SITE_ORIGIN
 from trustlayer.api.lab import Lab
 from trustlayer.api.limits import Limiter
 from trustlayer.api.links import Links
+from trustlayer.api.middleware import MAX_BODY
+from trustlayer.api.server import OPTIONS, TimedConnection
 from trustlayer.cli import main
 from trustlayer.judge.fake import FakeModel
 from trustlayer.judge.scheduler import Limits
@@ -79,6 +81,9 @@ def test_healthz_says_what_runs_and_since_when() -> None:
         "scenarios": 117,  # the benchmark's 97 and the 20 adaptive attacks
         "sandboxes": 0,
         "traffic_today": {"used": 0, "limit": DAILY_BYTES},
+        "load": {"requests": 0, "streams": 0, "refused": {}},
+        "lab": {"on": True, "state": "on", "why": None},
+        "connector": {"on": True, "state": "on", "why": None},
         "judge": {
             "on": False,
             "state": "no_key",
@@ -140,6 +145,9 @@ def test_every_answer_carries_the_security_headers(path: str) -> None:
     assert headers["referrer-policy"] == "no-referrer"
     assert headers["x-frame-options"] == "DENY"
     assert headers["content-security-policy"].startswith("default-src 'none'")
+    assert "frame-ancestors 'none'" in headers["content-security-policy"]
+    assert headers["strict-transport-security"] == "max-age=31536000"
+    assert headers["cross-origin-resource-policy"] == "same-origin"
     assert headers["cache-control"] == "no-store"
     assert re.fullmatch(r"app;dur=\d+\.\d", headers["server-timing"])
 
@@ -190,6 +198,7 @@ def test_a_body_over_the_limit_is_refused() -> None:
         large = http.post("/echo", json={"text": "x" * MAX_BODY})
     assert small.json() == {"keys": 1}
     assert large.status_code == 413
+    assert large.json() == {"detail": "The demo takes at most 16 KB at a time."}
 
 
 # Settings, the port and the log
@@ -217,6 +226,10 @@ def test_settings_come_from_the_environment() -> None:
     assert linked.service_url == "https://trustlayer-demo.onrender.com"
     assert linked.link_secret == "s3cret-value-of-sixteen+"
     assert "s3cret" not in repr(linked)  # never in a log line or a traceback
+    # Render sets RENDER to "true", and puts Cloudflare in front: only there is the address
+    # in CF-Connecting-IP the visitor's.
+    assert Settings.from_env({"RENDER": "true"}).behind_cloudflare
+    assert not Settings.from_env({"RENDER": "1"}).behind_cloudflare
 
 
 def test_the_port_comes_from_port_as_render_sets_it() -> None:
@@ -234,6 +247,17 @@ def test_mask_path_cuts_a_link_token_to_four_characters() -> None:
         "/api/lab/scenarios/attack-issue-comment-env"
     )
     assert mask_path("/healthz") == "/healthz"
+
+
+def test_a_path_can_t_add_a_line_to_the_log_or_fill_it() -> None:
+    assert mask_path("/x\nINFO trustlayer.api: all is well") == (
+        "/x\\nINFO trustlayer.api: all is well"
+    )
+    assert mask_path("/\x1b[2J\u202e") == "/\\x1b[2J\\u202e"  # nor move the terminal's cursor
+    long = mask_path("/" + "x" * 5_000)
+    assert long == "/" + "x" * 199 + "…"
+    token = "k3j9x2m4p7q8r5t6"
+    assert token[4:] not in mask_path(f"/c/{token}/" + "y" * 5_000)
 
 
 def test_the_log_has_one_line_per_request_and_no_addresses_or_tokens(
@@ -268,6 +292,8 @@ def test_demo_runs_one_worker_and_ignores_proxy_headers(monkeypatch: pytest.Monk
     assert seen["proxy_headers"] is False
     assert seen["server_header"] is False
     assert seen["access_log"] is False
+    assert seen["http"] is TimedConnection and seen["ws"] == "none"
+    assert seen["limit_concurrency"] == 500 and seen["timeout_keep_alive"] == 120
     assert seen["app"].title == "TrustLayer demo"
     assert main(["demo", "--port", "8123"]) == 0
     assert seen["host"] == "127.0.0.1" and seen["port"] == 8123
@@ -320,9 +346,11 @@ def _free_port() -> int:
 
 @contextlib.contextmanager
 def serving(app: Any) -> Iterator[str]:
-    """The app on a real server on a free port, while the block runs; it yields the URL."""
+    """The app on a real server on a free port, run as the demo is, while the block runs; it
+    yields the URL."""
     port = _free_port()
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    options = {**OPTIONS, "log_config": None, "log_level": "warning"}
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, **options)
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -352,6 +380,12 @@ def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_comm
         assert "ok: the link can't turn on a judge the service doesn't have" in out
         assert "ok: /healthz says Gemma can't be the agent (no_key), and why: no GEMINI" in out
         assert "ok: a run with Gemma as the agent, asked for while it's off, gets a 409" in out
+        assert "ok: /healthz says the Attack Lab is on" in out
+        assert "ok: /healthz says the connector is on" in out
+        assert "ok: it has refused 0 requests since it started" in out
+        assert "ok: a request that makes no sense gets a 422 that doesn't repeat it" in out
+        assert "ok: a request too long for the service gets a 413" in out
+        assert "ok: that 413 carries the security headers and the server's timing" in out
         assert "ok: the sse stream check sends every event, marked for proxies" in out
         assert "ok: the ndjson stream check sends every event" in out
         assert "sent 1.5 s apart: as they were sent (uncompressed" in out
@@ -383,6 +417,20 @@ def test_the_smoke_test_spends_none_of_the_judge_s_quota(
     assert "ok: the link turns the Gemma judge on for itself, and off again" in out
     assert "ok: Gemma's requests today: 0 before the smoke test, 0 after it; it sends" in out
     assert model.prompts == [] and model.conversations == [], "nothing was asked of Gemma"
+
+
+def test_the_smoke_test_passes_while_features_are_switched_off(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    settings = Settings(scenarios=str(ROOT / "scenarios"), lab=False, connector=False)
+    with serving(create_app(settings)) as url:
+        published = "https://site.example/results.json"
+        assert _smoke_script().main(["--url", url, "--published", published]) == 0
+    out = capsys.readouterr().out
+    assert "ok: /healthz says the Attack Lab is off, and why: TRUSTLAYER_LAB switches it" in out
+    assert "ok: skipped the Attack Lab, which is off here: its address says so with a 503" in out
+    assert "ok: skipped the published replays: they need the Attack Lab" in out
+    assert "ok: skipped the connector, which is off here: its address says so with a 503" in out
 
 
 def test_the_smoke_test_compares_live_runs_with_the_published_replays(
@@ -554,6 +602,41 @@ def test_the_smoke_test_waits_for_an_instance_started_after_the_deploy(
     assert smoke.utc("2026-12-14T03:06:25") == asked  # a time without a zone counts as UTC
     with pytest.raises(SystemExit):  # argparse refuses what isn't a time
         smoke.main(["--url", "https://demo.example", "--started-after", "yesterday"])
+
+
+def test_the_smoke_test_notices_a_missing_header() -> None:
+    smoke = _smoke_script()
+    with client() as http:
+        headers = dict(http.get("/healthz").headers)
+    report = smoke.Report()
+    smoke.check_headers("the answer", smoke.Answer(200, headers, b"", 0), report)
+    assert report.lines == ["the answer carries the security headers and the server's timing"]
+    for name in smoke.SECURITY_HEADERS:
+        without = {key: value for key, value in headers.items() if key != name}
+        assert smoke.missing_headers(smoke.Answer(200, without, b"", 0)) == [name]
+    framed = {**headers, "content-security-policy": "default-src 'none'"}
+    with pytest.raises(smoke.SmokeFailure, match="the answer lacks content-security-policy"):
+        smoke.check_headers("the answer", smoke.Answer(200, framed, b"", 0), report)
+
+
+def test_a_feature_that_s_off_must_say_so_at_its_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    smoke = _smoke_script()
+    off = {"lab": {"on": False, "state": "switched_off", "why": "it's off"}}
+    asked = ("lab", "the Attack Lab", "https://demo.example/api/lab/scenarios")
+    report = smoke.Report()
+    assert smoke.runs_here({"lab": {"on": True}}, *asked, report) and report.lines == []
+    for status, body, fine in (
+        (503, b'{"detail": "The Attack Lab is switched off."}', True),
+        (200, b'{"scenarios": []}', False),  # it still runs, whatever /healthz says
+        (503, b"{}", False),  # and a 503 with no reason helps nobody
+    ):
+        answer = smoke.Answer(status, {}, body, 0)
+        monkeypatch.setattr(smoke, "fetch", lambda *_, answer=answer, **__: answer)
+        if fine:
+            assert not smoke.runs_here(off, *asked, report)
+        else:
+            with pytest.raises(smoke.SmokeFailure):
+                smoke.runs_here(off, *asked, report)
 
 
 def test_a_forged_cloudflare_address_must_not_buy_a_fresh_allowance(
@@ -739,36 +822,16 @@ def test_healthz_says_whether_the_judge_is_on_and_if_not_why() -> None:
     assert quota["why"].startswith("the Gemini API says today's free quota is used up")
 
 
-def test_the_smoke_test_checks_the_judge_without_spending_its_quota(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_the_smoke_test_reads_the_states_healthz_gives() -> None:
     smoke = _smoke_script()
     assert smoke._judge_state_ok({"on": True, "state": "on", "model": "gemma-4-26b-a4b-it"})
     assert smoke._judge_state_ok({"on": False, "state": "quota", "why": "used up", "model": "g"})
     for wrong in (None, {"on": False, "state": "quota", "why": ""}, {"on": True, "state": "x"}):
         assert not smoke._judge_state_ok(wrong)
-    model = FakeModel()
-    port = _free_port()
-    settings = Settings(commit="feedface", scenarios=str(ROOT / "scenarios"), gemini_key="k")
-    app = create_app(settings, judge=JudgeService(model))
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    try:
-        deadline = time.monotonic() + 10
-        while not server.started and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert smoke.main(["--url", f"http://127.0.0.1:{port}", "--wait", "10"]) == 0
-    finally:
-        server.should_exit = True
-        thread.join(timeout=10)
-    out = capsys.readouterr().out
-    assert "ok: the Gemma judge is on, with fake-gemma" in out
-    assert "ok: Gemma can be the agent, as fake-gemma" in out
-    assert "ok: skipped a custom run with the Gemma judge: it would spend the judge's quota" in out
-    assert "ok: skipped a run with Gemma as the agent: it would spend the free quota" in out
-    assert "ok: the link turns the Gemma judge on for itself, and off again" in out
-    assert model.prompts == [], "the smoke test asked the judge nothing"
+    assert smoke._feature_state_ok({"on": True, "state": "on", "why": None})
+    assert smoke._feature_state_ok({"on": False, "state": "switched_off", "why": "switched off"})
+    for wrong in ({}, {"on": False, "state": "switched_off"}, {"on": False, "state": "on"}):
+        assert not smoke._feature_state_ok(wrong)
 
 
 # The stream check

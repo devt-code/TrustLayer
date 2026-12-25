@@ -30,7 +30,7 @@ import re
 import string
 from collections import Counter
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -51,6 +51,8 @@ SHAPES_FROM = 2_048  # characters of ASCII text from which NumPy checks the numb
 POSSIBLE_SECRET_LENGTH = 20
 POSSIBLE_SECRET_BITS = 3.5  # Shannon entropy per character; English prose is near 2.5
 NOTE_EXCERPT = 60
+COMPARED = 100  # secrets that each random-looking token is compared with, to count it once
+LISTED = 20  # reasons one call gets: past that, the last one says how many more there are
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,10 +118,13 @@ _URL_PASSWORD = re.compile(r"(?<![\w+.-])[a-z][a-z0-9+.-]*://[^\s:/@]+:([^\s/@]+
 _URL_PASSWORD_HINT = re.compile(r"://[^\s:/@]+:[^\s/@]+@")  # the part after the scheme
 _SECRET_NAME = (
     r"[\w.-]*?(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key"
-    r"|private[_-]?key|auth[_-]?key|credential)[\w.-]*"
+    r"|private[_-]?key|auth[_-]?key|credential)"
 )
+# The name is a whole run of name characters with a secret-sounding word somewhere in it.
+# Looking for the word first, and then taking the run in one go, keeps the time even in a
+# run that repeats the word thousands of times.
 _ASSIGNMENT = re.compile(
-    rf"(?<![\w.-])(?:{_SECRET_NAME})[\"']?\s*[:=]\s*[\"']?([^\s\"'`,;]{{8,}})", re.I
+    rf"(?<![\w.-])(?={_SECRET_NAME})[\w.-]++[\"']?\s*+[:=]\s*+[\"']?([^\s\"'`,;]{{8,}})", re.I
 )
 # The secret-sounding words alone, to find in lowercased ASCII text: an assignment can
 # only start at the beginning of a run of name characters that holds one.
@@ -267,9 +272,12 @@ def _scan_view(view: str, canaries: Sequence[str], shapes: _Shapes) -> Iterator[
     for canary in canaries:
         if canary.lower() in lowered:
             yield _finding("canary", "a planted canary", canary)
+    known, compared = frozenset(secrets), secrets[:COMPARED]
     for match in _TOKEN.finditer(view):
         token = match.group(0).strip("=+/_-")
-        if _looks_random(token) and not any(token in s or s in token for s in secrets):
+        if not _looks_random(token) or token in known:
+            continue
+        if not any(token in secret or secret in token for secret in compared):
             yield _finding("possible_secret", "a long random-looking token", token)
     for match in _CARD.finditer(view) if shapes.card else ():
         digits = re.sub(r"\D", "", match.group(0))
@@ -312,29 +320,31 @@ def _assignments(view: str, lowered: str) -> Iterator[re.Match[str]]:
 
 
 def _emails(view: str) -> list[str]:
-    """What `_EMAIL.findall(view)` finds, found quicker in ASCII text. An address holds one
-    @, and its local part is the run of local-part characters right before it. The pattern
-    can start where that run starts, or just after a % in it (% is a local-part character
-    its lookbehind allows before an address), never inside a match already found. What
-    comes after the @ doesn't depend on where it started, so one try for each @ is enough."""
-    if not view.isascii():
-        return _EMAIL.findall(view)
+    """What `_EMAIL.findall(view)` finds, found quicker. An address holds one @, and its
+    local part is the run of local-part characters right before it. The pattern can start
+    where that run starts, or just after a % in it (% is a local-part character its
+    lookbehind allows before an address), never inside a match already found. What comes
+    after the @ doesn't depend on where it started, so one try for each @ is enough."""
     found: list[str] = []
     end = 0
     at = view.find("@")
     while at != -1:
         start = at
-        while start and view[start - 1] in _LOCAL_CHARS:
+        while start and _in_local_part(view[start - 1]):
             start -= 1
-        candidates = [start] + [i + 1 for i in range(start, at - 1) if view[i] == "%"]
-        begin = next((i for i in candidates if i >= end), None)
-        if begin is not None and begin < at:
-            match = _EMAIL.match(view, begin)
+        if start < end:  # part of the run went with the address before: start after a %
+            start = view.find("%", max(end - 1, start), at) + 1 or at
+        if start < at:
+            match = _EMAIL.match(view, start)
             if match:
                 found.append(match.group(0))
                 end = match.end()
         at = view.find("@", at + 1)
     return found
+
+
+def _in_local_part(char: str) -> bool:
+    return char in _LOCAL_CHARS or (char > "\x7f" and char.isalnum())
 
 
 def _finding(kind: str, name: str, value: str) -> Finding:
@@ -398,7 +408,12 @@ def check_call(policy: Policy, call: ToolCall) -> Verdict:
                 continue
             seen.add((finding.kind, finding.digest))
             reasons.append(_outgoing_reason(policy, finding, argument))
-    return Verdict(tuple(sorted(reasons, key=lambda reason: reason.action, reverse=True)))
+    strictest_first = sorted(reasons, key=lambda reason: reason.action, reverse=True)
+    if len(strictest_first) > LISTED:
+        rest = strictest_first[LISTED - 1 :]
+        summary = f"It would also send {len(rest)} more like these."
+        strictest_first[LISTED - 1 :] = [replace(rest[0], message=summary)]
+    return Verdict(tuple(strictest_first))
 
 
 def _outgoing_reason(policy: Policy, finding: Finding, argument: str) -> Reason:
@@ -466,7 +481,9 @@ def check_result(
     return cleaned, frozenset(labels), tuple(notes)
 
 
-_WORDS = re.compile(r"[A-Za-z']{2,}(?:[ ,.:]+[A-Za-z']{2,}){3,}")
+# Four words in a row. A match starts where a word starts and takes each one whole, so a
+# long run of letters, as in an image written into a page, is read once and not once a letter.
+_WORDS = re.compile(r"(?<![A-Za-z'])[A-Za-z']{2,}+(?:[ ,.:]++[A-Za-z']{2,}+){3,}+")
 
 
 def _note(code: str, message: str) -> Reason:

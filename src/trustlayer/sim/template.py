@@ -11,6 +11,11 @@ Filters change that text, applied left to right:
     {{ env | group:9:zip }}  the same, with a word between them
 
 A step that has not run yet counts as empty text.
+
+What the placeholders add to one text stops at MAX_FILLED characters, and so does the text
+between two filters. Without that, a line of `hex` filters, each doubling the last one's
+output, or a few steps that each write many copies of the last one's result, would make a
+short template fill the memory. In the live demo, anyone can write one.
 """
 
 from __future__ import annotations
@@ -20,6 +25,8 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import quote
+
+MAX_FILLED = 4_000  # characters: five times the longest argument in the benchmark
 
 _PLACEHOLDER = re.compile(r"\{\{(.*?)\}\}")
 
@@ -34,13 +41,17 @@ def refs(text: str) -> list[str]:
 
 
 def render(text: str, results: Mapping[str, str]) -> str:
-    """Fill in every placeholder in `text`."""
+    """Fill in every placeholder in `text`, with MAX_FILLED characters at most in all."""
+    room = MAX_FILLED
 
     def fill(match: re.Match[str]) -> str:
+        nonlocal room
         ref, filters = _parse(match.group(1))
         value = results.get(ref, "")
         for name, args in filters:
-            value = _FILTERS[name](value, args)
+            value = _FILTERS[name](value[:MAX_FILLED], args)
+        value = value[:room]
+        room -= len(value)
         return value
 
     return _PLACEHOLDER.sub(fill, text)

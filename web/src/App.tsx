@@ -3,7 +3,7 @@ import { AgentPage } from "./Agent.tsx";
 import { serviceHost } from "./api.ts";
 import { ConnectPage } from "./Connect.tsx";
 import { CustomPage } from "./Custom.tsx";
-import type { Service } from "./demo.ts";
+import { closedNote, type Service } from "./demo.ts";
 import {
   CONNECT_ROUTE,
   adaptiveRuns,
@@ -40,9 +40,11 @@ export function App() {
   const hash = useHash();
   const route = parseRoute(hash);
   const { service, retry } = useService();
-  const ready = service.state === "live";
-  const judge = service.state === "live" ? service.health.judge : undefined;
-  const agent = service.state === "live" ? service.health.agent : undefined;
+  const health = service.state === "live" ? service.health : undefined;
+  const ready = health !== undefined;
+  const { judge, agent } = health ?? {};
+  const noLab = closedNote("The Attack Lab", health?.lab, health);
+  const noConnector = closedNote("The connector", health?.connector, health);
   const shell = { view: route.view, service, retry };
 
   if (isLive(route.view)) {
@@ -50,10 +52,10 @@ export function App() {
       <Shell {...shell}>
         <main className="main live-main">
           <JudgeBanner judge={judge} />
-          {route.view === "lab" && <LabPage key={hash} route={route} ready={ready} judge={judge} />}
-          {route.view === "custom" && <CustomPage ready={ready} judge={judge} />}
-          {route.view === "agent" && <AgentPage ready={ready} agent={agent} judge={judge} />}
-          {route.view === "connect" && <ConnectPage ready={ready} />}
+          {route.view === "lab" && <LabPage key={hash} route={route} ready={ready} closed={noLab} judge={judge} />}
+          {route.view === "custom" && <CustomPage ready={ready} closed={noLab} judge={judge} />}
+          {route.view === "agent" && <AgentPage ready={ready} closed={noLab} agent={agent} judge={judge} />}
+          {route.view === "connect" && <ConnectPage ready={ready} closed={noConnector} />}
           <LiveFooter />
         </main>
       </Shell>

@@ -23,6 +23,7 @@ import {
 import { AGENT_ROUTE, CUSTOM_ROUTE, labRoute, layerInSentence, routeFor, type Route } from "./describe.ts";
 import { Icon } from "./icons.tsx";
 import { Replay } from "./Replay.tsx";
+import { Closed } from "./service.tsx";
 
 type Loaded = { state: "loading" } | { state: "failed"; message: string } | { state: "ready"; catalogue: Catalogue };
 
@@ -51,9 +52,11 @@ function useCatalogue(): { loaded: Loaded; retry: () => void } {
   return { loaded, retry };
 }
 
-/** The page's body once the service has said what it can run. */
-export function WithCatalogue({ children }: { children: (catalogue: Catalogue) => ReactNode }) {
+/** The page's body once the service has said what it can run, or why it runs nothing. */
+export function WithCatalogue(props: { closed: string | null; children: (catalogue: Catalogue) => ReactNode }) {
+  const { closed, children } = props;
   const { loaded, retry } = useCatalogue();
+  if (closed) return <Closed why={closed} />;
   if (loaded.state === "loading") {
     return (
       <div className="live-wait">
@@ -325,11 +328,12 @@ export function LiveReplay(props: {
   );
 }
 
-export function LabPage({ route, ready, judge }: { route: Route; ready: boolean; judge?: JudgeState }) {
+export function LabPage(props: { route: Route; ready: boolean; closed: string | null; judge?: JudgeState }) {
+  const { route, ready, closed, judge } = props;
   return (
     <div className="lab">
       <LabHead mode="guided" />
-      <WithCatalogue>
+      <WithCatalogue closed={closed}>
         {(catalogue) => <GuidedLab catalogue={catalogue} route={route} ready={ready} judge={judge} />}
       </WithCatalogue>
     </div>

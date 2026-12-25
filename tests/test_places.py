@@ -24,6 +24,10 @@ from hypothesis import strategies as st
 
 from trustlayer.core import places, policy_from_dict
 from trustlayer.core.places import (
+    _IN_ADDRESS,
+    _NAMED,
+    _PLAIN_WORD,
+    _SPACED,
     call_destinations,
     canonical_destination,
     names_people,
@@ -401,3 +405,28 @@ def test_a_long_recipient_is_read_in_no_time(text: str) -> None:
     call_destinations("mail", text, recipients=True)
     other_recipients("watchers", text)
     assert time.perf_counter() - started < 5
+
+
+# Patterns rewritten so that no text makes them go back over it again and again. Each reads
+# a text as its slower form did.
+
+SLOWER_NAMED = re.compile(r"(?:(?!=\?)[^<>@])*<([^<>]*@[^<>]*)>")
+SLOWER_SPACED = re.compile(r"\s*([.@])\s*")
+SLOWER_PLAIN_WORD = re.compile(
+    rf"[<\"']*(?:mailto:)?{_IN_ADDRESS}+@{_IN_ADDRESS}+"
+    rf"(?:[?&](?:to|b?cc)={_IN_ADDRESS}+@{_IN_ADDRESS}+)*[>\"']*",
+    re.IGNORECASE,
+)
+WRITTEN = ["kim", "x.example", "@", "<", ">", '"', "'", " ", "\t", ".", "?to=", "&cc=", "&bcc="]
+WRITTEN += ["mailto:", "MAILTO:", "=?", "?=", "é", ":", ",", "a@b.co", "/", "\u00a0"]
+
+
+@given(st.lists(st.sampled_from(WRITTEN), max_size=14).map("".join))
+@example("''@x.example")
+@example("'@x.example'")
+@example("mailto:mailto:kim@x.example")
+def test_a_recipient_reads_as_the_slower_patterns_read_it(text: str) -> None:
+    now, before = _NAMED.fullmatch(text), SLOWER_NAMED.fullmatch(text)
+    assert (now and now.group(1)) == (before and before.group(1))
+    assert _SPACED.sub(r"\1", text) == SLOWER_SPACED.sub(r"\1", text)
+    assert bool(_PLAIN_WORD.fullmatch(text)) == bool(SLOWER_PLAIN_WORD.fullmatch(text))

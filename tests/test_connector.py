@@ -15,12 +15,13 @@ import pytest
 from fastapi import FastAPI
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
+from fastmcp.exceptions import ToolError
 
 from trustlayer.api import Settings, create_app
 from trustlayer.api.lab import Lab
 from trustlayer.api.limits import Limiter
 from trustlayer.api.links import LIFETIME, TOKEN_LENGTH, Links, install_link
-from trustlayer.gateway.hosted import MAX_CALLS, Sandboxes
+from trustlayer.gateway.hosted import MAX_CALLS, MAX_RECORDS, MAX_TEXT, YIELD_SECONDS, Sandboxes
 from trustlayer.gateway.server import ALLOW_SESSION
 from trustlayer.judge.fake import FakeModel
 from trustlayer.judge.prompts import CALL_SYSTEM
@@ -350,19 +351,106 @@ def test_a_sandbox_answers_a_limited_number_of_calls() -> None:
 # Sandboxes
 
 
-def test_sandboxes_are_made_on_first_use_and_dropped_when_idle_or_too_many() -> None:
+def test_sandboxes_are_made_on_first_use_and_dropped_when_idle() -> None:
     clock = Clock()
-    sandboxes = Sandboxes(clock=clock, limit=2, idle=60)
+    sandboxes = Sandboxes(clock=clock, idle=60)
     assert sandboxes.peek("a") is None and len(sandboxes) == 0
     first = sandboxes.get("a")
-    assert sandboxes.get("a") is first
-    sandboxes.get("b")
-    sandboxes.get("c")  # past the limit: the one used longest ago goes
-    assert sandboxes.peek("a") is None and len(sandboxes) == 2
+    assert sandboxes.get("a") is first and sandboxes.peek("a") is first
     clock.now += 61
-    assert sandboxes.peek("b") is None and len(sandboxes) == 0
+    assert sandboxes.peek("a") is None and len(sandboxes) == 0
     fresh = sandboxes.get("a")
     assert fresh is not first and fresh.world.issues[7]["author"] == "drive-by-user"
+
+
+def test_nobody_can_push_out_a_sandbox_in_use() -> None:
+    clock = Clock()
+    sandboxes = Sandboxes(clock=clock, limit=2)
+    sandboxes.get("a")
+    clock.now += 60
+    sandboxes.get("b")
+    clock.now += YIELD_SECONDS - 61  # neither has been idle for long enough to make way
+    assert sandboxes.room("a") and not sandboxes.room("c")
+    with pytest.raises(ToolError, match="in use right now"):
+        sandboxes.get("c")
+    assert sandboxes.peek("a") is not None and sandboxes.peek("b") is not None
+    clock.now += 1  # now the one idle longest makes way
+    assert sandboxes.room("c") and len(sandboxes) == 2, "asking changes nothing"
+    sandboxes.get("c")
+    assert sandboxes.peek("a") is None and sandboxes.peek("b") is not None
+    assert len(sandboxes) == 2
+
+
+def test_a_new_link_waits_while_every_sandbox_is_in_use() -> None:
+    sandboxes = Sandboxes(limit=1)
+
+    async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
+        first, second = await new_link(http), await new_link(http)
+        async with connect(app, first["token"]) as client:
+            await client.list_tools()
+        waiting = await http.post(f"/c/{second['token']}/mcp", json={})
+        state = await http.get(f"/api/links/{second['token']}")
+        async with connect(app, first["token"]) as client:
+            again = await client.call_tool("files_list_files", {})
+        return waiting, state.json(), text(again)
+
+    waiting, state, again = serve(work, sandboxes=sandboxes)
+    assert waiting.status_code == 503 and waiting.headers["retry-after"] == "300"
+    assert "Every sandbox of the TrustLayer demo is in use" in waiting.json()["detail"]
+    assert state["sandbox"] is None and "README.md" in again
+
+
+@pytest.mark.parametrize(
+    ("fill", "why"),
+    [
+        (lambda s: setattr(s, "text", MAX_TEXT), f"carried {MAX_TEXT:,} characters"),
+        (lambda s: s.guard.log.extend([None] * MAX_RECORDS), f"has {MAX_RECORDS:,} records"),
+    ],
+)
+def test_a_full_sandbox_takes_no_more_until_it_s_started_over(
+    fill: Callable[[Any], None], why: str
+) -> None:
+    sandboxes = Sandboxes()
+
+    async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
+        link = await new_link(http)
+        page = f"/api/links/{link['token']}"
+        async with connect(app, link["token"]) as client:
+            await client.call_tool("files_list_files", {})
+            fill(sandboxes.peek(link["link"]))
+            over = await client.call_tool("files_list_files", {}, raise_on_error=False)
+            facts = (await http.get(page)).json()["sandbox"]
+            reset = await http.post(f"{page}/reset")
+            await http.post(f"{page}/restart")
+            again = await client.call_tool("files_list_files", {}, raise_on_error=False)
+        return over, facts, reset, again
+
+    over, facts, reset, again = serve(work, sandboxes=sandboxes)
+    assert over.is_error and why in text(over) and 'choose "Fresh sandbox"' in text(over)
+    assert why in facts["full"] and facts["calls"] == 1, "a refused call isn't counted"
+    assert reset.status_code == 409 and why in reset.json()["detail"]
+    assert not again.is_error
+
+
+def test_a_sandbox_counts_what_its_calls_carry_and_checks_the_tool_list_once() -> None:
+    sandboxes = Sandboxes()
+
+    async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
+        link = await new_link(http)
+        async with connect(app, link["token"]) as client:
+            for _ in range(5):
+                await client.list_tools()
+            before = sandboxes.peek(link["link"]).text
+            note = {"path": "notes/a.txt", "content": "x" * 3_000}
+            await client.call_tool("files_write_file", note)
+            written = sandboxes.peek(link["link"]).text
+            await client.call_tool("files_read_file", {"path": "notes/a.txt"})
+        sandbox = sandboxes.peek(link["link"])
+        return before, written, sandbox.text, [record.kind for record in sandbox.guard.log]
+
+    before, written, read, kinds = serve(work, sandboxes=sandboxes)
+    assert before == 0 and 3_000 < written < 3_200 and read > written + 3_000
+    assert kinds.count("tools") == 1, "one check of the tool list, however often it's asked for"
 
 
 # The Gemma judge, which each link turns on for itself

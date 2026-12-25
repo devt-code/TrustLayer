@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { defineConfig, loadEnv, type Plugin } from "vite";
+import { contentSecurityPolicy } from "./policy.ts";
 
 // The live demo service the Attack Lab and the Connect page call. A build calls it, or the
 // address in VITE_DEMO_API. The dev server calls itself instead, and passes /api and
@@ -42,23 +43,8 @@ function localResults(): Plugin {
   };
 }
 
-// The built page may only load its own files, and talk only to itself and the demo service.
-// The dev server needs inline scripts for hot reloading, so the policy goes into the
-// production build only.
-function contentSecurityPolicy(api: string): string {
-  const service = api ? ` ${new URL(api).origin}` : "";
-  return [
-    "default-src 'self'",
-    "script-src 'self'",
-    "style-src 'self'",
-    "img-src 'self' data:",
-    `connect-src 'self'${service}`,
-    "object-src 'none'",
-    "base-uri 'none'",
-    "form-action 'none'",
-  ].join("; ");
-}
-
+// The page's policy (policy.ts) goes into the production build only: the dev server needs
+// inline scripts for hot reloading.
 function securityPolicy(api: string): Plugin {
   return {
     name: "trustlayer-content-security-policy",

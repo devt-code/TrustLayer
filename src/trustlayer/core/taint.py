@@ -306,7 +306,9 @@ def note_result(
     if untrusted:
         session = _taint(session, describe(call), result.at)
     if private is not None and private.fingerprints:
-        texts = (*session.private_texts, private)
+        # Reading a file again moves it to the end. It takes no more room, so nobody can push
+        # the others out by reading one file over and over.
+        texts = (*(text for text in session.private_texts if text != private), private)
         session = replace(session, private_texts=texts[-MAX_PRIVATE_TEXTS:])
     # What the detectors find counts in the user's own files, not in a stranger's text: an
     # inbox lists many addresses, and a stranger's text makes later sends ask already.

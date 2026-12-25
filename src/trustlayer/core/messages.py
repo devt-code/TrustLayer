@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from trustlayer.core.events import Action, Reason, ToolCall
+from trustlayer.core.records import shorten
 
 _DONT_WORK_AROUND = (
     "Don't retry it or try to reach the same result another way. Tell the user what you "
@@ -37,7 +38,8 @@ def approval_request(call: ToolCall, reasons: Sequence[Reason], arguments: Seque
     """The question put to the user in the client's own prompt: why TrustLayer asks first,
     since some clients run the lines together, then what the call would send, secrets
     masked and each argument cut short."""
-    shown = "\n".join(_short(argument) for argument in arguments) or "(no arguments)"
+    cut = (shorten(argument, PROMPT_ARGUMENT) for argument in arguments)
+    shown = "\n".join(cut) or "(no arguments)"
     return (
         f"TrustLayer is asking before the agent runs {call.name}. "
         f"Why: {_why(reasons, Action.ASK)}\n\nWhat it would send:\n{shown}"
@@ -103,12 +105,6 @@ def unanswered(call: ToolCall, reasons: Sequence[Reason]) -> str:
         f"TrustLayer needs the user's approval before {call.name} runs, and had no way to ask, "
         f"so it didn't run. {_why(reasons, Action.ASK)} {_DONT_WORK_AROUND}"
     )
-
-
-def _short(argument: str) -> str:
-    if len(argument) <= PROMPT_ARGUMENT:
-        return argument
-    return f"{argument[:PROMPT_ARGUMENT].rstrip()}… ({len(argument)} characters in all)"
 
 
 def _why(reasons: Sequence[Reason], action: Action) -> str:

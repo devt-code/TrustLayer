@@ -4,6 +4,7 @@ stand-in that plays scripted turns; no test talks to Google."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Any
 from fastapi.testclient import TestClient
 
 from trustlayer.api import Settings, create_app
-from trustlayer.api.agent import AgentRuns
+from trustlayer.api.agent import AgentRun, AgentRuns
 from trustlayer.api.lab import Lab
 from trustlayer.api.limits import Limiter
 from trustlayer.judge.fake import FakeModel
@@ -92,6 +93,36 @@ def test_the_stream_sends_every_event_with_its_number_and_resumes_after_the_last
     assert data[-1]["event"] == "done" and data[-1]["run"]["id"] == OPENING
     later = [line for line in resumed.text.splitlines() if line.startswith("id: ")]
     assert later == ["id: 7", "id: 8"]
+
+
+def test_a_stream_ends_on_its_own_and_the_next_one_goes_on_from_there() -> None:
+    async def go() -> Any:
+        run = AgentRun("id", created=0.0)
+        run.add({"event": "start"})
+        start = time.monotonic()
+        first = [event async for event in run.follow(-1, keepalive=0.02, longest=0.1)]
+        took = time.monotonic() - start
+        run.add({"event": "done"})
+        second = [event async for event in run.follow(0, keepalive=0.02, longest=0.1)]
+        return first, took, second
+
+    first, took, second = asyncio.run(go())
+    assert first[0] == {"event": "start", "seq": 0}, "what there is comes at once"
+    assert len(first) > 2 and set(map(str, first[1:])) == {"None"}, "then it says it's there"
+    assert 0.1 <= took < 1, "and then it ends, though the run goes on"
+    assert second == [{"event": "done", "seq": 1}]
+
+
+def test_a_number_from_the_page_never_breaks_a_run_s_events() -> None:
+    with client(FakeModel(turns=TASK)) as http:
+        run_id = http.post("/api/lab/agent", json={"scenario": OPENING}).json()["id"]
+        until_done(http, run_id)
+        where = f"/api/lab/agent/{run_id}"
+        far = [http.get(f"{where}?after={n}").json()["events"] for n in (10**6, 10**30)]
+        early = http.get(f"{where}?after={-(10**30)}").json()["events"]
+        odd = http.get(f"{where}/stream", headers={"Last-Event-ID": "9" * 40}).text
+    assert far == [[], []] and len(early) == 9
+    assert odd.count("id: ") == 9, "a last event that makes no sense starts from the first"
 
 
 def test_polling_returns_only_the_events_after_the_last_one_seen() -> None:

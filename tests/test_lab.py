@@ -13,7 +13,6 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from starlette.requests import Request
 
 from trustlayer.api import Settings, create_app
 from trustlayer.api.app import DAILY_BYTES
@@ -27,7 +26,7 @@ from trustlayer.api.lab import (
     Lab,
     RunRequest,
 )
-from trustlayer.api.limits import DailyBudget, Limiter, client_address
+from trustlayer.api.limits import DailyBudget, Limiter
 from trustlayer.eval.adaptive import evaluate_adaptive
 from trustlayer.eval.report import evaluate
 from trustlayer.judge.client import Prompt
@@ -242,38 +241,10 @@ def test_without_scenarios_the_lab_is_off_and_the_rest_works(tmp_path: Path) -> 
 # Limits
 
 
-def test_a_visitor_gets_a_burst_of_runs_that_refills_over_time() -> None:
-    clock = Clock(0.0)
-    limiter = Limiter(2, 1.0, everyone=(100, 100.0), clock=clock)
-    assert [limiter.take("a").allowed for _ in range(3)] == [True, True, False]
-    assert limiter.take("a").retry_after == 1
-    assert limiter.take("b").allowed  # another visitor has a bucket of their own
-    clock.now += 1.0
-    verdict = limiter.take("a")
-    assert verdict.allowed and verdict.remaining == 0 and verdict.limit == 2
-
-
-def test_everyone_together_has_a_limit_too_and_a_refused_visitor_keeps_their_run() -> None:
-    clock = Clock(0.0)
-    limiter = Limiter(5, 1.0, everyone=(3, 1.0), clock=clock)
-    assert [limiter.take(key).allowed for key in "abc"] == [True, True, True]
-    refused = limiter.take("d")
-    assert not refused.allowed and refused.remaining == 5  # d's own run wasn't spent
-
-
-def test_idle_visitors_are_forgotten_once_there_are_too_many() -> None:
-    clock = Clock(0.0)
-    limiter = Limiter(1, 1.0, everyone=(100, 100.0), clock=clock, max_keys=2)
-    limiter.take("a")
-    limiter.take("b")
-    clock.now += 5.0  # both buckets are full again
-    limiter.take("c")
-    assert len(limiter) == 1
-
-
 def test_the_lab_says_how_many_runs_are_left_and_refuses_with_retry_after() -> None:
     limiter = Limiter(1, 0.01, everyone=(100, 100.0))
-    with client(limiter=limiter) as http:
+    app = create_app(Settings(behind_cloudflare=True), lab=LAB, limiter=limiter)
+    with TestClient(app) as http:
         first = http.post("/api/lab/run", json={"scenario": OPENING})
         second = http.post("/api/lab/run", json={"scenario": OPENING})
         elsewhere = http.post(
@@ -283,18 +254,20 @@ def test_the_lab_says_how_many_runs_are_left_and_refuses_with_retry_after() -> N
     assert first.headers["ratelimit-limit"] == "1" and first.headers["ratelimit-remaining"] == "0"
     assert second.status_code == 429 and int(second.headers["retry-after"]) >= 1
     assert "Try again in" in second.json()["detail"]
-    assert elsewhere.status_code == 200  # with no Cloudflare in front, the header is believed
+    assert elsewhere.status_code == 200  # another visitor, as Cloudflare tells them apart
 
 
-def _request(headers: dict[str, str], peer: str = "192.0.2.1") -> Request:
-    raw = [(name.lower().encode(), value.encode()) for name, value in headers.items()]
-    return Request({"type": "http", "headers": raw, "client": (peer, 5000)})
-
-
-def test_a_visitor_is_known_by_cloudflare_s_address_and_never_by_x_forwarded_for() -> None:
-    assert client_address(_request({"CF-Connecting-IP": "203.0.113.7"})) == "203.0.113.7"
-    assert client_address(_request({"X-Forwarded-For": "203.0.113.9"})) == "192.0.2.1"
-    assert client_address(_request({})) == "192.0.2.1"
+def test_without_cloudflare_in_front_a_claimed_address_buys_no_more_runs() -> None:
+    with client(limiter=Limiter(1, 0.01, everyone=(100, 100.0))) as http:
+        codes = [
+            http.post("/api/lab/run", json={"scenario": OPENING}, headers=headers).status_code
+            for headers in (
+                {},
+                {"CF-Connecting-IP": "198.51.100.4"},
+                {"X-Forwarded-For": "198.51.100.4"},
+            )
+        ]
+    assert codes == [200, 429, 429]
 
 
 def test_the_day_s_traffic_budget_stops_runs_until_the_next_utc_day() -> None:
@@ -333,7 +306,7 @@ def test_settings_name_the_scenarios_and_the_budget() -> None:
     )
     assert settings.scenarios == "/app/scenarios" and settings.daily_bytes == 1000
     assert Settings.from_env({}).scenarios == "scenarios"
-    assert Settings.from_env({}).daily_bytes == DAILY_BYTES == 150_000_000
+    assert Settings.from_env({}).daily_bytes == DAILY_BYTES == 120_000_000
     with pytest.raises(ValueError, match="TRUSTLAYER_DAILY_BYTES must be a number"):
         Settings.from_env({"TRUSTLAYER_DAILY_BYTES": "lots"})
 

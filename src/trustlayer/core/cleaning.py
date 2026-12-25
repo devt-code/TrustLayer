@@ -10,6 +10,8 @@
   there's nothing left to undo.
 - `hidden_html` lists text a browser wouldn't show: HTML comments, and elements styled to
   be invisible.
+- `visible` is a text as a person reads it before they decide on it, or in a terminal:
+  whatever would show nothing, or change how the rest shows, is written out.
 
 Known limits: `hidden_html` uses patterns, not a full HTML parser, so an element nested
 inside another of the same tag can hide part of its text from it. And only common
@@ -42,6 +44,10 @@ _INVISIBLE = re.compile(
     "[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f­؜᠎​-‏‪-‮⁠-⁤⁦-⁯︀-️﻿\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
 _BLANK = re.compile(rf"(?:\s|{_INVISIBLE.pattern})*")
+# More that show nothing, though Unicode counts them as letters, marks or symbols: the
+# grapheme joiner, the Hangul, Khmer and Mongolian fillers, and blank braille.
+_FILLERS = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u2800\u3164\uffa0")
+_EMOJI_FORM = "\ufe0f"  # asks for the emoji form of the symbol before it
 
 # Cyrillic and Greek letters that look like Latin ones, as used in "раypal.example".
 _LOOKALIKES = str.maketrans(
@@ -96,6 +102,37 @@ def strip_invisible(text: str) -> tuple[str, int]:
         stripped = text.translate(_ASCII_INVISIBLE)
         return stripped, len(text) - len(stripped)
     return _INVISIBLE.subn("", text)
+
+
+def visible(text: str, *, lines: bool = False) -> str:
+    """A text as a person can trust their eyes with it: each character that shows nothing, or
+    changes how the text around it shows, is written out, like \\x1b. Terminal codes start
+    with such characters. So do the ones that turn a text's direction around, which could
+    make one address look like another.
+
+    The text comes back as one line, its line breaks and tabs written out too, so it can't
+    pass for two. With `lines`, those stay as they are."""
+    if text.isascii() and text.isprintable():
+        return text
+    if lines:
+        text = text.replace("\r\n", "\n")
+    kept = "\n\t" if lines else ""
+    shown: list[str] = []
+    after_visible = False
+    for ch in text:
+        shows = _shows(ch)
+        if shows or ch in kept or (ch == _EMOJI_FORM and after_visible):
+            shown.append(ch)
+        else:
+            shown.append(ch.encode("unicode_escape").decode("ascii"))
+        after_visible = shows
+    return "".join(shown)
+
+
+def _shows(ch: str) -> bool:
+    if ch in _FILLERS or _INVISIBLE.match(ch):
+        return False
+    return ch.isprintable() or unicodedata.category(ch) == "Zs"  # a wide space is a space
 
 
 def visible_start(text: str, most: int) -> str:

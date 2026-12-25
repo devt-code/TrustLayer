@@ -125,6 +125,7 @@ from trustlayer.core.events import (
 )
 from trustlayer.core.judge import INJECTION, MISSING, Ruling
 from trustlayer.core.judge import OFF as RULED_OFF
+from trustlayer.core.pinning import standing
 from trustlayer.core.records import (
     Record,
     log_answer,
@@ -1040,15 +1041,8 @@ class Guard:
         session = self.session
         seen = []
         for tool in tools:
-            if tool.name in session.changed_tools:
-                standing = "changed"
-            elif tool.name in session.suspicious_tools:
-                standing = "held back"
-            elif tool.name in session.new_tools:
-                standing = "new"
-            else:
-                standing = "pinned"
-            pinned = self.config.pins.get(tool.name) if standing == "changed" else None
+            stands = standing(session, tool.name)
+            pinned = self.config.pins.get(tool.name) if stands == "changed" else None
             seen.append(
                 SeenTool(
                     name=tool.name,
@@ -1056,7 +1050,7 @@ class Guard:
                     tool=tool.tool,
                     description=tool.description,
                     input_schema=dict(tool.input_schema),
-                    standing=standing,
+                    standing=stands,
                     pinned_description=None if pinned is None else pinned.description,
                     seen=self.clock(),
                     session_id=session.session_id,

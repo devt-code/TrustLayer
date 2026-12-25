@@ -4,8 +4,8 @@ Reads run side by side, and a data-sending call waits until every call ahead of 
 returned and been checked. A result reaches the agent before its scan, and the calls
 after it wait for the scan to reach the session. A server that doesn't answer in time,
 crashes, or sends what can't be checked never lets a risky call through (P7). A crashed
-server starts again on its next call, and the gateway stops every child process it
-started when it stops.
+server starts again on its next call, one that doesn't list its tools in time doesn't
+hold up the others, and the gateway stops every child process it started when it stops.
 
 The overlapping calls use test-range tools that wait at a gate the test opens, so each
 test decides exactly when a call returns.
@@ -23,6 +23,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import mcp_types as mt
 import pytest
 from fastmcp import Client, FastMCP
 from fastmcp.tools.base import Tool, ToolResult
@@ -34,6 +35,7 @@ from trustlayer.core.events import ToolDefinition
 from trustlayer.core.taint import UNCHECKED
 from trustlayer.gateway import bench
 from trustlayer.gateway import guard as guard_module
+from trustlayer.gateway import server as server_module
 from trustlayer.gateway.config import ServerSpec
 from trustlayer.gateway.guard import LAYERS, Guard
 from trustlayer.gateway.server import as_text, build_gateway, upstream_client
@@ -420,7 +422,10 @@ def test_child_servers_stop_when_the_gateway_does(tmp_path: Path) -> None:
             await client.list_tools()
             return int(as_text((await client.call_tool("crashy_whoami", {})).content))
 
-    pid = asyncio.run(go())
+    assert_gone(asyncio.run(go()))
+
+
+def assert_gone(pid: int) -> None:
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         try:
@@ -429,6 +434,86 @@ def test_child_servers_stop_when_the_gateway_does(tmp_path: Path) -> None:
             return
         time.sleep(0.05)
     pytest.fail(f"the child server {pid} was still running after the gateway stopped")
+
+
+class Slow(FastMCP):
+    """A server that lists its tools only once its gate opens."""
+
+    gate: asyncio.Event
+
+    async def list_tools(self, **options: Any) -> Any:
+        await self.gate.wait()
+        return await super().list_tools(**options)
+
+
+def test_a_server_that_never_lists_its_tools_doesn_t_hold_up_the_others(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(server_module, "LIST_TIMEOUT", 0.2)
+    quick, slow = FastMCP("quick"), Slow("slow")
+
+    @quick.tool
+    def today() -> str:
+        """Say what day it is."""
+        return "Friday"
+
+    @slow.tool
+    def tomorrow() -> str:
+        """Say what day comes next."""
+        return "Saturday"
+
+    told: list[Any] = []
+    later = asyncio.Event()
+
+    async def hear(message: Any) -> None:
+        told.append(message)
+        if isinstance(message, mt.ToolListChangedNotification):
+            later.set()
+
+    async def go() -> list[list[str]]:
+        slow.gate = asyncio.Event()
+        gateway = build_gateway(
+            {"quick": quick, "slow": slow}, Guard(full_config(), {"quick", "slow"})
+        )
+        async with Client(gateway, mode="legacy", message_handler=hear) as client:
+            first = [tool.name for tool in await client.list_tools()]
+            second = [tool.name for tool in await client.list_tools()]
+            slow.gate.set()  # it was only slow to start
+            async with asyncio.timeout(5):
+                await later.wait()
+            return [first, second, sorted(tool.name for tool in await client.list_tools())]
+
+    lists = asyncio.run(go())
+    assert lists == [["quick_today"], ["quick_today"], ["quick_today", "slow_tomorrow"]]
+    assert sum(isinstance(m, mt.ToolListChangedNotification) for m in told) == 1
+    assert "slow hasn't listed its tools after 0.2 seconds" in capsys.readouterr().err
+
+
+def test_a_gateway_stops_while_a_server_still_hasn_t_listed_its_tools(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A real child process that never answers at all, not even to connect."""
+    monkeypatch.setattr(server_module, "LIST_TIMEOUT", 0.2)
+    pid_file = tmp_path / "pid"
+    script = tmp_path / "mute.py"
+    script.write_text(
+        f"import os, sys\nopen({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        "for line in sys.stdin: pass\n",
+        encoding="utf-8",
+    )
+    spec = ServerSpec("mute", sys.executable, (str(script),))
+
+    async def go() -> list[Any]:
+        guard = Guard(full_config(), {"mute"})
+        async with asyncio.timeout(10):
+            async with Client(build_gateway({"mute": upstream_client(spec)}, guard)) as client:
+                found = await client.list_tools()
+                while not pid_file.exists() or not pid_file.read_text():
+                    await asyncio.sleep(0.02)
+                return found
+
+    assert asyncio.run(go()) == []
+    assert_gone(int(pid_file.read_text()))
 
 
 def test_the_bench_times_every_case(monkeypatch: pytest.MonkeyPatch) -> None:

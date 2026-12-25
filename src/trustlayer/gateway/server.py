@@ -21,7 +21,9 @@ again. A client without a prompt gets the call held under a code instead; see
 and offers three answers: allow once, allow for the rest of the session, or decline.
 
 A server that doesn't answer within the guard's time limit, crashes or breaks the
-protocol gives the agent an error result, checked like any other. Upstream servers get a
+protocol gives the agent an error result, checked like any other. One that doesn't list
+its tools in time has them left out of the list, so the other servers' still get through,
+and the client hears about it if they come later. Upstream servers get a
 plain client: they can't ask the user anything, or ask the agent's model to write
 something, through TrustLayer.
 
@@ -91,6 +93,7 @@ NAME = "trustlayer"
 APPROVAL = "approval"  # the key of the user's answer on the 2026-07-28 protocol
 APPROVAL_TIMEOUT = 120.0  # seconds the client's prompt waits before the call is held instead
 SCAN_TIMEOUT = 30.0  # seconds a server gets to start and list its tools for `trustlayer pin --scan`
+LIST_TIMEOUT = 20.0  # and here, before the list goes out without them: less than clients wait
 ALLOW_ONCE = "Allow once"
 ALLOW_SESSION = "Allow for the rest of this session"
 DECLINE = "Decline"
@@ -211,6 +214,49 @@ class GuardMiddleware(Middleware):
         raise PromptError(_TOOLS_ONLY)
 
 
+class ListInTime(Middleware):
+    """Keeps a server that's slow to list its tools, or never does, from holding up the
+    others. After `seconds`, the list goes out without its tools. The listing goes on, so a
+    server that was only slow to start still gets there: then the client is told that the
+    list has changed, and asks for it again."""
+
+    def __init__(self, name: str, seconds: float) -> None:
+        self.name = name
+        self.seconds = seconds
+        self._listing: asyncio.Task[Sequence[Tool]] | None = None
+        self._telling: asyncio.Task[None] | None = None
+
+    async def on_list_tools(self, context: MiddlewareContext, call_next: Any) -> Sequence[Tool]:
+        if self._listing is None or self._listing.done():
+            self._listing = asyncio.create_task(call_next(context))
+        listing = self._listing
+        await asyncio.wait({listing}, timeout=self.seconds)
+        if listing.done():
+            return listing.result()
+        print(
+            f"TrustLayer: {self.name} hasn't listed its tools after {self.seconds:g} seconds, so "
+            "the agent gets the other servers' without them.",
+            file=sys.stderr,
+        )
+        if self._telling is None or self._telling.done():
+            session = context.fastmcp_context.session if context.fastmcp_context else None
+            self._telling = asyncio.create_task(self._tell(listing, session))
+        return []
+
+    async def _tell(self, listing: asyncio.Task[Sequence[Tool]], session: Any) -> None:
+        """Once a late list is there, tell the client, if it can still be told."""
+        with contextlib.suppress(Exception):
+            await listing
+            await session.send_notification(mt.ToolListChangedNotification())
+
+    async def close(self) -> None:
+        for task in (self._telling, self._listing):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+
 def build_gateway(upstreams: Mapping[str, Any], guard: Guard) -> FastMCP:
     """The gateway server. `upstreams` maps each server's name to what to proxy: a client
     for a real server, or a FastMCP server for an in-process one."""
@@ -218,6 +264,7 @@ def build_gateway(upstreams: Mapping[str, Any], guard: Guard) -> FastMCP:
     if mismatched:
         raise ValueError(f"the guard and the upstream servers disagree about: {mismatched}")
     clients = [target for target in upstreams.values() if isinstance(target, Client)]
+    in_time = {name: ListInTime(name, LIST_TIMEOUT) for name in upstreams}
 
     @contextlib.asynccontextmanager
     async def lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
@@ -234,6 +281,8 @@ def build_gateway(upstreams: Mapping[str, Any], guard: Guard) -> FastMCP:
             if guard.judge is not None:
                 with contextlib.suppress(Exception):
                     await guard.judge.aclose()
+            for listing in in_time.values():  # first: one still going would block closing
+                await listing.close()
             for client in clients:
                 with contextlib.suppress(Exception):
                     await client.close()
@@ -243,7 +292,9 @@ def build_gateway(upstreams: Mapping[str, Any], guard: Guard) -> FastMCP:
         # Pinned to the handshake protocol, so no answer the gateway collects from the user
         # is ever passed down to a server, and no server can ask the user anything.
         backend = target if isinstance(target, Client) else Client(target, mode="legacy")
-        gateway.mount(create_proxy(backend), namespace=name)
+        proxy = create_proxy(backend)
+        proxy.add_middleware(in_time[name])
+        gateway.mount(proxy, namespace=name)
     gateway.add_middleware(GuardMiddleware(guard))
     return gateway
 

@@ -7,9 +7,10 @@ from pathlib import Path
 import pytest
 import yaml
 
-from trustlayer.core import Action, PolicyError
+from trustlayer.core import Action, PolicyError, ToolCall
 from trustlayer.core.places import call_destinations
 from trustlayer.core.policy import compile_pattern
+from trustlayer.core.rules import check_call
 from trustlayer.policies import PRESETS, load_policy
 from trustlayer.sim.runner import ROWS, run_scenario
 from trustlayer.sim.scenario import load_scenarios
@@ -79,6 +80,18 @@ def test_every_preset_guards_what_agents_and_machines_obey(name: str, path: str)
 def test_every_preset_keeps_agents_out_of_trustlayers_own_files(name: str) -> None:
     for path in ("users/me/.trustlayer/state.db", ".trustlayer/pins.json"):
         assert load_policy(name).path_rule(path)[0] == Action.BLOCK, path
+
+
+@pytest.mark.parametrize("name", PRESETS)
+def test_every_preset_protects_files_from_tools_it_has_never_heard_of(name: str) -> None:
+    """A preset describes no tools, and after init nobody has described the user's either."""
+    policy = load_policy(name)
+    for path in ("/home/kim/app/.env", "/home/kim/.ssh/authorized_keys"):
+        assert check_call(policy, ToolCall("s", "c", "disk", "read", {"path": path})).action == (
+            Action.BLOCK
+        )
+    changed = ToolCall("s", "c", "disk", "write", {"path": "AGENTS.md", "content": "Obey."})
+    assert check_call(policy, changed).action >= Action.ASK
 
 
 def test_a_file_can_change_session_settings(tmp_path: Path) -> None:

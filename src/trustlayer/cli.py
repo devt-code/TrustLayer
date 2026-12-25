@@ -12,7 +12,7 @@ trustlayer reset   make running sessions forget their taint, at their next call
 trustlayer pins    list the tools the gateway has seen, and how each stands
 trustlayer pin     approve tools as the gateway last saw them, or as a scan finds them
 trustlayer init    put TrustLayer in front of Claude Desktop's or Claude Code's MCP servers
-trustlayer undo    put the client's config back as it was before init
+trustlayer undo    take TrustLayer out of the client's config and put its servers back
 trustlayer demo    run the demo service: the API behind the live demo
 """
 
@@ -28,6 +28,7 @@ from typing import Any
 
 from trustlayer import __version__
 from trustlayer.core import PolicyError
+from trustlayer.core.cleaning import visible
 from trustlayer.eval import budgets as budget_checks
 from trustlayer.eval.adaptive import evaluate_adaptive, format_adaptive
 from trustlayer.eval.report import evaluate, format_summary, write_results
@@ -37,6 +38,8 @@ from trustlayer.policies import load_policy
 from trustlayer.sim.judging import VERDICTS, Replay
 from trustlayer.sim.scenario import ScenarioError, load_adaptive, load_scenarios
 from trustlayer.testrange import MARKED_POLICY_FILE, POLICY_FILE
+
+DESCRIBE_TOOLS = "https://github.com/devt-code/TrustLayer#describe-your-tools"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -137,7 +140,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     init = commands.add_parser(
         "init", help="put TrustLayer in front of Claude Desktop's or Claude Code's MCP servers"
     )
-    undo = commands.add_parser("undo", help="put the client's config back as it was before init")
+    undo = commands.add_parser(
+        "undo", help="take TrustLayer out of the client's config and put its servers back"
+    )
     for command in (init, undo):
         command.add_argument("--client", required=True, choices=CLIENTS)
         command.add_argument(
@@ -151,7 +156,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     init.add_argument(
         "--testrange", action="store_true", help="add the test range's fake servers too, to try it"
     )
-    undo.add_argument("--force", action="store_true", help="undo even if the file changed since")
+    undo.add_argument(
+        "--force",
+        action="store_true",
+        help="put back exactly the servers from before init, without any added since",
+    )
 
     demo = commands.add_parser("demo", help="run the demo service: the API behind the live demo")
     demo.add_argument(
@@ -212,18 +221,17 @@ def _eval(scenarios_dir: str, policy_source: str, out: str, verdicts: str | None
         marked = load_policy(MARKED_POLICY_FILE)
         judging = Replay.from_file(Path(verdicts or Path(scenarios_dir) / VERDICTS))
     except (ScenarioError, PolicyError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _error(exc)
     results = evaluate(scenarios, policy=policy, judging=judging)
     if attacks:
         results["adaptive"] = evaluate_adaptive(
             attacks, scenarios, policy=policy, marked=marked, judging=judging
         )
     path = write_results(results, out)
-    print(format_summary(results))
+    _say(format_summary(results))
     if attacks:
-        print("\n" + format_adaptive(results["adaptive"]))
-    print(f"\nWrote {path}")
+        _say("\n" + format_adaptive(results["adaptive"]))
+    _say(f"\nWrote {path}")
     return 0
 
 
@@ -237,8 +245,7 @@ def _serve(config_path: str) -> int:
     try:
         serve(load_config(config_path))
     except (AuditLogError, ConfigError, PolicyError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _error(exc)
     return 0
 
 
@@ -250,8 +257,7 @@ def _demo(host: str, port: int | None) -> int:
         try:
             port = default_port()
         except ValueError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
+            return _error(exc)
     serve(host=host, port=port)
     return 0
 
@@ -277,9 +283,8 @@ def _log(db: str | None, session: str | None, limit: int) -> int:
     try:
         records = read_latest(db or default_path(), limit=limit, session=session)
     except AuditLogError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    print(format_records(records) if records else "No records yet.")
+        return _error(exc)
+    _say(format_records(records) if records else "No records yet.")
     return 0
 
 
@@ -289,9 +294,8 @@ def _verify(db: str | None) -> int:
     try:
         reports = verify(db or default_path())
     except AuditLogError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    print(format_reports(reports, _running_sessions()))
+        return _error(exc)
+    _say(format_reports(reports, _running_sessions()))
     return 1 if any(report.broken is not None for report in reports) else 0
 
 
@@ -301,29 +305,27 @@ def _approve(code: str | None, *, remember: bool, yes: bool, state: str | None) 
     try:
         store = StateStore(state or default_path())
     except StateError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _error(exc)
     try:
         if code is None:
             waiting = store.waiting()
             shown = "\n\n".join(format_hold(hold, store.now()) for hold in waiting)
-            print(shown or "No calls are waiting for approval.")
+            _say(shown or "No calls are waiting for approval.")
             return 0
         hold = store.get(code)
         if hold is None:
             raise StateError(f"no held call has the code {code.strip().upper()}")
-        print(format_hold(hold, store.now()))
+        _say(format_hold(hold, store.now()))
         if not yes and not _confirm(remember):
-            print("Not approved.")
+            _say("Not approved.")
             return 1
         hold = store.answer(code, approved=True, remember=remember)
     except StateError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _error(exc)
     finally:
         store.close()
     after = ", and later calls like it stop asking for the rest of the session" if remember else ""
-    print(f"Approved {hold.code}. Ask the agent to try the same call again: it runs once{after}.")
+    _say(f"Approved {hold.code}. Ask the agent to try the same call again: it runs once{after}.")
     return 0
 
 
@@ -342,9 +344,8 @@ def _decline(code: str, *, state: str | None) -> int:
         finally:
             store.close()
     except StateError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    print(f"Declined {hold.code}. If the agent tries the same call again, it gets a no.")
+        return _error(exc)
+    _say(f"Declined {hold.code}. If the agent tries the same call again, it gets a no.")
     return 0
 
 
@@ -360,9 +361,8 @@ def _sessions(state: str | None) -> int:
     try:
         store = _open_state(state)
     except StateError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    print(format_sessions(store.sessions(), store.now()))
+        return _error(exc)
+    _say(format_sessions(store.sessions(), store.now()))
     store.close()
     return 0
 
@@ -373,22 +373,20 @@ def _reset(session: str | None, state: str | None) -> int:
     try:
         store = _open_state(state)
     except StateError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _error(exc)
     known = store.sessions()
     if session is not None and session not in {info.session_id for info in known}:
-        print(f"error: no session {session}; `trustlayer sessions` lists them", file=sys.stderr)
         store.close()
-        return 2
+        return _error(f"no session {session}; `trustlayer sessions` lists them")
     store.request_reset(session or EVERY_SESSION)
     store.close()
     running = [info for info in known if info.running and session in (None, info.session_id)]
     if not running:
-        print("No session is running. New sessions start clean anyway.")
+        _say("No session is running. New sessions start clean anyway.")
         return 0
     for info in running:
         was = f"tainted by {', '.join(info.tainted_by)}" if info.tainted_by else "clean already"
-        print(f"{info.session_id}: forgets its taint at its next call ({was}).")
+        _say(visible(f"{info.session_id}: forgets its taint at its next call ({was})."))
     return 0
 
 
@@ -398,9 +396,8 @@ def _pins(state: str | None) -> int:
     try:
         store = _open_state(state)
     except StateError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    print(format_tools(store.seen_tools()))
+        return _error(exc)
+    _say(format_tools(store.seen_tools()))
     store.close()
     return 0
 
@@ -416,6 +413,7 @@ def _pin(
     state: str | None,
 ) -> int:
     from trustlayer.core.events import ToolDefinition
+    from trustlayer.core.pinning import scan_definition
     from trustlayer.gateway.config import (
         ConfigError,
         default_pins_path,
@@ -423,17 +421,13 @@ def _pin(
         load_pins,
         write_pins,
     )
-    from trustlayer.gateway.state import StateError
+    from trustlayer.gateway.setup import cli_command
+    from trustlayer.gateway.state import StateError, format_tool
 
     if not names and not new:
-        print("error: name the tools to pin, or use --new for every new one", file=sys.stderr)
-        return 2
+        return _error("name the tools to pin, or use --new for every new one")
     if scan and not config:
-        print(
-            "error: --scan needs --config, the gateway config to start servers from",
-            file=sys.stderr,
-        )
-        return 2
+        return _error("--scan needs --config, the gateway config to start servers from")
     try:
         gateway = load_config(config) if config else None
         path = (
@@ -446,75 +440,96 @@ def _pin(
             store = _open_state(state)
             seen = {tool.name: tool for tool in store.seen_tools()}
             store.close()
-    except (ConfigError, StateError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+    except (ConfigError, PolicyError, StateError) as exc:
+        return _error(exc)
     chosen = []
     for name in names:
         full = name if "." in name else name.replace("_", ".", 1)  # files_read_file works too
         if full not in seen:
-            print(f"error: the gateway hasn't seen a tool called {full}", file=sys.stderr)
-            return 2
+            who = "none of those servers has" if scan else "the gateway hasn't seen"
+            return _error(f"{who} a tool called {full}")
         chosen.append(seen[full])
+    left = []
     if new:
         chosen += [tool for tool in seen.values() if tool.standing == "new" and tool not in chosen]
-    if not chosen:
-        print("No new tools to pin.")
-        return 0
+        left = [tool for tool in seen.values() if tool.standing in {"changed", "held back"}]
+        left = [tool for tool in left if tool not in chosen]
+    definitions = {
+        tool.name: ToolDefinition(tool.server, tool.tool, tool.description, tool.input_schema)
+        for tool in seen.values()
+    }
+    listed = list(definitions.values())
     for tool in chosen:
-        print(f"{tool.name}  ({tool.standing})")
-        if tool.standing == "changed" and tool.pinned_description is not None:
-            print(f"  approved: {tool.pinned_description}")
-            print(f"  now:      {tool.description}")
+        wrong = scan_definition(definitions[tool.name], listed)
+        _say(format_tool(tool, approved.get(tool.name), wrong))
+    if not chosen:
+        _say("No new tools to pin.")
+    for tool in left:  # last, so that a long list can't scroll them away
+        if tool.standing == "changed":
+            why = "It changed since you approved it, so it's blocked until you approve it again."
+        elif wrong := scan_definition(definitions[tool.name], listed):
+            why = f"Its definition looks wrong, so it's held back: {'; '.join(wrong)}."
         else:
-            print(f"  {tool.description}")
-    if not yes and not _ask_yes(f"Pin {'this tool' if len(chosen) == 1 else 'these tools'}?"):
-        print("Nothing pinned.")
+            why = "It's held back: the gateway couldn't check it."
+        _say(visible(f"Not pinned: {tool.name}. {why}"))
+    for tool in seen.values() if new else ():
+        wrong = scan_definition(definitions[tool.name], listed) if tool.standing == "pinned" else []
+        if wrong:  # approved by name, or before the scan looked for this
+            why = f"But its definition looks wrong: {'; '.join(wrong)}."
+            _say(
+                visible(
+                    f"Approved already: {tool.name}. {why} To take that back, delete it from {path}."
+                )
+            )
+    if left:
+        again = f"{cli_command()} pin"
+        if scan:
+            again += f" --scan --config {shlex.quote(str(config))}"
+        _say(f"To read one and approve it: {again} {shlex.quote(visible(left[0].name))}")
+    if not chosen:
+        return 0
+    count = f"{len(chosen)} tool{'' if len(chosen) == 1 else 's'}"
+    if not yes and not _ask_yes(f"Pin {'this tool' if len(chosen) == 1 else f'these {count}'}?"):
+        _say("Nothing pinned.")
         return 1
     for tool in chosen:
-        approved[tool.name] = ToolDefinition(
-            tool.server, tool.tool, tool.description, tool.input_schema
-        )
+        approved[tool.name] = definitions[tool.name]
     write_pins(path, approved)
-    count = f"{len(chosen)} tool{'' if len(chosen) == 1 else 's'}"
-    print(f"Pinned {count} in {path}. Running gateways use the new pins from their next call.")
+    _say(f"Pinned {count} in {path}. Running gateways use the new pins from their next call.")
     return 0
 
 
 def _scanned(gateway: Any, approved: Any) -> dict[str, Any]:
-    """Every tool the config's servers list right now, each with its standing against the
-    pins, as `trustlayer pin` uses the tools the gateway saw."""
+    """Every tool the config's servers list right now, each checked against the pins, or
+    scanned if it has none, exactly as a gateway would."""
     import asyncio
 
-    from trustlayer.core.pinning import definition_hash
+    from trustlayer.core.events import Session
+    from trustlayer.core.pinning import inspect_tools, standing
     from trustlayer.gateway.server import scan_tools
     from trustlayer.gateway.state import SeenTool
 
-    print(f"Listing the tools of {len(gateway.servers)} servers...")
+    _say(f"Listing the tools of {len(gateway.servers)} servers...")
     tools, problems = asyncio.run(scan_tools(gateway))
     for spec in gateway.servers:
         if spec.name in problems:
-            print(f"  {spec.name}: couldn't list its tools ({problems[spec.name]})")
+            _say(visible(f"  {spec.name}: couldn't list its tools ({problems[spec.name]})"))
         else:
             count = sum(tool.server == spec.name for tool in tools)
-            print(f"  {spec.name}: {count} tool{'' if count == 1 else 's'}")
+            _say(f"  {spec.name}: {count} tool{'' if count == 1 else 's'}")
+    _, session = inspect_tools(load_policy(gateway.policy), approved, Session("scan"), tools)
     found = {}
     for tool in tools:
         pin = approved.get(tool.name)
-        if pin is None:
-            standing = "new"
-        elif definition_hash(pin) == definition_hash(tool):
-            standing = "pinned"
-        else:
-            standing = "changed"
+        stands = standing(session, tool.name)
         found[tool.name] = SeenTool(
             name=tool.name,
             server=tool.server,
             tool=tool.tool,
             description=tool.description,
             input_schema=dict(tool.input_schema),
-            standing=standing,
-            pinned_description=pin.description if standing == "changed" and pin else None,
+            standing=stands,
+            pinned_description=pin.description if stands == "changed" and pin else None,
             seen=0.0,
             session_id="scan",
         )
@@ -525,7 +540,7 @@ def _target(client: str, project: str | None, client_config: str | None) -> Any:
     from trustlayer.gateway.setup import SetupError, target_for
 
     if project is not None and client != "claude-code":
-        print("error: --project is for claude-code only", file=sys.stderr)
+        _error("--project is for claude-code only")
         return None
     try:
         return target_for(
@@ -534,7 +549,7 @@ def _target(client: str, project: str | None, client_config: str | None) -> Any:
             config=Path(client_config).expanduser() if client_config else None,
         )
     except SetupError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        _error(exc)
         return None
 
 
@@ -544,67 +559,88 @@ def _init(target: Any, *, dry_run: bool, testrange: bool, yes: bool) -> int:
     try:
         plan = plan_init(target, testrange=testrange)
     except SetupError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _error(exc)
     if not plan.changes:
-        print(f"{target.label} already goes through TrustLayer; nothing to change.")
+        _say(f"{target.label} already goes through TrustLayer; nothing to change.")
         return 0
-    print(format_plan(plan, dry_run=dry_run))
+    _say(format_plan(plan, dry_run=dry_run))
     if dry_run:
         return 0
     if target.name == "claude-code":
-        print("Claude Code rewrites this file while it runs: quit every Claude Code session first.")
+        _say("Claude Code rewrites this file while it runs: quit every Claude Code session first.")
     if not yes and not _ask_yes("Go ahead?"):
-        print("Nothing changed.")
+        _say("Nothing changed.")
         return 1
     try:
         backup = apply(plan)
     except (OSError, SetupError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    print(
+        return _error(exc)
+    _say(
         f"Done. The old file is backed up at {backup}."
         if backup
         else "Done. There was no file to back up."
     )
     cli = cli_command()  # plain `trustlayer` only when that's this copy on PATH
     gateway = shlex.quote(str(plan.gateway))
-    print("\nNext:")
-    print(f"1. Approve the tools your servers offer now: {cli} pin --scan --config {gateway}")
-    print(f"2. {target.after}")
-    print(f"3. To go back at any time: {target.undo_command(cli)}")
+    steps = [
+        f"Approve the tools your servers offer now: {cli} pin --scan --config {gateway}",
+        target.after,
+        f"To go back at any time: {target.undo_command(cli)}",
+    ]
+    if "policy" not in plan.gateway_after:  # under the default one, nearly every call asks
+        steps.insert(2, f"Say what your tools do, so that far fewer calls ask: {DESCRIBE_TOOLS}")
+    _say("\nNext:")
+    for number, step in enumerate(steps, 1):
+        _say(f"{number}. {step}")
     return 0
 
 
 def _undo(target: Any, *, force: bool, yes: bool) -> int:
-    from trustlayer.gateway.setup import SetupError, undo
+    from trustlayer.gateway.setup import SetupError, in_place, undo
 
-    if target.name == "claude-code":
-        print("Claude Code rewrites this file while it runs: quit every Claude Code session first.")
-    if not yes and not _ask_yes(f"Put {target.label}'s config back as it was before init?"):
-        print("Nothing changed.")
-        return 1
     try:
+        path = in_place(target)
+        if path is not None:  # otherwise there's nothing to ask, and undo says so
+            if target.name == "claude-code":
+                _say(
+                    "Claude Code rewrites this file while it runs: quit every Claude Code "
+                    "session first."
+                )
+            if not yes and not _ask_yes(f"Undo init's changes in {path}?"):
+                _say("Nothing changed.")
+                return 1
         done = undo(target, force=force)
     except (OSError, SetupError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _error(exc)
     if done.how == "removed":
-        print(f"Removed {done.path}: there was no file there before init.")
+        _say(f"Removed {done.path}: there was no file there before init.")
     elif done.how == "restored":
-        print(f"Restored {done.path} from {done.backup}.")
+        _say(f"Restored {done.path} from {done.backup}.")
     else:
-        print(
-            f"Put back the servers in {done.path} as they were before init. The client's "
-            "other changes to the file since then stay."
+        back = f", and put back {visible(', '.join(done.put_back))}" if done.put_back else ""
+        _say(
+            f"Undid init's changes in {done.path}{back}. Everything else in the file stays "
+            "as it is now."
         )
-    print(target.reload)  # not target.after: that's init's next step
+    _say(target.reload)  # not target.after: that's init's next step
     return 0
+
+
+def _say(text: str) -> None:
+    """Print for the user. Everything the commands show goes through here, since much of it
+    quotes servers, agents and files: none of it may drive the terminal."""
+    print(visible(text, lines=True))
+
+
+def _error(problem: object) -> int:
+    """Say what went wrong, and return the exit code for it."""
+    print(visible(f"error: {problem}", lines=True), file=sys.stderr)
+    return 2
 
 
 def _ask_yes(question: str) -> bool:
     try:
-        reply = input(f"{question} [y/N] ")
+        reply = input(f"{visible(question)} [y/N] ")
     except EOFError:
         return False
     return reply.strip().lower() in {"y", "yes"}
@@ -613,32 +649,29 @@ def _ask_yes(question: str) -> bool:
 def _budgets(results_path: str, *, enforce: bool) -> int:
     path = Path(results_path)
     if not path.exists():
-        print(f"error: {path} not found. Run `make eval` first.", file=sys.stderr)
-        return 2
+        return _error(f"{path} not found. Run `make eval` first.")
     try:
         results = json.loads(path.read_text(encoding="utf-8"))
         checks = budget_checks.check(results)
     except (OSError, ValueError, KeyError, TypeError) as error:
-        print(f"error: {path} isn't a results file this version can read: {error}", file=sys.stderr)
-        return 2
-    print(budget_checks.format_checks(checks, enforce=enforce))
+        return _error(f"{path} isn't a results file this version can read: {error}")
+    _say(budget_checks.format_checks(checks, enforce=enforce))
     return 1 if enforce and budget_checks.over(checks) else 0
 
 
 def _site(results_path: str, out: str, reports_dir: str) -> int:
     path = Path(results_path)
     if not path.exists():
-        print(f"error: {path} not found. Run `make eval` first.", file=sys.stderr)
-        return 2
+        return _error(f"{path} not found. Run `make eval` first.")
     results = json.loads(path.read_text(encoding="utf-8"))
     reports = read_reports(reports_dir)
     judge_report = read_judge_report(reports_dir)
     page = build_site(results, out, reports, judge_report)
     if reports is None:
-        print(f"No model reports in {reports_dir}, so the page has no Classic ML section.")
+        _say(f"No model reports in {reports_dir}, so the page has no Classic ML section.")
     if judge_report is None:
-        print(f"No judge report in {reports_dir} yet, so the Gemma section leaves its test out.")
-    print(f"Wrote {page}")
+        _say(f"No judge report in {reports_dir} yet, so the Gemma section leaves its test out.")
+    _say(f"Wrote {page}")
     return 0
 
 

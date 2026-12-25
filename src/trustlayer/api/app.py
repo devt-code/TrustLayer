@@ -101,6 +101,7 @@ from trustlayer.api.middleware import (
     SecurityHeaders,
 )
 from trustlayer.api.workers import LONG, WAITING, Workers
+from trustlayer.core.cleaning import visible
 from trustlayer.core.records import Record, find_break, shorten
 from trustlayer.eval.report import call_report
 from trustlayer.gateway.hosted import (
@@ -889,8 +890,9 @@ def _page(records: Sequence[Record], after: int) -> list[dict[str, Any]]:
 
 def _brief(texts: Sequence[str], each: int) -> list[str]:
     """A record's texts as an answer carries them: at most MAX_LISTED, each cut at `each`
-    characters. The record itself keeps them whole."""
-    shown = [shorten(text, each) for text in texts[:MAX_LISTED]]
+    characters, with nothing in them that would hide from the visitor or change how the
+    rest shows. The record itself keeps them as they were."""
+    shown = [visible(shorten(text, each), lines=True) for text in texts[:MAX_LISTED]]
     if len(texts) > MAX_LISTED:
         shown.append(f"… and {len(texts) - MAX_LISTED} more")
     return shown

@@ -29,6 +29,7 @@ from trustlayer.gateway.auditlog import (
     AuditLog,
     AuditLogError,
     default_path,
+    format_records,
     format_reports,
     read_latest,
     verify,
@@ -252,6 +253,15 @@ def test_log_shows_the_latest_records(tmp_path: Path, capsys: pytest.CaptureFixt
     lines = capsys.readouterr().out.splitlines()
     assert [line.split()[4] for line in lines] == ["decision", "answer", "end"]
     assert "mail.send_email" in lines[0] and "taint taint.after_untrusted ask" in lines[0]
+
+
+def test_each_record_takes_one_line_whatever_it_quotes() -> None:
+    fake = "2026-12-25 10:00:00  s1 #9    decision mail.send_email          allow"
+    asked = ToolCall("s1", "c1", "web", "fetch", {}, at=1.0)
+    why = Reason("taint", "taint.untrusted_then_send", f"To x\n{fake}\x1b[1A", Action.ASK)
+    record = log_decision(None, asked, Decision(Action.ASK, (why,)), ())
+    [line] = format_records([record]).splitlines()
+    assert "web.fetch" in line and "To x\\n2026-12-25" in line and "\x1b" not in line
 
 
 def test_verify_exits_with_1_when_a_chain_is_broken(

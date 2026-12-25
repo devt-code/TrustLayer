@@ -31,6 +31,7 @@ from trustlayer.core.places import (
     is_file_url,
     is_place,
     names_people,
+    normalize_path,
     other_recipients,
 )
 
@@ -248,6 +249,46 @@ def paths_of(policy: Policy, call: ToolCall) -> tuple[str, ...]:
         if any(_within(name, path) for path in rule.paths)
         or (rule.destination and _within(name, rule.destination) and is_file_url(text))
     )
+
+
+# What arguments that hold a file are called, by the words of their names, as in filePath...
+_FILE_WORDS = frozenset(
+    "path paths file files filename filenames filepath filepaths dir dirs directory directories "
+    "folder folders source destination src dst target root cwd location".split()
+)
+# ...and those that hold text, by the last word, as in fileContent: ".env" can be a line there.
+_TEXT_WORDS = frozenset(
+    "content contents text body message query description title data value comment summary note "
+    "command code script str string".split()
+)
+_WORDS = re.compile(r"[A-Z]?[a-z]+|[A-Z]+")
+_STARTS_LIKE_A_PATH = re.compile(r"(?:~|\.{1,2}|[A-Za-z]:)?(?:/(?![/*\s])|\\)[^\n]*")
+_SCHEME = re.compile(r"([a-z][a-z0-9+.-]*:)//", re.IGNORECASE)
+
+
+def likely_paths(call: ToolCall) -> tuple[str, ...]:
+    """What could be a file among the arguments of a tool no policy describes: a text under a
+    name like `file_path`, and under any other name that isn't one for text, one that starts
+    like a path or holds no space. It's a guess, so only the policy's lists of files use it.
+    A web address isn't one: https://docs.example/secrets/ opens nothing here."""
+    found: list[str] = []
+    for name, text in call.argument_texts(keys=True):
+        text = text.strip()
+        words = [w.lower() for w in _WORDS.findall(name.removesuffix(".*").rpartition(".")[2])]
+        if words and words[-1] in _TEXT_WORDS:
+            continue
+        named = not _FILE_WORDS.isdisjoint(words)
+        if named or _STARTS_LIKE_A_PATH.fullmatch(text) or not any(map(str.isspace, text)):
+            if not _is_web_address(text):
+                found.append(text)
+    return tuple(dict.fromkeys(found))
+
+
+def _is_web_address(text: str) -> bool:
+    """Whether a text is a URL and nothing else. Read as a path, https://../.env leads to .env,
+    so a file server might open that one."""
+    scheme = _SCHEME.match(text)
+    return bool(scheme) and normalize_path(text).startswith(f"{scheme[1].lower()}/")
 
 
 def destinations_of(policy: Policy, call: ToolCall) -> tuple[str, ...]:

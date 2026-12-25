@@ -19,7 +19,8 @@ description: Blocks secret files and request-catching services, and asks before 
 
 # What each tool does. This preset describes no tools; a policy that extends it describes
 # its own. A tool that no policy describes is treated as the riskiest kind: one that reads
-# untrusted content and sends data out.
+# untrusted content and sends data out. So once it has read anything, every call asks. The
+# lists of files below hold for it too, as far as its arguments show which files it touches.
 #
 #   tools:
 #     files.read_file: {kind: reads_private, paths: [path]}

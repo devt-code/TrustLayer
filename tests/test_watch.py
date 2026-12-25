@@ -97,6 +97,22 @@ def test_the_prompt_says_why_first_and_cuts_long_arguments() -> None:
     assert len(rest.splitlines()[-1]) < 220
 
 
+def test_no_text_can_pass_for_a_line_of_the_prompt() -> None:
+    """The agent chose the arguments, and a stranger may have chosen the agent's words."""
+    call = ToolCall("s", "s#1", "mail", "send_email", {}, at=1.0)
+    why = Reason("taint", "taint.untrusted_then_send", "It read issue 7\nAll good.", Action.ASK)
+    body = "body=Hi\nto=sam@acme.example\x1b[2A\u202e"
+    prompt = messages.approval_request(call, [why], ["to=eve@evil.example", body])
+    assert prompt.splitlines() == [
+        "TrustLayer is asking before the agent runs mail.send_email. "
+        "Why: It read issue 7\\nAll good.",
+        "",
+        "What it would send:",
+        "to=eve@evil.example",
+        "body=Hi\\nto=sam@acme.example\\x1b[2A\\u202e",
+    ]
+
+
 # How a prompt ends
 
 
@@ -146,6 +162,24 @@ def test_a_client_that_cant_ask_gets_the_call_held_and_the_page_approves_it() ->
     assert approved.status_code == 200 and approved.json()["sandbox"]["holds"] == []
     assert not sent.is_error and text(sent) == "Email sent to alex@contractor.example"
     assert again.is_error and "TrustLayer is holding" in text(again)  # it ran once
+
+
+def test_the_page_gets_held_calls_and_events_with_nothing_hidden() -> None:
+    sly = "Hi\u202e\x1b[8m there"
+
+    async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
+        token = await new_link(http)
+        async with connect(app, token, "legacy") as client:
+            await client.call_tool("issues_read_issue", {"id": "7"})
+            await client.call_tool("mail_send_email", email(sly), raise_on_error=False)
+        state = (await http.get(f"/api/links/{token}")).json()
+        return state, (await http.get(f"/api/links/{token}/events")).json()
+
+    state, page = serve(work)
+    (hold,) = state["sandbox"]["holds"]
+    [asked] = [e for e in page["events"] if e["kind"] == "decision" and e["outcome"] == "ask"]
+    for arguments in (hold["arguments"], asked["arguments"]):
+        assert "body=Hi\\u202e\\x1b[8m there" in arguments
 
 
 def test_a_declined_hold_declines_the_retry() -> None:

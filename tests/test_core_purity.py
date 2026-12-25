@@ -82,3 +82,18 @@ def test_the_checker_catches_bad_imports() -> None:
     assert _problem("dataclasses") is None
     assert _problem("numpy.linalg") is None
     assert _problem("trustlayer.core.events") is None
+
+
+def test_the_commands_print_only_text_made_safe_for_a_terminal() -> None:
+    """Much of what the commands show quotes servers, agents and files. `_say`, `_error` and
+    `_ask_yes` are the only ways out, and each writes out whatever could drive a terminal."""
+    tree = ast.parse((CORE.parent / "cli.py").read_text(encoding="utf-8"))
+    ways_out = set()
+    for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
+        called = [node for node in ast.walk(function) if isinstance(node, ast.Call)]
+        for call in called:
+            if isinstance(call.func, ast.Name) and call.func.id in {"print", "input"}:
+                ways_out.add(function.name)
+                names = {node.id for node in ast.walk(call.args[0]) if isinstance(node, ast.Name)}
+                assert "visible" in names, f"{function.name} prints a text as it came"
+    assert ways_out == {"_say", "_error", "_ask_yes"}

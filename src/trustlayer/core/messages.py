@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from trustlayer.core.cleaning import visible
 from trustlayer.core.events import Action, Reason, ToolCall
 from trustlayer.core.records import shorten
 
@@ -37,12 +38,12 @@ def approval_prompt(call: ToolCall, reasons: Sequence[Reason]) -> str:
 def approval_request(call: ToolCall, reasons: Sequence[Reason], arguments: Sequence[str]) -> str:
     """The question put to the user in the client's own prompt: why TrustLayer asks first,
     since some clients run the lines together, then what the call would send, secrets
-    masked and each argument cut short."""
-    cut = (shorten(argument, PROMPT_ARGUMENT) for argument in arguments)
+    masked and each argument cut short, on a line of its own that can't pass for another."""
+    cut = (visible(shorten(argument, PROMPT_ARGUMENT)) for argument in arguments)
     shown = "\n".join(cut) or "(no arguments)"
     return (
-        f"TrustLayer is asking before the agent runs {call.name}. "
-        f"Why: {_why(reasons, Action.ASK)}\n\nWhat it would send:\n{shown}"
+        f"TrustLayer is asking before the agent runs {visible(call.name)}. "
+        f"Why: {visible(_why(reasons, Action.ASK))}\n\nWhat it would send:\n{shown}"
     )
 
 

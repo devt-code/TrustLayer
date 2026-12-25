@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from trustlayer.core.cleaning import visible
 from trustlayer.core.records import Break, Record, find_break
 
 SCHEMA = "1"
@@ -208,17 +209,19 @@ def verify(path: str | Path) -> list[ChainReport]:
 
 
 def format_records(records: Sequence[Record]) -> str:
-    """One line per record: when, which session, what was decided, and the first reason."""
+    """One line per record, whatever it quotes: when, which session, what was decided, and
+    the first reason."""
     lines = []
     for record in records:
         when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record.at))
         why = record.reasons[0] if record.reasons else ""
         if len(why) > 100:
             why = why[:99] + "…"
-        lines.append(
+        line = (
             f"{when}  {record.session_id} #{record.seq:<4} {record.kind:<8} "
-            f"{record.tool or '-':<24} {record.outcome:<12} {why}".rstrip()
+            f"{record.tool or '-':<24} {record.outcome:<12} {why}"
         )
+        lines.append(visible(line.rstrip()))
     return "\n".join(lines)
 
 

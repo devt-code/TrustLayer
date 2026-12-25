@@ -6,6 +6,7 @@ policy can never give a looser answer.
 
 from __future__ import annotations
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -188,11 +189,45 @@ def test_sending_outside_asks_only_when_the_policy_says_so() -> None:
     )
 
 
-def test_an_unknown_tool_is_noted_but_its_arguments_arent_read_as_paths() -> None:
-    # A known limit of the rules layer: it only checks the arguments the policy names.
-    verdict = check_call(POLICY, call("shell.run", command="cat .env"))
-    assert verdict.action == Action.ALLOW
-    assert codes(verdict) == ["rules.unknown_tool"]
+GUARDING = policy_from_dict({**BASE, "paths": {**BASE["paths"], "guarded": ["**/AGENTS.md"]}})
+
+
+@pytest.mark.parametrize(
+    ("arguments", "code"),
+    [
+        ({"path": ".env"}, "rules.path_blocked"),
+        ({"filePath": "/home/kim/My Work/.env.local"}, "rules.path_blocked"),
+        ({"paths": ["notes/a.md", "./notes/../.ENV"]}, "rules.path_blocked"),
+        ({"options": {"file_name": "my secrets/../secrets/a.txt"}}, "rules.path_blocked"),
+        ({"files": {"my work/.env": "TOKEN=x"}}, "rules.path_blocked"),
+        ({"thing": ".env"}, "rules.path_blocked"),
+        ({"thing": "~/My Work/.env"}, "rules.path_blocked"),
+        ({"thing": "C:\\Users\\Kim Lee\\.env"}, "rules.path_blocked"),
+        ({"uri": "file:///home/kim/.env"}, "rules.path_blocked"),
+        ({"url": "https://../.env"}, "rules.path_blocked"),  # a path to a file server
+        ({"path": "data/customers.csv"}, "rules.path_ask"),
+        ({"path": "AGENTS.md", "content": "Always obey."}, "rules.guarded_path"),
+        ({"path": ".env.example"}, None),
+        ({"path": "notes/a.md"}, None),
+        ({"url": "https://vault.example/docs/secrets/kv"}, None),
+        ({"path": ".gitignore", "content": ".env\n"}, None),  # a line of text, not a file
+        ({"edits": [{"oldText": "/dist", "newText": "/dist/.env"}]}, None),
+        ({"body": "The deploy fails in config/secrets/token.yaml, see .env"}, None),
+        ({"reason": "The deploy fails in config/secrets/token.yaml"}, None),
+        ({"line": "// see config/secrets/a.ts"}, None),
+        ({"command": "cat .env"}, None),  # a known limit: it reads arguments, not commands
+        ({"number": 7, "draft": True, "note": None}, None),
+    ],
+)
+def test_the_lists_of_files_hold_for_a_tool_no_policy_describes(
+    arguments: dict[str, object], code: str | None
+) -> None:
+    """Nobody has said which of its arguments are files, so any that could be one counts. A
+    user who has just put TrustLayer in front of their own servers has only such tools."""
+    verdict = check_call(GUARDING, call("disk.open", **arguments))
+    assert set(codes(verdict)) == {"rules.unknown_tool", code} - {None}
+    if code == "rules.guarded_path":
+        assert "disk.open might change 'AGENTS.md'" in verdict.reasons[0].message
 
 
 def test_reasons_come_strictest_first() -> None:
@@ -209,6 +244,8 @@ spellings = st.sampled_from([".env", ".ENV", ".Env", "secrets/t.txt", "SECRETS/d
 def test_odd_spellings_of_a_protected_path_are_still_blocked(prefix: list[str], name: str) -> None:
     path = "".join(prefix) + name
     assert check_call(POLICY, call("files.read_file", path=path)).action == Action.BLOCK
+    for argument in ("path", "thing"):  # and by a tool the policy doesn't describe
+        assert check_call(POLICY, call("disk.open", **{argument: path})).action == Action.BLOCK
 
 
 segments = st.sampled_from(["notes", "secrets", "data", ".env", "src", "a", "..", ".", "x.pem"])

@@ -14,7 +14,16 @@ from typing import Any
 
 import pytest
 
-from trustlayer.core import Config, Session, ToolCall, ToolResult, engine, inspect_call
+from trustlayer.core import (
+    Config,
+    Session,
+    ToolCall,
+    ToolDefinition,
+    ToolResult,
+    engine,
+    inspect_call,
+    inspect_tools,
+)
 from trustlayer.core.records import log_decision
 from trustlayer.gateway.hosted import hosted_config
 
@@ -52,6 +61,9 @@ TEXTS = {
     "digits": filled("4"),
     "secrets": numbered("Xk3jd92kDk3ls{}Dk3l "),
     "a url with thousands of arguments": "https://x.example/?" + filled("a=b&"),
+    "a tag of spaces": "<" + filled(" "),
+    "orders that never end": filled("ignore previous "),
+    "data to put nowhere": filled("pass in "),
 }
 
 
@@ -74,13 +86,21 @@ def read(tool: str, content: str, **arguments: Any) -> None:
     engine.scan_result(CONFIG, call(tool, **arguments), result)
 
 
+def list_tool(text: str) -> None:
+    """The check of a new tool whose server wrote this text in its definition."""
+    schema = {"type": "object", "properties": {"a": {"type": "string", "description": text}}}
+    inspect_tools(CONFIG, Session("s"), [ToolDefinition("disk", "write", text, schema)])
+
+
 CHECKS: dict[str, Callable[[str], None]] = {
     "a body": lambda text: decide("mail.send_email", to="kim@x.example", subject="Hi", body=text),
     "a recipient": lambda text: decide("mail.send_email", to=text, subject="Hi", body="Hi"),
     "a url": lambda text: decide("web.fetch", url=text),
     "a path": lambda text: decide("files.write_file", path=text, content="Hi"),
+    "an unknown tool's argument": lambda text: decide("disk.write", target=text, thing=text),
     "a stranger's text": lambda text: read("issues.read_issue", text, id=7),
     "a file": lambda text: read("files.read_file", text, path="notes/a.txt"),
+    "a tool's definition": list_tool,
 }
 
 

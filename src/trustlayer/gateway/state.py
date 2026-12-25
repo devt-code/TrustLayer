@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -43,6 +44,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from trustlayer.core.cleaning import visible
+from trustlayer.core.events import ToolDefinition
 from trustlayer.gateway.auditlog import trustlayer_home
 
 STATE_FILE = "state.db"
@@ -54,6 +57,8 @@ TOUCH_SECONDS = 5.0  # how often a session's "last seen" time is written, at mos
 CODE_LENGTH = 6
 MAX_WAITING = 20  # held calls one session can have waiting for an answer
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0, O, 1 or I
+LINE = 110  # characters of a tool's description `trustlayer pins` shows
+SHOWN_BEFORE = 30  # of those, how many come before the place where two descriptions part
 
 _CREATE = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -501,7 +506,7 @@ def format_sessions(sessions: Sequence[SessionInfo], now: float) -> str:
             lines.append(f"  approved for the rest of the session: {', '.join(info.approved)}")
         if info.judge is not None:
             lines.append(f"  judge: {format_judge(info.judge)}")
-    return "\n".join(lines)
+    return "\n".join(visible(line) for line in lines)
 
 
 def format_judge(totals: Mapping[str, Any]) -> str:
@@ -537,28 +542,117 @@ def format_tools(tools: Sequence[SeenTool]) -> str:
     for tool in tools:
         lines.append(f"{tool.name:<32} {tool.standing}")
         if tool.standing == "changed" and tool.pinned_description is not None:
-            lines.append(f"  approved: {_short(tool.pinned_description)}")
-            lines.append(f"  now:      {_short(tool.description)}")
+            if tool.pinned_description == tool.description:
+                lines.append("  its arguments changed; `trustlayer pin` shows how")
+                continue
+            old, new = _flat(tool.pinned_description), _flat(tool.description)
+            start = max(0, _same_until(old, new) - SHOWN_BEFORE)
+            lines.append(f"  approved: {_short(old, start)}")
+            lines.append(f"  now:      {_short(new, start)}")
         elif tool.standing in {"new", "held back"}:
-            lines.append(f"  {_short(tool.description)}")
+            lines.append(f"  {_short(_flat(tool.description))}")
+    return "\n".join(visible(line) for line in lines)
+
+
+def format_tool(
+    tool: SeenTool, approved: ToolDefinition | None = None, wrong: Sequence[str] = ()
+) -> str:
+    """A tool as `trustlayer pin` shows it before the user approves it: everything its
+    definition tells the agent, and `wrong`, what the scan found in it. For a changed tool,
+    `approved` is the definition it had, and only what's different is shown."""
+    lines = [visible(f"{tool.name}  ({tool.standing})")]
+    if wrong:
+        lines.append(visible(f"  Looks wrong: {'; '.join(wrong)}."))
+    now = _arguments(tool.input_schema)
+    if tool.standing != "changed" or approved is None:
+        lines += _block(tool.description.strip() or "none", "description: ")
+        lines += [line for text in now.values() for line in _block(text, "argument ")]
+        return "\n".join(lines)
+    if approved.description == tool.description:
+        lines.append("  The description is the same.")
+    else:
+        lines += _block(approved.description, "approved: ")
+        lines += _block(tool.description, "now:      ")
+    before = _arguments(approved.input_schema)
+    for name in [*before, *(name for name in now if name not in before)]:
+        if name not in now:
+            lines += _block(before[name], "argument gone: ")
+        elif name not in before:
+            lines += _block(now[name], "new argument: ")
+        elif before[name] != now[name]:
+            lines += _block(before[name], "argument approved: ")
+            lines += _block(now[name], "argument now:      ")
     return "\n".join(lines)
 
 
-def _short(text: str, limit: int = 110) -> str:
-    flat = " ".join(text.split())
-    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+def _arguments(schema: Mapping[str, Any]) -> dict[str, str]:
+    """Everything an argument schema says, by argument: its type, whether it's required, its
+    description, and the rest as JSON. What isn't about one argument comes last, under ""."""
+    properties = schema.get("properties")
+    properties = properties if isinstance(properties, Mapping) else {}
+    required = schema.get("required")
+    required = required if isinstance(required, list) else []
+    shown = {}
+    for name, about in properties.items():
+        rest = dict(about) if isinstance(about, Mapping) else {"schema": about}
+        kind, description = rest.pop("type", None), rest.pop("description", None)
+        if _flat(str(rest.get("title", name))).lower() == name.replace("_", " ").lower():
+            rest.pop("title", None)  # it only repeats the name
+        details = [kind] if isinstance(kind, str) else [] if kind is None else [json.dumps(kind)]
+        details += ["required"] if name in required else []
+        text = f"{name} ({', '.join(details)})" if details else str(name)
+        text += "" if description is None else f": {description}"
+        shown[name] = text + (f"  {_json(rest)}" if rest else "")
+    other = {
+        key: value
+        for key, value in schema.items()
+        if key not in {"properties", "required", "type", "additionalProperties", "$schema"}
+        and not (key == "title" and re.fullmatch(r"\w{1,80}", str(value)))
+    }
+    if other:
+        shown[""] = f"schema: {_json(other)}"
+    return shown
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _block(text: str, label: str = "") -> list[str]:
+    """A text that can hold line breaks, for the terminal. Every line after the first is
+    marked, so none of them can pass for a line of TrustLayer's own."""
+    first, *rest = visible(text, lines=True).split("\n")
+    return [f"  {label}{first}", *(f"  | {line}".rstrip() for line in rest)]
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _short(flat: str, start: int = 0) -> str:
+    """A line's worth of a text, from `start` on."""
+    cut = f"…{flat[start:]}" if start else flat
+    return cut if len(cut) <= LINE else cut[: LINE - 1] + "…"
+
+
+def _same_until(one: str, other: str) -> int:
+    """How many characters two texts start with alike."""
+    return len(os.path.commonprefix([one, other]))
 
 
 def format_hold(hold: Hold, now: float) -> str:
     """A held call as `trustlayer approve` shows it: what it would do, and why TrustLayer
-    asked. Arguments and reasons come masked, as the audit log keeps them."""
+    asked. Arguments and reasons come masked, as the audit log keeps them. The agent chose
+    the arguments, names included, so each line of theirs is marked as an argument's."""
     if hold.status == "waiting" and hold.expires > now:
         state = f"waiting, {hold.minutes_left(now)} minutes left"
     elif hold.status == "waiting":
         state = "expired"
     else:
         state = hold.status
-    lines = [f"{hold.code}  {hold.tool}  {state}"]
-    lines += [f"  {argument}" for argument in hold.arguments] or ["  (no arguments)"]
-    lines += [f"  Why: {reason}" for reason in hold.reasons]
+    lines = [visible(f"{hold.code}  {hold.tool}  {state}")]
+    lines += [line for argument in hold.arguments for line in _block(argument, "argument ")]
+    if not hold.arguments:
+        lines.append("  (no arguments)")
+    lines += [visible(f"  Why: {reason}") for reason in hold.reasons]
     return "\n".join(lines)

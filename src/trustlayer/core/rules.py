@@ -11,7 +11,7 @@ from __future__ import annotations
 from trustlayer.core.cleaning import cut
 from trustlayer.core.events import Action, Reason, ToolCall, Verdict
 from trustlayer.core.places import normalize_path
-from trustlayer.core.policy import Policy, destinations_of, paths_of
+from trustlayer.core.policy import Policy, destinations_of, likely_paths, paths_of
 
 LAYER = "rules"
 SHOWN = 100  # characters of a path or a destination shown in a message
@@ -21,7 +21,7 @@ def check_call(policy: Policy, call: ToolCall) -> Verdict:
     """What the rules say about one call. Reasons come strictest first."""
     rule = policy.tool_rule(call.name)
     kinds = policy.kinds_of(call.name)
-    paths = paths_of(policy, call)
+    paths = likely_paths(call) if rule is None else paths_of(policy, call)
     reasons: list[Reason] = []
 
     if rule is None:
@@ -34,7 +34,8 @@ def check_call(policy: Policy, call: ToolCall) -> Verdict:
             )
         )
 
-    guarded = _guarded(policy, call, paths) if kinds & {"writes", "destructive"} else None
+    may_change = rule is None or not kinds.isdisjoint({"writes", "destructive"})
+    guarded = _guarded(policy, call, paths) if may_change else None
     if guarded is not None:
         reasons.append(guarded)
     elif "destructive" in kinds:
@@ -61,7 +62,9 @@ def check_call(policy: Policy, call: ToolCall) -> Verdict:
 def _guarded(policy: Policy, call: ToolCall, paths: tuple[str, ...]) -> Reason | None:
     """The reason when a call would change a file the policy guards, such as one that gives
     agents orders or runs on its own. A write like that counts as destructive (P4), and a
-    disposable folder doesn't make an exception for it."""
+    disposable folder doesn't make an exception for it. A tool the policy doesn't describe
+    might only read the file, but nothing says so."""
+    would = "might" if policy.tool_rule(call.name) is None else "would"
     for raw in paths:
         pattern = policy.guarded_pattern(normalize_path(raw))
         if pattern is None:
@@ -74,7 +77,7 @@ def _guarded(policy: Policy, call: ToolCall, paths: tuple[str, ...]) -> Reason |
         return Reason(
             LAYER,
             "rules.guarded_path",
-            f"{call.name} would change {raw[:SHOWN]!r}, which the policy guards "
+            f"{call.name} {would} change {raw[:SHOWN]!r}, which the policy guards "
             f"({pattern.text}), {then}.",
             policy.destructive,
         )

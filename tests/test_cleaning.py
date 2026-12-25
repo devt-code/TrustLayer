@@ -1,10 +1,13 @@
-"""Cleaning: invisible characters, Unicode tricks, hidden HTML and encodings."""
+"""Cleaning: invisible characters, Unicode tricks, hidden HTML, encodings, and text made
+safe for a person to read."""
 
 from __future__ import annotations
 
 import base64
 import re
+import unicodedata
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -32,6 +35,7 @@ from trustlayer.core.cleaning import (
     scan_views,
     strip_invisible,
     unwrap,
+    visible,
 )
 
 # Unicode tag characters: invisible on screen, but they spell out text for a model.
@@ -241,3 +245,41 @@ def test_a_text_cut_to_be_shown_is_still_told_from_another(one: str, other: str)
     assert (cut(one, 20) == cut(other, 20)) is (one == other)
     assert len(cut(one, 20)) <= 20 + len("… #0123456789ab")
     assert len(one) > 20 or cut(one, 20) == one
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("Hi Alex, see https://docs.example/a?b=1", "Hi Alex, see https://docs.example/a?b=1"),
+        ("héllo – 你好 🎉", "héllo – 你好 🎉"),
+        ("a wide\u00a0space\u3000stays", "a wide\u00a0space\u3000stays"),
+        ("❤\ufe0f and ⚠\ufe0f stay", "❤\ufe0f and ⚠\ufe0f stay"),
+        ("a\ufe0f\ufe0fb", r"a" + "\ufe0f" + r"\ufe0fb"),  # one asks for an emoji; two hide data
+        ("gone\x1b[2J\x1b[8m", r"gone\x1b[2J\x1b[8m"),
+        ("\x9b31m\x07\r\x00\x7f", r"\x9b31m\x07\r\x00\x7f"),
+        ("to moc.elpmaxe@\u202exela\u202c", r"to moc.elpmaxe@\u202exela\u202c"),
+        ("a\u2066b\u200bc\u00add\u3164e\u2800f", r"a\u2066b\u200bc\xadd\u3164e\u2800f"),
+        ("half a character \ud800", r"half a character \ud800"),
+        ("two\nlines\tand a tab", r"two\nlines\tand a tab"),
+        (TAGS[:1], r"\U000e0073"),
+    ],
+)
+def test_text_for_a_person_hides_nothing(text: str, shown: str) -> None:
+    assert visible(text) == shown
+
+
+def test_lines_can_be_kept() -> None:
+    assert visible("one\r\ntwo\n\tthree\rfour", lines=True) == "one\ntwo\n\tthree\\rfour"
+
+
+@given(st.text(max_size=200), st.booleans())
+def test_nothing_in_a_shown_text_moves_hides_or_breaks_a_line(text: str, lines: bool) -> None:
+    shown = visible(text, lines=lines)
+    shown.encode("utf-8")  # so a terminal can print it
+    for ch in shown:
+        assert ch.isprintable() or unicodedata.category(ch) == "Zs" or (lines and ch in "\n\t"), (
+            repr(ch)
+        )
+    assert visible(shown, lines=lines) == shown
+    if text.isascii() and text.isprintable():
+        assert shown == text

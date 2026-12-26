@@ -9,6 +9,7 @@ scripts/smoke_installed.py against it; these tests guard the source side of that
 
 from __future__ import annotations
 
+import json
 import re
 import tomllib
 from pathlib import Path
@@ -245,6 +246,38 @@ def test_the_readme_s_policy_asks_as_seldom_as_it_says(tmp_path: Path) -> None:
     assert questions(load_policy(policy)) == ["mail.send_email"], "only the one outside"
     assert len(questions(load_policy("default"))) == 9
     assert "In an ordinary session of ten calls" in part and "one question instead of nine" in part
+
+
+def test_a_failed_check_shows_on_the_run_s_own_page() -> None:
+    """GitHub shows a log only to someone who's signed in. A matcher it can't read fails the job,
+    so these keep to the least its runner takes: an owner, and a pattern with a message."""
+    path = ROOT / ".github" / "problem-matcher.json"
+    patterns = []
+    for matcher in json.loads(path.read_text(encoding="utf-8"))["problemMatcher"]:
+        assert set(matcher) == {"owner", "pattern"}
+        [pattern] = matcher["pattern"]
+        assert set(pattern) == {"regexp", "message"} and pattern["message"] == 1
+        patterns.append(re.compile(pattern["regexp"]))
+
+    def shown(line: str) -> list[str]:
+        return [match[1] for pattern in patterns if (match := pattern.search(line))]
+
+    assert shown("  FAILED: 25 runs in 2 s: 25 answered") == ["25 runs in 2 s: 25 answered"]
+    assert shown("smoke test failed: /healthz gave 502") == ["/healthz gave 502"]
+    test = "tests/test_api.py::test_health - assert 1 == 2"
+    assert shown(f"FAILED {test}") == shown(f"ERROR {test}") == [test]
+    for fine in ("ok: 25 runs in 2 s", "1 failed, 9 passed in 2.50s", "ERROR: the demo's own log"):
+        assert not shown(fine)
+    says = {"abuse_demo": "'FAILED'}: {", "xss_demo": "'FAILED'}: {"}
+    says |= dict.fromkeys(("smoke_demo", "smoke_installed"), "smoke test failed: {")
+    for script, words in says.items():
+        assert words in (ROOT / "scripts" / f"{script}.py").read_text(encoding="utf-8"), script
+
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    for job in ("check", "package", "image", "demo"):
+        checkout, matcher = ci["jobs"][job]["steps"][:2]
+        assert checkout["uses"].startswith("actions/checkout@"), "the file has to be there"
+        assert matcher == {"run": 'echo "::add-matcher::.github/problem-matcher.json"'}
 
 
 def test_the_release_workflow_publishes_the_tag_s_version_through_trusted_publishing() -> None:

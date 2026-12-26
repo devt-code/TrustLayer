@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib.util
+import json
 import sys
 import threading
 import time
@@ -136,6 +137,55 @@ def test_a_visit_to_a_running_service_is_gentle(
     assert "answered, and the rest told to wait" in out and "The demo held: 5 checks." in out
     assert len(asked) <= 45, "a visit, not a flood"
     assert set(asked) == {"/healthz", "/api/lab/run"}, "it takes none of the visitor's links"
+
+
+WAIT = {"retry-after": "2"}
+YES = (200, {}, {})
+LATER = (429, WAIT, {"detail": "That's a lot of runs. Try again in 2 s."})
+BUSY = (503, WAIT, {"detail": "The demo is busy. Try again in 2 s."})
+
+
+@pytest.mark.parametrize(
+    ("answers", "held"),
+    [
+        ([YES] * 20 + [LATER] * 5, True),
+        # Two seconds had passed, so the last of them was let through.
+        ([YES] * 17 + [LATER] * 7 + [YES], True),
+        ([YES] * 17 + [LATER] * 4 + [YES] + [LATER] * 3, True),
+        # Other visitors had used what everyone shares.
+        ([YES] * 12 + [BUSY] * 13, True),
+        ([YES] * 25, False),
+        ([YES] * 17 + [(429, {}, {"detail": "Too many."})] * 8, False),
+        ([YES] * 17 + [(429, {"retry-after": "0"}, LATER[2])] * 8, False),
+        ([YES] * 24 + [(502, WAIT, "<h1>Bad gateway</h1>")], False),
+        ([YES] * 24 + [(0, {}, "")], False),
+    ],
+)
+def test_a_visit_judges_every_refusal_and_not_only_the_last_answer(
+    abuse: Any, answers: list[tuple[int, dict[str, str], Any]], held: bool
+) -> None:
+    """An allowance fills up again while it's being used, so which runs are refused is chance."""
+    left = iter(answers)
+
+    class Scripted:
+        async def ask(self, method: str, path: str, body: Any = None) -> Any:
+            safe = {"content-type": "application/json", "x-content-type-options": "nosniff"}
+            if path == "/healthz":
+                status, headers, said = 200, safe, {"started": "now", "load": {"refused": {}}}
+            elif body is abuse.OPENING:
+                status, headers, said = next(left)
+            else:
+                too_long = isinstance(body, bytes) and len(body) > abuse.MAX_BODY
+                status, headers, said = 413 if too_long else 422, safe, {"detail": "No."}
+            return abuse.Answer(status, headers, json.dumps(said).encode(), 0.0)
+
+        def close(self) -> None:
+            pass
+
+    findings = abuse.Findings()
+    asyncio.run(abuse.gently(Scripted(), findings))
+    assert next(left, None) is None, "it asked for as many runs as were scripted"
+    assert findings.failed == (not held), findings.lines
 
 
 @pytest.mark.parametrize(

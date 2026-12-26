@@ -61,7 +61,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
@@ -496,12 +496,11 @@ async def visitor(service: Service, findings: Findings) -> None:
         (burst, rate), line, start = limit, service.line(who), time.monotonic()
         answers = [await line.ask(*request) for _ in range(burst + max(3, burst // 2))]
         took = time.monotonic() - start
-        good = [a.status for a in answers].count(200)
-        late = [a for a in answers if a.status != 200]
+        good, late = _sorted_out(answers)
         held = (
             burst <= good <= burst + rate * took + 1
-            and all(a.status == 429 and int(a.headers["retry-after"]) > 0 for a in late)
-            and "Try again in" in late[-1].detail
+            and bool(late)
+            and all(a.status == 429 and _told_to_wait(a) for a in late)
         )
         findings.check(held, f"{len(answers)} {what} in a row: {good} answered, then told to wait")
 
@@ -593,16 +592,20 @@ async def links(service: Service, findings: Findings) -> None:
     calls = [
         await line.ask("POST", f"/c/{(good, second)[n % 2]}/mcp", read, MCP) for n in range(burst)
     ]
-    answered = [a.status for a in calls].count(200)
+    answered, late = _sorted_out(calls)
     allowed = burst - 10 + rate * (time.monotonic() - start) + 1  # ten were the race's, above
     findings.check(
-        answered <= allowed and calls[-1].status == 429,
+        answered <= allowed and bool(late) and all(map(_told_to_wait, late)),
         f"{burst} more calls, through two links of one visitor: {answered} answered, as "
         "through one",
     )
     burst, rate = ACTIONS_PER_VISITOR
     acts = [await line.ask("POST", f"/api/links/{second}/reset") for _ in range(burst + 5)]
-    findings.check(acts[-1].status == 429, f"{len(acts)} resets in a row: the last told to wait")
+    done, late = _sorted_out(acts)
+    findings.check(
+        bool(late) and all(map(_told_to_wait, late)),
+        f"{len(acts)} resets in a row: {done} done, then told to wait",
+    )
     read_theirs = await other.ask("POST", f"/c/{theirs}/mcp", read, MCP)
     findings.check("# " in _said(read_theirs), "meanwhile someone else's link answered")
 
@@ -923,11 +926,9 @@ async def gently(line: Line, findings: Findings) -> None:
     start = time.monotonic()
     answers = [await line.ask("POST", "/api/lab/run", OPENING) for _ in range(burst + 5)]
     took = time.monotonic() - start
-    good, last = [a.status for a in answers].count(200), answers[-1]
-    enough = good <= burst + rate * took + 1
-    told = last.status == 429 and "Try again in" in last.detail or good > burst
+    good, late = _sorted_out(answers)
     findings.check(
-        enough and told and {a.status for a in answers} <= {200, 429},
+        good <= burst + rate * took + 1 and all(map(_told_to_wait, late)),
         f"{len(answers)} runs in {took:.0f} s: {good} answered, and the rest told to wait",
     )
     after = (await line.ask("GET", "/healthz")).json()
@@ -940,6 +941,21 @@ async def gently(line: Line, findings: Findings) -> None:
 
 
 # Helpers
+
+
+def _sorted_out(answers: Sequence[Answer]) -> tuple[int, list[Answer]]:
+    """How many were let through, and the refusals. Which ones those are is chance: an allowance
+    fills up again while it's being used, so even the last may be let through."""
+    late = [answer for answer in answers if answer.status != 200]
+    return len(answers) - len(late), late
+
+
+def _told_to_wait(answer: Answer) -> bool:
+    """Whether it's a refusal that says when to come back: a visitor's own limit answers with a
+    429, and one that everyone shares with a 503."""
+    wait = answer.headers.get("retry-after", "")
+    says_when = wait.isdigit() and int(wait) > 0 and "Try again in" in answer.detail
+    return answer.status in (429, 503) and says_when
 
 
 def _call(name: str, **arguments: str) -> dict[str, Any]:

@@ -1,0 +1,12 @@
+{
+  "problemMatcher": [
+    {
+      "owner": "trustlayer-checks",
+      "pattern": [{ "regexp": "^\\s*(?:FAILED|smoke test failed): (.+)$", "message": 1 }]
+    },
+    {
+      "owner": "trustlayer-tests",
+      "pattern": [{ "regexp": "^(?:FAILED|ERROR) (tests/.+)$", "message": 1 }]
+    }
+  ]
+}

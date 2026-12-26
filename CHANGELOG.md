@@ -2,6 +2,38 @@
 
 What's new in each release of [mcp-trustlayer](https://pypi.org/project/mcp-trustlayer/), for the people who run it. The [devlog](https://github.com/devt-code/TrustLayer/tree/main/devlog) and the [decision records](https://github.com/devt-code/TrustLayer/tree/main/docs/decisions) say why things are the way they are.
 
+## 0.2.1 (2026-12-26)
+
+**If you run 0.2.0 or 0.1.0, please upgrade.** Both have these problems:
+
+- A secret could leave unnoticed in what an argument is *called*, through any tool. Only its value was checked.
+- So could a secret, or a copy of one of your files, in what the agent asks a tool that your policy describes as `reads_untrusted`, like the id of an issue. Whoever runs that tool's server sees what it's asked.
+- A copy of a private text went unnoticed when the agent had it from an error message. The same goes for a text from your downloads, on its way to someone you had approved for the session.
+- An argument called `password` or `api_key` was written to the audit log in plain text, unless its value gave it away. TrustLayer's questions showed it too.
+- Other accounts on the computer could read the audit log, which says what the agent read and sent, wherever they can enter your home folder. On a Mac they usually can.
+- In 0.2.0, one call could keep the gateway busy for 40 seconds, once the session had read tens of thousands of links. It takes about a tenth of a second now. Texts that stall 0.1.0 are described [below](#020-2026-12-25).
+
+### Upgrading
+
+- Installed with `uv tool install`: run `uv tool upgrade mcp-trustlayer`, then restart the client.
+- Started through `uvx`: the client's config names the version it starts, so run `uvx mcp-trustlayer@latest init --client claude-desktop` (or `claude-code`), then restart the client.
+- There's nothing to migrate. Coming from 0.1.0, also run the scan that 0.2.0's notes describe.
+- The first start closes `~/.trustlayer` to everyone else. If you keep that folder somewhere else with `$TRUSTLAYER_HOME`, run `chmod 700` on it yourself.
+- What's already in the log stays as it was written. If the agent gave one of your tools a password or a key, change it. Or quit the client and run `rm ~/.trustlayer/audit.db*`, which deletes the whole history.
+- If your policy describes a tool that opens any web address, make sure it says both `kind: [reads_untrusted, sends]` and which argument is the `destination`. An address can carry data to anyone. [The README's example](https://github.com/devt-code/TrustLayer/blob/main/README.md#describe-your-tools) shows it now.
+
+### New questions
+
+- TrustLayer blocks a secret in what a `reads_untrusted` tool is asked, and asks you before a copy of a private text goes there. A yes for the session covers that text on its way to that server, and another file's text asks again. To trust a server with your files for good, list its name under both `internal` and `approved` in your policy.
+- When a check itself breaks on such a call, you're asked. The call used to go ahead.
+
+### Also new
+
+- A question gives 20 reasons at most, and shows the first 20 values of a long list, so it stays readable. The log does the same.
+- [SECURITY.md](https://github.com/devt-code/TrustLayer/blob/main/SECURITY.md) says how to report a way past TrustLayer or a flaw in it, and [what it doesn't stop](https://github.com/devt-code/TrustLayer/blob/main/SECURITY.md#what-it-doesnt-stop).
+- You can check that the package was built from this code: `uv build` on the release's tag gives the same files as PyPI's, byte for byte.
+- If you run the demo service yourself with `trustlayer demo`: a few visitors can't use up what everyone shares, and refusals have a daily budget of their own. When an attack gets through in the Lab, it says whether that's known, and helps you report it.
+
 ## 0.2.0 (2026-12-25)
 
 **If you run 0.1.0, please upgrade.** It has three problems worth knowing about:

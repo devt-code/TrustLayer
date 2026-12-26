@@ -17,25 +17,32 @@ from fastapi.testclient import TestClient
 
 from trustlayer.api.app import Settings, create_app
 from trustlayer.api.lab import Lab
-from trustlayer.api.limits import LINK_KEY, AtOnce, Bill, DailyBudget, Limiter
-from trustlayer.api.middleware import HEALTH, MAX_BODY, Allowances
+from trustlayer.api.limits import AtOnce, Bill, DailyBudget, Limiter
+from trustlayer.api.links import Links
+from trustlayer.api.middleware import HANG_UP, HEALTH, MAX_BODY, Allowances
 
 ROOT = Path(__file__).resolve().parent.parent
 LAB = Lab.load(ROOT / "scenarios")
 SITE = "https://devt-code.github.io"
 CLOUDFLARE = {"CF-Connecting-IP": "203.0.113.7"}
+SOMEONE_ELSE = {"CF-Connecting-IP": "198.51.100.4"}
+LINKS = Links(b"a secret for the gate's tests")
+ME = LINKS.mark("testclient") * 2  # who the limits take a test's client for
 
 
-def allowances(**changes: Any) -> Allowances:
-    """The demo's own, with the test's changes."""
+def allowances(*, refusals: int | None = None, **changes: Any) -> Allowances:
+    """The demo's own, with the test's changes, and room for `refusals` bytes of refusals."""
     changes.setdefault("budget", DailyBudget(1_000_000))
-    return Allowances(**changes)
+    allow = Allowances(**changes)
+    if refusals is not None:
+        allow.refusals = DailyBudget(refusals)
+    return allow
 
 
 def service(allow: Allowances | None = None, **settings: Any) -> FastAPI:
     """The demo, with a few addresses of the test's own added."""
     allow = allow or allowances()
-    app = create_app(Settings(**settings), lab=LAB, allowances=allow)
+    app = create_app(Settings(**settings), lab=LAB, allowances=allow, links=LINKS)
 
     @app.get("/test/broken")
     async def broken() -> None:
@@ -105,8 +112,7 @@ def test_too_many_requests_from_one_visitor_get_a_429_and_everyone_s_a_503() -> 
     allow = allowances(requests=Limiter(2, 0.01, everyone=(3, 0.01)))
     with TestClient(service(allow, behind_cloudflare=True)) as http:
         mine = [http.get("/", headers={**CLOUDFLARE, "Origin": SITE}) for _ in range(3)]
-        other = {"CF-Connecting-IP": "198.51.100.4", "Origin": SITE}
-        others = [http.get("/", headers=other) for _ in range(2)]
+        others = [http.get("/", headers={**SOMEONE_ELSE, "Origin": SITE}) for _ in range(2)]
     assert [answer.status_code for answer in mine] == [200, 200, 429]
     assert mine[-1].json()["detail"].startswith("That's a lot of requests. Try again in ")
     assert int(mine[-1].headers["retry-after"]) > 60 and carries_everything(mine[-1])
@@ -116,9 +122,34 @@ def test_too_many_requests_from_one_visitor_get_a_429_and_everyone_s_a_503() -> 
     assert allow.refused == {"rate": 1, "busy": 1}
 
 
+def test_a_refusal_is_readable_by_the_demo_s_pages_and_nobody_else_s() -> None:
+    allow = allowances(requests=Limiter(1, 0.01, everyone=(100, 1.0)))
+    with TestClient(service(allow)) as http:
+        http.get("/")
+        ours = http.get("/", headers={"Origin": SITE})
+        theirs = http.get("/", headers={"Origin": "https://evil.example"})
+        nobody_s = http.get("/")
+    assert ours.status_code == theirs.status_code == nobody_s.status_code == 429
+    assert ours.headers["access-control-allow-origin"] == SITE
+    for other in (theirs, nobody_s):
+        assert "access-control-allow-origin" not in other.headers
+    assert all(answer.headers["vary"] == "Origin" for answer in (ours, theirs, nobody_s))
+
+
+def test_a_browser_s_preflights_count_as_the_requests_they_are() -> None:
+    allow = allowances(requests=Limiter(3, 0.01, everyone=(100, 1.0)))
+    asks = {"Origin": SITE, "Access-Control-Request-Method": "POST"}
+    with TestClient(service(allow)) as http:
+        answers = [http.options("/api/lab/run", headers=asks) for _ in range(4)]
+        traffic = allow.budget.used
+    assert [answer.status_code for answer in answers] == [200, 200, 200, 429]
+    assert answers[0].headers["access-control-allow-methods"] == "GET, POST"
+    assert traffic > 500 and allow.refused == {"rate": 1}
+
+
 def test_a_visitor_whose_work_took_too_long_waits_and_can_still_see_why() -> None:
     allow = allowances(bill=Bill(1.0, 0.5))
-    allow.bill.add("testclient", 6.0)
+    allow.bill.add(ME, 6.0)
     with TestClient(service(allow)) as http:
         refused = http.post("/api/lab/run", json={"scenario": "attack-issue-comment-env"})
         health = http.get(HEALTH)
@@ -129,9 +160,10 @@ def test_a_visitor_whose_work_took_too_long_waits_and_can_still_see_why() -> Non
 
 
 def test_past_the_day_s_traffic_everything_but_the_health_check_stops() -> None:
-    allow = allowances(budget=DailyBudget(1_000_000))
+    allow = allowances()
     allow.budget.spend(1_000_000)
-    with TestClient(service(allow)) as http:
+    with TestClient(service(allow, behind_cloudflare=True)) as http:
+        http.headers.update(CLOUDFLARE)
         refused = [http.get("/"), http.get("/api/lab/scenarios"), http.post("/api/links")]
         refused.append(http.get("/no/such/page"))
         health = http.get(HEALTH)
@@ -139,30 +171,62 @@ def test_past_the_day_s_traffic_everything_but_the_health_check_stops() -> None:
         assert answer.status_code == 503
         assert "used today's traffic allowance" in answer.json()["detail"]
         assert 0 < int(answer.headers["retry-after"]) <= 86_400
-    assert health.status_code == 200 and health.json()["traffic_today"]["used"] > 1_000_000
-    assert allow.refused == {"budget": 4}
+    assert health.status_code == 200 and allow.refused == {"budget": 4}
+    # All of it came out of the refusals' budget, the health check too.
+    assert health.json()["traffic_today"] == {"used": 1_000_000, "limit": 1_000_000}
+    spent = health.json()["refusals_today"]
+    assert spent["limit"] == 100_000 and 4 * 400 < spent["used"] < 4 * 700
+    assert allow.refusals.used > spent["used"] + 800
+
+
+def test_a_flood_of_refusals_can_t_spend_what_the_answers_need() -> None:
+    allow = allowances(refusals=20_000, requests=Limiter(2, 0.001, everyone=(1_000, 100.0)))
+    app = service(allow)
+
+    async def work() -> Any:
+        flood = [await ask_and_be_cut(app, "203.0.113.7") for _ in range(300)]
+        before = allow.budget.used, allow.refusals.used
+        return flood, before, [await ask_and_be_cut(app, "198.51.100.4") for _ in range(3)]
+
+    flood, (answers, refusals), others = asyncio.run(work())
+    told = flood.count(429)
+    assert flood == [200, 200] + [429] * told + [None] * (298 - told) and 3 <= told <= 6
+    assert answers < 3_000, "two answers, and nothing of the flood's"
+    assert 2_000 <= refusals < 3_000, "a tenth of the refusals' budget, and then silence"
+    assert allow.refused == {"rate": 299} and allow.hung_up == 298 - told
+    assert others == [200, 200, 429], "and someone else still hears why"
+
+
+def test_past_the_refusals_share_a_health_check_gets_no_answer_either() -> None:
+    allow = allowances(refusals=50_000)
+    allow.budget.spend(1_000_000)
+    with TestClient(service(allow, behind_cloudflare=True)) as http:
+        answers = [http.get(HEALTH, headers=CLOUDFLARE) for _ in range(12)]
+        own = http.get(HEALTH)  # Render's own
+    codes = [answer.status_code for answer in answers]
+    assert codes[0] == 200 and codes[-1] == 503 and not answers[-1].content
+    assert codes == sorted(codes) and own.status_code == 200
 
 
 def test_one_visitor_can_t_use_up_everyone_s_traffic() -> None:
-    allow = allowances(budget=DailyBudget(100_000))
+    allow = allowances(budget=DailyBudget(100_000), refusals=1_000_000)
     app = service(allow, behind_cloudflare=True)
     with TestClient(app) as http:
         codes = [http.get("/", headers=CLOUDFLARE).status_code for _ in range(40)]
         last = http.get("/", headers=CLOUDFLARE)
-        other = http.get("/", headers={"CF-Connecting-IP": "198.51.100.4"})
+        other = http.get("/", headers=SOMEONE_ELSE)
     assert codes[0] == 200 and codes[-1] == 429, "a tenth of the day's traffic, then no more"
     assert "used your share of the demo's traffic" in last.json()["detail"]
     assert other.status_code == 200
-    # What it's told after that costs next to nothing.
-    assert allow.budget.used < 100_000 * 0.4
+    assert allow.budget.used < 100_000 * 0.13, "what it's told after that isn't on the answers"
 
 
 def test_only_so_many_answers_are_worked_on_at_once() -> None:
     allow = allowances(at_once=AtOnce(1, 2))
     with TestClient(service(allow)) as http:
-        allow.at_once.enter("testclient")
+        allow.at_once.enter(ME)
         mine = http.get("/")
-        allow.at_once.leave("testclient")
+        allow.at_once.leave(ME)
         allow.at_once.enter("somebody")
         allow.at_once.enter("somebody else")
         everyone = http.get("/")
@@ -194,11 +258,12 @@ def test_a_stream_is_counted_apart_from_the_other_requests() -> None:
 def test_render_s_own_health_check_is_never_refused_and_a_visitor_s_counts() -> None:
     allow = allowances(requests=Limiter(1, 0.001, everyone=(1, 0.001)))
     allow.budget.spend(2_000_000)
+    allow.bodies.total = allow.at_once.total = 10_000  # as full as can be
     with TestClient(service(allow, behind_cloudflare=True)) as http:
         own = [http.get(HEALTH).status_code for _ in range(50)]
         visitors = [http.get(HEALTH, headers=CLOUDFLARE).status_code for _ in range(2)]
     assert own == [200] * 50
-    assert visitors == [200, 429]
+    assert visitors == [503, 429]
 
 
 # A request's body, and the time an answer may take
@@ -224,6 +289,16 @@ def test_a_body_that_s_too_long_is_refused_whatever_it_says_about_its_length() -
     assert allow.refused == {"body": 3}
 
 
+def test_a_request_that_gives_its_length_two_ways_is_refused_and_ends_the_connection() -> None:
+    async def never() -> Any:
+        raise AssertionError("the body is never read")
+
+    both = [(b"content-length", b"4"), (b"transfer-encoding", b"chunked")]
+    asked = ask(service(), "/test/echo", never, method="POST", headers=both)
+    status, headers, body = asyncio.run(asked)
+    assert status == 400 and "one way, not two" in body and headers["connection"] == "close"
+
+
 @pytest.mark.parametrize("length", [b"-1", b"1e3", b"+5", b"99999999999999999999", b"0x10"])
 def test_a_length_that_isn_t_a_plain_number_is_refused(length: bytes) -> None:
     async def never() -> Any:
@@ -242,6 +317,7 @@ async def ask(
     *,
     method: str = "GET",
     headers: list[tuple[bytes, bytes]] | None = None,
+    **more: Any,
 ) -> tuple[int | None, dict[str, str], str]:
     """One request, straight to the app, with a client that sends what `receive` says."""
     scope = {
@@ -257,6 +333,7 @@ async def ask(
         "scheme": "http",
         "http_version": "1.1",
         "state": {},
+        **more,
     }
     status, found, body = None, {}, b""
 
@@ -270,6 +347,26 @@ async def ask(
 
     await app(scope, receive, send)
     return status, found, body.decode()
+
+
+async def ask_and_be_cut(app: FastAPI, address: str, path: str = "/") -> int | None:
+    """One request from `address`, on a connection the service can close: the status of its
+    answer, or None when the connection closed without one."""
+    closed, said = asyncio.Event(), False
+
+    async def receive() -> Any:
+        nonlocal said
+        if not said:
+            said = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await closed.wait()
+        return {"type": "http.disconnect"}
+
+    status, _, _ = await ask(
+        app, path, receive, client=(address, 5000), extensions={HANG_UP: closed.set}
+    )
+    assert (status is None) == closed.is_set()
+    return status
 
 
 def test_a_body_that_never_arrives_gets_a_408() -> None:
@@ -291,6 +388,43 @@ def test_a_body_sent_a_byte_at_a_time_gets_a_408_too() -> None:
     allow = allowances(body_seconds=0.05)
     status, _, _ = asyncio.run(ask(service(allow), "/test/echo", dripping, method="POST"))
     assert status == 408, "the time is for the whole body, not for each piece"
+
+
+def test_a_body_on_its_way_takes_no_place_from_an_answer() -> None:
+    allow = allowances(at_once=AtOnce(1, 1), bodies=AtOnce(2, 3), body_seconds=0.5)
+    app = service(allow)
+
+    async def silent() -> Any:
+        await asyncio.sleep(60)
+
+    async def said() -> Any:
+        return {"type": "http.request", "body": b"abc", "more_body": False}
+
+    async def work() -> Any:
+        slow = [asyncio.create_task(ask(app, "/test/echo", silent, method="POST")) for _ in "ab"]
+        await asyncio.sleep(0.05)
+        arriving = allow.bodies.total, allow.at_once.total
+        third = await ask(app, "/test/echo", said, method="POST")
+        other = await ask(app, "/test/echo", said, method="POST", client=("198.51.100.4", 1))
+        return arriving, third, other, await asyncio.gather(*slow)
+
+    arriving, third, other, slow = asyncio.run(work())
+    assert arriving == (2, 0), "two bodies are on their way, and no answer has a place yet"
+    assert third[0] == 429, "one visitor may have only so many on their way"
+    assert other[0] == 200 and "3" in other[2], "and someone else's answer has room"
+    assert [status for status, _, _ in slow] == [408, 408] and allow.bodies.total == 0
+
+
+def test_a_request_it_hangs_up_on_leaves_no_line_in_the_log(lines: list[str]) -> None:
+    allow = allowances(refusals=0, requests=Limiter(1, 0.001, everyone=(100, 1.0)))
+    app = service(allow)
+
+    async def work() -> Any:
+        return [await ask_and_be_cut(app, "203.0.113.7") for _ in range(5)]
+
+    assert asyncio.run(work()) == [200, None, None, None, None]
+    assert allow.hung_up == 4 and allow.refused == {"rate": 4}
+    assert len([line for line in lines if line.startswith("GET / ")]) == 1, "the first alone"
 
 
 def test_a_visitor_who_leaves_in_the_middle_gets_nothing_and_is_logged_as_gone(
@@ -428,21 +562,28 @@ def test_every_byte_of_an_answer_counts_headers_included() -> None:
         answer = http.get("/")
     sent = len(answer.content) + sum(len(k) + len(v) + 4 for k, v in answer.headers.raw)
     assert sent <= allow.budget.used <= sent + 100
-    assert allow.budget._by == {"testclient": allow.budget.used}
+    assert allow.budget._visitors == {ME: allow.budget.used}
 
 
-def test_a_connector_s_traffic_counts_for_its_link() -> None:
-    allow = allowances(budget=DailyBudget(100_000))
-    with TestClient(service(allow)) as http:
-        link = http.post("/api/links").json()
-        address = f"/c/{link['token']}/mcp"
-        http.post(address, json={})
-        assert allow.budget._by[f"{LINK_KEY}{link['link']}"] > 0
-        allow.budget.spend(2_000, f"{LINK_KEY}{link['link']}")
-        refused = http.post(address, json={})
-        page = http.get(f"/api/links/{link['token']}")
-    assert refused.status_code == 429 and "share of the demo's traffic" in refused.text
-    assert page.status_code == 200, "its page still answers, on the visitor's own share"
+def test_a_connector_s_traffic_counts_for_whoever_made_the_link() -> None:
+    allow = allowances(budget=DailyBudget(100_000), refusals=1_000_000)
+    claude = {"CF-Connecting-IP": "160.79.104.7"}  # one of Anthropic's addresses
+    with TestClient(service(allow, behind_cloudflare=True)) as http:
+        link = http.post("/api/links", headers=CLOUDFLARE).json()
+        address, before = f"/c/{link['token']}/mcp", allow.budget.used
+        http.post(address, json={}, headers=claude)
+        (maker,) = allow.budget._visitors  # nobody else has used anything
+        assert allow.budget._visitors[maker] == allow.budget.used > before
+        assert link["link"].endswith(maker)
+        allow.budget.spend(10_000, maker)
+        refused = [
+            http.post(address, json={}, headers=claude),
+            http.get(f"/api/links/{link['token']}", headers=CLOUDFLARE),
+        ]
+        other = http.get(f"/api/links/{link['token']}", headers=SOMEONE_ELSE)
+    for answer in refused:
+        assert answer.status_code == 429 and "share of the demo's traffic" in answer.text
+    assert other.status_code == 200
 
 
 def test_the_list_of_scenarios_is_packed_once_and_sent_as_it_is() -> None:

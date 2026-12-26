@@ -4,7 +4,8 @@ uvicorn closes a connection that stays idle after an answer. But it waits foreve
 connection's first request, and for the rest of a request's headers, so a few hundred
 connections that say nothing, or say it one letter at a time, would fill the server up.
 `TimedConnection` puts a limit on both. Once a request's headers are in, the gate times the
-rest: the body and the answer (`trustlayer.api.middleware`).
+rest: the body and the answer (`trustlayer.api.middleware`). It also lets the gate close a
+connection without an answer, for when a flood has had its fill of refusals.
 
 At most MAX_CONNECTIONS are open at once; past that, uvicorn answers with a plain 503. On
 Render, visitors never connect here themselves: Render's proxy does, and it reuses its
@@ -20,9 +21,11 @@ from collections.abc import Mapping
 from typing import Any
 
 import uvicorn
+from starlette.types import Receive, Scope, Send
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from trustlayer.api.app import create_app
+from trustlayer.api.middleware import HANG_UP
 
 DEFAULT_PORT = 8000
 MAX_CONNECTIONS = 500
@@ -32,12 +35,19 @@ HEADER_SECONDS = 15.0  # for a request's headers to arrive, once its first byte 
 
 class TimedConnection(H11Protocol):
     """uvicorn's HTTP/1.1 connection, with a limit on how long a request may take to begin,
-    and to finish its headers."""
+    and to finish its headers, and with a way for the service to close it."""
 
     _due: asyncio.TimerHandle | None = None
 
     def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
         super().connection_made(transport)
+        app = self.app
+
+        async def with_hang_up(scope: Scope, receive: Receive, send: Send) -> None:
+            scope.setdefault("extensions", {})[HANG_UP] = transport.abort
+            await app(scope, receive, send)
+
+        self.app = with_hang_up
         # Nothing asked yet: idle, as after an answer.
         self.timeout_keep_alive_task = self.loop.call_later(
             self.timeout_keep_alive, self.timeout_keep_alive_handler

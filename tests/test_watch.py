@@ -26,7 +26,8 @@ from trustlayer.api.app import (
     PAGE_EVENTS,
 )
 from trustlayer.api.lab import Lab
-from trustlayer.api.limits import LINK_KEY, Bill, DailyBudget, Limiter
+from trustlayer.api.limits import Bill, DailyBudget, Limiter
+from trustlayer.api.links import maker_of
 from trustlayer.api.middleware import Allowances
 from trustlayer.api.workers import QUICK
 from trustlayer.core import engine, messages
@@ -42,8 +43,8 @@ BASE = "http://demo.test"
 CODE = re.compile(r"approve call ([A-Z0-9]{6})")
 
 
-def serve(work: Any, **options: Any) -> Any:
-    app = create_app(Settings(link_secret=SECRET), lab=LAB, **options)
+def serve(work: Any, settings: Settings | None = None, **options: Any) -> Any:
+    app = create_app(settings or Settings(link_secret=SECRET), lab=LAB, **options)
 
     async def go() -> Any:
         async with app.router.lifespan_context(app):
@@ -67,8 +68,9 @@ def connect(app: FastAPI, token: str, mode: str = "auto", handler: Any = None) -
     return Client(transport, mode=mode, elicitation_handler=handler)
 
 
-async def new_link(http: httpx2.AsyncClient) -> str:
-    return (await http.post("/api/links")).json()["token"]
+async def new_link(http: httpx2.AsyncClient, address: str = "") -> str:
+    headers = {"CF-Connecting-IP": address} if address else {}
+    return (await http.post("/api/links", headers=headers)).json()["token"]
 
 
 def text(result: Any) -> str:
@@ -381,7 +383,7 @@ def test_a_call_with_a_thousand_recipients_shows_a_few_of_its_reasons() -> None:
 
 def test_what_a_page_does_to_its_link_is_limited_and_watching_isn_t() -> None:
     async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
-        token, other = await new_link(http), await new_link(http)
+        token, other = await new_link(http), await new_link(http, "198.51.100.4")
         page = f"/api/links/{token}"
         acts = [
             await http.post(f"{page}/reset"),
@@ -396,11 +398,12 @@ def test_what_a_page_does_to_its_link_is_limited_and_watching_isn_t() -> None:
         return acts, watching, elsewhere
 
     limiter = Limiter(4, 0.01, everyone=(100, 100.0))
-    acts, watching, elsewhere = serve(work, action_limiter=limiter)
+    settings = Settings(link_secret=SECRET, behind_cloudflare=True)
+    acts, watching, elsewhere = serve(work, settings, action_limiter=limiter)
     assert [answer.status_code for answer in acts] == [200, 200, 200, 404, 429]
-    assert "a lot at once for one link" in acts[-1].json()["detail"]
+    assert acts[-1].json()["detail"].startswith("That's a lot at once. Try again in ")
     assert int(acts[-1].headers["retry-after"]) > 0
-    assert watching == [200] * 20 and elsewhere.status_code == 200
+    assert watching == [200] * 20 and elsewhere.status_code == 200, "somebody else's link"
 
 
 def test_past_so_many_held_calls_the_next_is_declined() -> None:
@@ -430,7 +433,7 @@ def test_past_so_many_held_calls_the_next_is_declined() -> None:
     assert restarted is None and waiting == 0, "a fresh start forgets the calls it held"
 
 
-def test_a_link_s_checks_run_in_a_thread_and_on_its_own_bill(
+def test_a_link_s_checks_run_in_a_thread_and_on_its_maker_s_bill(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     allow = Allowances(DailyBudget(10_000_000), bill=Bill(2.0, 0.02, clock=lambda: 0.0))
@@ -446,12 +449,12 @@ def test_a_link_s_checks_run_in_a_thread_and_on_its_own_bill(
 
     async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
         token = await new_link(http)
-        link = (await http.get(f"/api/links/{token}")).json()["link"]
-        before = allow.bill.owes(f"{LINK_KEY}{link}")
+        maker = maker_of((await http.get(f"/api/links/{token}")).json()["link"])
+        before = allow.bill.owes(maker)
         async with connect(app, token) as client:
             await client.call_tool("files_read_file", {"path": "README.md"})
         await http.get(f"/api/links/{token}")  # it waits for the result's scan
-        return before, allow.bill.owes(f"{LINK_KEY}{link}")
+        return before, allow.bill.owes(maker)
 
     before, after = serve(work, allowances=allow)
     assert before == 0 and after > 0

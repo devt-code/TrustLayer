@@ -4,11 +4,12 @@ Requests to `/c/<token>/mcp` come here once the gate has let them in (see
 `trustlayer.api.middleware`). A token that isn't a valid, unexpired link gets a 404, and
 so does any other path under `/c`. A GET is someone opening the address in a browser: the
 endpoint offers no event stream, so MCP's streamable HTTP has it answer 405, and the door
-adds a note that the address is for Claude, with how to add it. Each link has a limit of
-its own: claude.ai sends every user's calls from Anthropic's shared addresses, so the
-visitor's address says nothing here. A link that has no sandbox yet gets a 503 while
-there's no room for one. Then the link's id goes into the request's state, where the
-hosted gateway finds the link's sandbox (`trustlayer.gateway.hosted`).
+adds a note that the address is for Claude, with how to add it. Calls have a limit of their
+own, and count for whoever made the link: claude.ai sends every user's calls from
+Anthropic's shared addresses, so the address they come from says nothing here. A link that
+has no sandbox yet gets a 503 while there's no room for one. Then the link's id goes into the
+request's state, where the hosted gateway finds the link's sandbox
+(`trustlayer.gateway.hosted`).
 """
 
 from __future__ import annotations
@@ -63,10 +64,11 @@ class LinkGate:
         if scope.get("method") in ("GET", "HEAD"):
             await _browser_note(send, head=scope["method"] == "HEAD")
             return
-        verdict = self.limiter.take(link.id)
+        verdict = self.limiter.take(link.maker)
         if not verdict.allowed:
             wait = verdict.retry_after
-            await refuse(send, 429, f"This link is busy. Try again in {wait} s.", wait)
+            status, why = (503, "The demo") if verdict.everyone else (429, "This link")
+            await refuse(send, status, f"{why} is busy. Try again in {wait} s.", wait)
             return
         if not self.room(link.id):
             await refuse(send, 503, NO_ROOM, 300)

@@ -7,16 +7,17 @@ from typing import Any
 import pytest
 
 from trustlayer.api.limits import (
+    CROWD,
     DAY,
-    LINK_KEY,
     AtOnce,
     Bill,
     DailyBudget,
     Limiter,
     cloudflare_address,
+    network,
     visitor,
 )
-from trustlayer.api.links import Links
+from trustlayer.api.links import MARK, Links, maker_of
 
 
 class Clock:
@@ -28,6 +29,16 @@ class Clock:
 
 
 LINKS = Links(b"a secret for the tests")
+
+
+def named(alone: str, among: str) -> str:
+    """The key of a visitor, by the address and the network that count for them."""
+    return LINKS.mark(alone) + LINKS.mark(among)
+
+
+def visitors(network: str, count: int) -> list[str]:
+    """The keys of several visitors on one network."""
+    return [named(f"{network} {n}", network) for n in range(count)]
 
 
 def request(
@@ -51,12 +62,20 @@ def request(
 
 def test_a_visitor_is_the_address_cloudflare_saw_and_never_x_forwarded_for() -> None:
     claimed = request({"CF-Connecting-IP": "203.0.113.7", "X-Forwarded-For": "203.0.113.9"})
-    assert visitor(claimed, LINKS, behind_cloudflare=True) == "203.0.113.7"
+    seen, peer = named("203.0.113.7", "203.0.113.0/24"), named("192.0.2.1", "192.0.2.0/24")
+    assert visitor(claimed, LINKS, behind_cloudflare=True) == seen
     # With no Cloudflare in front, anyone can write that header, so only the peer counts.
-    assert visitor(claimed, LINKS, behind_cloudflare=False) == "192.0.2.1"
-    assert visitor(request(), LINKS, behind_cloudflare=True) == "192.0.2.1"
+    assert visitor(claimed, LINKS, behind_cloudflare=False) == peer
+    assert visitor(request(), LINKS, behind_cloudflare=True) == peer
     nobody = {**request(), "client": None}
-    assert visitor(nobody, LINKS, behind_cloudflare=True) == "unknown"
+    assert visitor(nobody, LINKS, behind_cloudflare=True) == named("unknown", "unknown")
+
+
+def test_the_limits_know_a_visitor_by_a_mark_and_never_by_their_address() -> None:
+    key = visitor(request({"CF-Connecting-IP": "203.0.113.7"}), LINKS, behind_cloudflare=True)
+    assert len(key) == 2 * MARK and "203" not in bytes.fromhex(key).decode("latin-1")
+    other = Links(b"another secret for the tests")
+    assert visitor(request({"CF-Connecting-IP": "203.0.113.7"}), other, True) != key
 
 
 def test_only_a_request_through_cloudflare_has_its_address() -> None:
@@ -66,26 +85,32 @@ def test_only_a_request_through_cloudflare_has_its_address() -> None:
 
 
 @pytest.mark.parametrize(
-    ("address", "key"),
+    ("address", "alone", "among"),
     [
-        ("2001:db8:1:2::1", "2001:db8:1:2::/64"),
-        ("2001:DB8:1:2:ffff:ffff:ffff:ffff", "2001:db8:1:2::/64"),  # the same connection
-        ("2001:db8:1:3::1", "2001:db8:1:3::/64"),  # another one
-        ("::ffff:203.0.113.7", "203.0.113.7"),  # an IPv4 address, written as IPv6
-        ("203.0.113.7", "203.0.113.7"),
-        ("testclient", "testclient"),  # not an address at all: as it is
+        ("2001:db8:1:2::1", "2001:db8:1:2::/64", "2001:db8:1::/48"),
+        # The same connection, another one of the same customer's, and another customer's.
+        ("2001:DB8:1:2:ffff:ffff:ffff:ffff", "2001:db8:1:2::/64", "2001:db8:1::/48"),
+        ("2001:db8:1:3::1", "2001:db8:1:3::/64", "2001:db8:1::/48"),
+        ("2001:db8:2:2::1", "2001:db8:2:2::/64", "2001:db8:2::/48"),
+        ("::ffff:203.0.113.7", "203.0.113.7", "203.0.113.0/24"),  # IPv4, written as IPv6
+        ("203.0.113.7", "203.0.113.7", "203.0.113.0/24"),
+        ("testclient", "testclient", "testclient"),  # not an address at all: as it is
     ],
 )
-def test_an_ipv6_visitor_is_their_whole_network(address: str, key: str) -> None:
-    assert visitor(request({"CF-Connecting-IP": address}), LINKS, behind_cloudflare=True) == key
+def test_a_visitor_is_an_address_or_a_64_on_a_wider_network(
+    address: str, alone: str, among: str
+) -> None:
+    key = visitor(request({"CF-Connecting-IP": address}), LINKS, behind_cloudflare=True)
+    assert key == named(alone, among) and network(key) == LINKS.mark(among)
 
 
-def test_a_call_to_the_connector_counts_for_its_link() -> None:
-    link = LINKS.issue()
+def test_a_call_to_the_connector_counts_for_whoever_made_the_link() -> None:
+    maker = visitor(request({"CF-Connecting-IP": "203.0.113.7"}), LINKS, behind_cloudflare=True)
+    link = LINKS.issue(maker)
+    assert link.maker == maker_of(link.id) == maker and network(link.id) == network(maker)
     path = f"/c/{link.token}/mcp"
-    first = visitor(request(path=path, peer="160.79.104.1"), LINKS, behind_cloudflare=True)
-    assert first == f"{LINK_KEY}{link.id}"
-    assert visitor(request(path=path, peer="160.79.104.2"), LINKS, True) == first
+    for peer in ("160.79.104.1", "160.79.104.2"):  # Anthropic's addresses, whoever's chat it is
+        assert visitor(request(path=path, peer=peer), LINKS, behind_cloudflare=True) == maker
     # A browser at that address, a made-up link, or the link's page: the visitor's address.
     for other in (
         request(path=path, method="GET"),
@@ -93,7 +118,8 @@ def test_a_call_to_the_connector_counts_for_its_link() -> None:
         request(path=f"/c/{'a' * 48}/mcp"),
         request(path=f"/api/links/{link.token}/reset"),
     ):
-        assert visitor(other, LINKS, behind_cloudflare=True) == "192.0.2.1"
+        peer = named("192.0.2.1", "192.0.2.0/24")
+        assert visitor(other, LINKS, behind_cloudflare=True) == peer
 
 
 # Requests over time
@@ -117,6 +143,80 @@ def test_everyone_together_has_a_limit_too_and_a_refused_visitor_keeps_their_tur
     refused = limiter.take("d")
     assert not refused.allowed and refused.everyone
     assert refused.remaining == 5  # d's own turn wasn't spent
+
+
+def test_the_last_quarter_of_everyone_s_is_for_networks_that_have_used_little() -> None:
+    clock = Clock()
+    limiter = Limiter(200, 10.0, everyone=(400, 40.0), clock=clock)
+    heavy = [visitors(f"flood {n}", 1)[0] for n in range(4)]
+
+    def flood() -> int:
+        return sum(limiter.take(key).allowed for _ in range(200) for key in heavy)
+
+    assert flood() == 300, "a few visitors who each take all they may leave a quarter"
+    refused = limiter.take(heavy[0])
+    assert refused.everyone and refused.retry_after == 1
+    clock.now += 0.25
+    assert flood() == 10, "and nothing of it, however soon they come back"
+    quiet = visitors("quiet", 1)[0]
+    assert [limiter.take(quiet).allowed for _ in range(11)] == [True] * 10 + [False]
+    clock.now += 2.0  # a network's part grows back at a fortieth of everyone's rate
+    flood()
+    assert [limiter.take(quiet).allowed for _ in range(3)] == [True, True, False]
+
+
+def test_a_visitor_refused_for_everyone_s_sake_hears_when_they_can_be_sure_of_a_turn() -> None:
+    clock = Clock()
+    runs = Limiter(20, 0.5, everyone=(60, 5.0), clock=clock)
+    heavy = [visitors(f"flood {n}", 1)[0] for n in range(12)]
+    quiet = visitors("quiet", 1)[0]
+
+    def flood() -> None:
+        for _ in range(20):
+            for key in heavy:
+                runs.take(key)
+
+    flood()
+    assert runs.take(quiet).allowed
+    refused = runs.take(quiet)
+    assert refused.everyone and refused.retry_after == 4, "half a turn left, an eighth a second"
+    clock.now += refused.retry_after
+    flood()
+    assert runs.take(quiet).allowed
+
+
+def test_it_takes_a_crowd_of_networks_to_use_up_what_everyone_shares() -> None:
+    # A flood asks as fast as it may for a minute, and someone quiet asks once a second.
+    def answered(networks: int) -> int:
+        clock = Clock()
+        limiter = Limiter(240, 10.0, everyone=(600, 40.0), clock=clock)
+        flood = [visitors(f"flood {n}", 1)[0] for n in range(networks)]
+        quiet, got = visitors("quiet", 1)[0], 0
+        for _ in range(60):
+            for _ in range(12):
+                for key in flood:
+                    limiter.take(key)
+            got += limiter.take(quiet).allowed
+            clock.now += 1.0
+        return got
+
+    assert answered(5) == answered(CROWD // 2) == answered(CROWD - 5) == 60
+    assert answered(CROWD * 2) < 10, "it's a wall with a height"
+
+
+def test_many_addresses_on_one_network_are_no_better_than_one() -> None:
+    limiter = Limiter(4, 1.0, everyone=(100, 1.0), clock=Clock())
+    flood = visitors("one /48", 1_000)
+    assert sum(limiter.take(key).allowed for key in flood) == 75
+    assert limiter.take(visitors("somebody else", 1)[0]).allowed
+
+
+def test_a_refused_request_costs_its_network_nothing_either() -> None:
+    limiter = Limiter(4, 1.0, everyone=(1, 0.001), clock=Clock())
+    first, second = visitors("one", 1)[0], visitors("two", 1)[0]
+    assert limiter.take(first).allowed
+    assert [limiter.take(second).everyone for _ in range(5)] == [True] * 5
+    assert limiter._networks.of(network(second), 0.0).tokens == 1.0
 
 
 def test_a_flood_of_addresses_pushes_out_whoever_was_seen_longest_ago() -> None:
@@ -176,10 +276,45 @@ def test_requests_at_once_are_counted_for_each_visitor_and_for_everyone() -> Non
     assert at_once.full("a") == "" and at_once.total == 2
     at_once.leave("a")
     at_once.leave("b")
-    assert at_once.total == 0 and not at_once._now, "nobody is kept once their answers are done"
+    assert at_once.total == 0
+    assert not at_once._visitors and not at_once._networks, "nobody is kept once they're done"
+
+
+def test_the_last_places_are_for_networks_with_nothing_going_on() -> None:
+    at_once = AtOnce(8, 40)
+    flood = visitors("one /48", 100)
+    entered = 0
+    for key in flood:
+        while at_once.full(key) == "":
+            at_once.enter(key)
+            entered += 1
+    assert entered == 30 and at_once.full(flood[-1]) == "everyone"
+    quiet = [visitors(f"network {n}", 1)[0] for n in range(11)]
+    for key in quiet[:10]:
+        assert at_once.full(key) == ""
+        at_once.enter(key)
+        assert at_once.full(key) == "everyone", "one place each"
+    assert at_once.full(quiet[10]) == "everyone" and at_once.total == 40
 
 
 # The day's traffic
+
+
+def test_the_day_s_last_quarter_is_for_networks_that_have_used_little() -> None:
+    budget = DailyBudget(10_000, clock=Clock())
+    crowd = [visitors(f"network {n}", 1)[0] for n in range(8)]
+    for key in crowd[:7]:
+        budget.spend(999, key)  # just under a tenth each
+    neighbours = visitors("one network", 2)
+    budget.spend(101, neighbours[0])
+    assert not any(budget.share_used(key) for key in [*crowd, *neighbours])
+    budget.spend(500)
+    assert budget.used >= 7_500 and not budget.exhausted()
+    assert all(budget.share_used(key) for key in crowd[:7]), "they've had plenty"
+    assert not budget.share_used(crowd[7]) and not budget.over(crowd[7])
+    assert all(budget.share_used(key) for key in neighbours), "a network counts as one"
+    budget.spend(10_000)
+    assert budget.over(crowd[7]) and not budget.share_used(crowd[7])
 
 
 def test_a_day_s_traffic_is_counted_for_everyone_and_for_each_visitor() -> None:
@@ -190,12 +325,8 @@ def test_a_day_s_traffic_is_counted_for_everyone_and_for_each_visitor() -> None:
     assert not budget.share_used("a")
     budget.spend(1, "a")
     assert budget.share_used("a"), "a tenth of the day's traffic"
-    assert not budget.share_used("b") and not budget.exhausted()
-    budget.spend(19, f"{LINK_KEY}x")
-    assert not budget.share_used(f"{LINK_KEY}x")
-    budget.spend(1, f"{LINK_KEY}x")
-    assert budget.share_used(f"{LINK_KEY}x"), "a link gets a fiftieth"
-    budget.spend(880)
+    assert budget.over("a") and not budget.over("b") and not budget.exhausted()
+    budget.spend(900)
     assert budget.exhausted() and budget.snapshot() == {"used": 1_000, "limit": 1_000}
     assert budget.seconds_left_today() == DAY - 100
     clock.now += DAY
@@ -203,11 +334,12 @@ def test_a_day_s_traffic_is_counted_for_everyone_and_for_each_visitor() -> None:
     assert budget.snapshot() == {"used": 0, "limit": 1_000}
 
 
-def test_on_a_crowded_day_late_visitors_share_one_share() -> None:
+def test_a_crowded_day_forgets_whoever_was_seen_longest_ago_and_never_the_total() -> None:
     budget = DailyBudget(1_000, clock=Clock(), max_keys=2)
-    budget.spend(10, "a")
-    budget.spend(10, "b")
-    budget.spend(60, "c")
-    budget.spend(40, "d")
-    assert budget.share_used("c") and budget.share_used("d") and budget.share_used("e")
-    assert not budget.share_used("a") and not budget.share_used("b")
+    budget.spend(100, "a")
+    budget.spend(100, "b")
+    budget.spend(1, "a")
+    budget.spend(100, "c")
+    assert budget.share_used("a") and budget.share_used("c") and budget.used == 301
+    assert not budget.share_used("b"), "a flood of addresses can't use up the late ones' share"
+    assert len(budget._visitors) == len(budget._networks) == 2

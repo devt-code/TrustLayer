@@ -6,6 +6,11 @@ base32: claude.ai wants the URL's path in lower case, and a secret belongs in th
 never in the query. The service checks a token by recomputing its signature, so it keeps
 no list of links: a link outlives a restart, though the sandbox behind it starts over.
 
+A link's id ends with two marks of the visitor who made it: one for them, and one for the
+network they're on. A mark is a keyed hash, so nobody without the secret can work back to
+the address. That's how a call that comes through a link counts for whoever made the link
+(`trustlayer.api.limits`): ten links get one visitor no more calls or traffic than one.
+
 Anyone who has a link can use its sandbox, as with any connector that has no sign-in. The
 sandbox holds only the test range's fake workspace, and a link lasts 7 days. Changing the
 secret ends every link at once.
@@ -31,9 +36,12 @@ from urllib.parse import quote
 
 LIFETIME = 7 * 86_400  # seconds a link lasts
 NAME = "TrustLayer demo"  # the connector's name in claude.ai
-_ID_BYTES = 10
+MARK = 6  # hex digits in a mark
+_RANDOM_BYTES = 4  # of a link's id, so that two links of one visitor differ
+_ID_BYTES = _RANDOM_BYTES + MARK  # and two marks, at two hex digits a byte
 _TAG_BYTES = 16
 _CONTEXT = b"trustlayer-link-1"  # changing it ends every link, like changing the secret
+_MARK_CONTEXT = b"trustlayer-visitor-1"
 TOKEN_LENGTH = 48  # characters: (10 + 4 + 16) bytes in base32
 TOKEN = re.compile(rf"[a-z2-7]{{{TOKEN_LENGTH}}}")
 
@@ -43,6 +51,11 @@ class Link:
     id: str  # hex; names the link's sandbox, and is safe to show
     token: str  # the secret part of the address
     expires: float  # seconds since the epoch
+
+    @property
+    def maker(self) -> str:
+        """The visitor who made it, as the limits know them."""
+        return maker_of(self.id)
 
 
 class Links:
@@ -71,9 +84,18 @@ class Links:
             return cls(secret.encode("utf-8"), clock=clock), True
         return cls(secrets.token_bytes(32), clock=clock), False
 
-    def issue(self) -> Link:
-        """A new link, good for `lifetime` seconds from now."""
-        link_id = os.urandom(_ID_BYTES)
+    def mark(self, text: str) -> str:
+        """A short name for a visitor or a network, which only the secret's holder can tie
+        back to `text`."""
+        digest = hmac.new(self._secret, _MARK_CONTEXT + text.encode("utf-8"), hashlib.sha256)
+        return digest.hexdigest()[:MARK]
+
+    def issue(self, maker: str) -> Link:
+        """A new link, good for `lifetime` seconds from now, for the visitor whose two marks
+        `maker` is."""
+        link_id = os.urandom(_RANDOM_BYTES) + bytes.fromhex(maker)
+        if len(link_id) != _ID_BYTES:
+            raise ValueError(f"a link's maker is {2 * MARK} hex digits, not {maker!r}")
         expires = int(self.clock()) + self.lifetime
         payload = link_id + struct.pack(">I", expires // 60)
         token = _encode(payload + self._tag(payload))
@@ -97,6 +119,11 @@ class Links:
 
     def _tag(self, payload: bytes) -> bytes:
         return hmac.new(self._secret, _CONTEXT + payload, hashlib.sha256).digest()[:_TAG_BYTES]
+
+
+def maker_of(link_id: str) -> str:
+    """The visitor who made a link, by its id: their mark, and their network's."""
+    return link_id[-2 * MARK :]
 
 
 def address(service: str, token: str) -> str:

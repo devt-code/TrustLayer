@@ -30,6 +30,7 @@ from trustlayer.judge.service import JudgeService
 ROOT = Path(__file__).resolve().parents[1]
 LAB = Lab.load(ROOT / "scenarios")
 SECRET = "a test secret that is long enough"
+MAKER = "0a1b2c3d4e5f"  # who made a link, as the limits know them
 BASE = "http://demo.test"
 
 
@@ -87,8 +88,9 @@ def connect(app: FastAPI, token: str, mode: str = "auto", answer: str | None = N
     return Client(transport, mode=mode, elicitation_handler=pick if answer else None)
 
 
-async def new_link(http: httpx2.AsyncClient) -> dict[str, Any]:
-    answer = await http.post("/api/links")
+async def new_link(http: httpx2.AsyncClient, address: str = "") -> dict[str, Any]:
+    headers = {"CF-Connecting-IP": address} if address else {}
+    answer = await http.post("/api/links", headers=headers)
     assert answer.status_code == 200, answer.text
     return answer.json()
 
@@ -103,17 +105,21 @@ def text(result: Any) -> str:
 def test_a_link_is_signed_lowercase_and_good_for_seven_days() -> None:
     clock = Clock()
     links = Links(SECRET.encode(), clock=clock)
-    link = links.issue()
+    link = links.issue(MAKER)
     assert re.fullmatch(rf"[a-z2-7]{{{TOKEN_LENGTH}}}", link.token)
     assert re.fullmatch(r"[0-9a-f]{20}", link.id)
     assert link.expires == (int(clock.now) + LIFETIME) // 60 * 60
-    assert links.check(link.token) == link
+    assert links.check(link.token) == link and link.maker == MAKER
+    assert links.issue(MAKER).id != link.id, "two links of one visitor differ"
+    for wrong in ("", "0a1b2c", MAKER + "00", "not hex at all"):
+        with pytest.raises(ValueError):
+            links.issue(wrong)
 
 
 def test_a_tampered_expired_or_foreign_token_is_refused() -> None:
     clock = Clock()
     links = Links(SECRET.encode(), clock=clock)
-    token = links.issue().token
+    token = links.issue(MAKER).token
     flipped = token[:-1] + ("a" if token[-1] != "a" else "b")
     assert links.check(flipped) is None
     assert links.check(token.upper()) is None
@@ -126,7 +132,7 @@ def test_a_tampered_expired_or_foreign_token_is_refused() -> None:
 def test_without_a_secret_links_work_until_the_service_stops() -> None:
     first, durable = Links.from_secret("")
     second, _ = Links.from_secret("")
-    token = first.issue().token
+    token = first.issue(MAKER).token
     assert not durable
     assert first.check(token) is not None and second.check(token) is None
     assert Links.from_secret(SECRET)[1]
@@ -309,23 +315,37 @@ def test_a_link_opened_in_a_browser_gets_a_note_that_it_is_for_claude() -> None:
     assert call.status_code != 429, "the page views used up the link's one call"
 
 
-def test_each_link_has_a_limit_of_its_own() -> None:
+def test_a_visitor_s_links_share_one_limit_and_another_s_have_their_own() -> None:
     limiter = Limiter(1, 0.001, everyone=(100, 100.0))
+    settings = Settings(link_secret=SECRET, behind_cloudflare=True)
 
     async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
-        first, second = (await new_link(http))["token"], (await new_link(http))["token"]
+        mine = [(await new_link(http, "203.0.113.7"))["token"] for _ in range(2)]
+        theirs = (await new_link(http, "198.51.100.4"))["token"]
         body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
         return [
-            (await http.post(f"/c/{token}/mcp", json=body)).status_code
-            for token in (first, first, second)
+            (await http.post(f"/c/{token}/mcp", json=body)).status_code for token in (*mine, theirs)
         ]
 
-    statuses = serve(work, call_limiter=limiter)
-    assert statuses[1] == 429 and statuses[2] != 429
+    statuses = serve(work, settings, call_limiter=limiter)
+    assert statuses[0] != 429 and statuses[1] == 429 and statuses[2] != 429
+
+
+def test_when_everyone_s_calls_are_too_many_the_connector_answers_503() -> None:
+    limiter = Limiter(60, 1.0, everyone=(1, 0.001))
+
+    async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
+        token = (await new_link(http))["token"]
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        return [await http.post(f"/c/{token}/mcp", json=body) for _ in range(2)]
+
+    first, second = serve(work, call_limiter=limiter)
+    assert first.status_code != 503 and second.status_code == 503
+    assert second.json()["detail"].startswith("The demo is busy. Try again in ")
 
 
 def test_past_the_day_s_budget_the_connector_answers_503() -> None:
-    settings = Settings(link_secret=SECRET, daily_bytes=1)
+    settings = Settings(link_secret=SECRET, daily_bytes=500)
 
     async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
         token = (await new_link(http))["token"]  # this answer spends the budget
@@ -379,6 +399,36 @@ def test_nobody_can_push_out_a_sandbox_in_use() -> None:
     sandboxes.get("c")
     assert sandboxes.peek("a") is None and sandboxes.peek("b") is not None
     assert len(sandboxes) == 2
+
+
+def test_one_network_s_links_hold_a_quarter_of_the_sandboxes_at_most() -> None:
+    clock = Clock()
+    sandboxes = Sandboxes(clock=clock, limit=8)
+    sandboxes.network = lambda link: link[0]  # each link here is named after its network
+    for link in ("a1", "a2", "b1", "a1"):
+        sandboxes.get(link)
+        clock.now += 1
+    assert sandboxes.room("a3")
+    sandboxes.get("a3")
+    assert sandboxes.peek("a2") is None, "their own that's been idle longest makes way"
+    assert sandboxes.peek("a1") is not None and sandboxes.peek("b1") is not None
+    assert len(sandboxes) == 3
+
+
+def test_the_last_sandboxes_are_for_networks_that_have_none() -> None:
+    clock = Clock()
+    sandboxes = Sandboxes(clock=clock, limit=8)
+    sandboxes.network = lambda link: link[0]
+    for link in ("a1", "b1", "c1", "d1", "e1", "f1"):
+        sandboxes.get(link)
+    assert not sandboxes.room("a2") and sandboxes.room("g1")
+    with pytest.raises(ToolError, match="in use right now"):
+        sandboxes.get("a2")
+    sandboxes.get("g1")
+    sandboxes.get("h1")
+    assert len(sandboxes) == 8 and not sandboxes.room("i1")
+    clock.now += YIELD_SECONDS  # everyone has left theirs alone for a while
+    assert sandboxes.room("a2") and sandboxes.room("i1")
 
 
 def test_a_new_link_waits_while_every_sandbox_is_in_use() -> None:

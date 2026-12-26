@@ -81,7 +81,8 @@ def test_healthz_says_what_runs_and_since_when() -> None:
         "scenarios": 117,  # the benchmark's 97 and the 20 adaptive attacks
         "sandboxes": 0,
         "traffic_today": {"used": 0, "limit": DAILY_BYTES},
-        "load": {"requests": 0, "streams": 0, "refused": {}},
+        "refusals_today": {"used": 0, "limit": DAILY_BYTES // 10},
+        "load": {"arriving": 0, "requests": 0, "streams": 0, "refused": {}, "hung_up": 0},
         "lab": {"on": True, "state": "on", "why": None},
         "connector": {"on": True, "state": "on", "why": None},
         "judge": {
@@ -564,7 +565,7 @@ def test_a_link_with_one_character_changed_is_refused() -> None:
     smoke = _smoke_script()
     assert set(smoke.TOKEN_LETTERS) == set("abcdefghijklmnopqrstuvwxyz234567")
     links, _ = Links.from_secret("a secret for this test")
-    token = links.issue().token
+    token = links.issue("0a1b2c3d4e5f").token
     altered = smoke.altered_token(token)
     assert len(altered) == len(token) and set(altered) <= set(smoke.TOKEN_LETTERS)
     assert sum(one != other for one, other in zip(altered, token, strict=True)) == 1
@@ -759,7 +760,7 @@ def test_ci_deploys_main_after_its_checks_then_smoke_tests_the_live_service() ->
     asked = 'echo "asked_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"'
     assert steps.index(asked) < steps.index("RENDER_DEPLOY_HOOK}&ref=")
     # ...so the smoke test can wait for an instance that started since.
-    smoke = job["steps"][-1]
+    smoke = next(step for step in job["steps"] if "smoke_demo.py" in step.get("run", ""))
     assert smoke["env"] == {"ASKED_AT": "${{ steps.deploy.outputs.asked_at }}"}
     assert (
         'smoke_demo.py --url "$DEMO_URL" --commit "$GITHUB_SHA" --started-after "$ASKED_AT"'

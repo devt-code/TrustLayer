@@ -22,12 +22,13 @@
   checks (see `trustlayer.api.connector` and `trustlayer.gateway.hosted`).
 
 Runs are limited per visitor and for everyone, and so are new links, the connector's calls
-and what a page can do to a link (see `trustlayer.api.limits`). What every request passes
-through on its way here, and back, is in `trustlayer.api.middleware`: the gate, which
-bounds what any request can take; the headers every answer carries; the log's one line per
-request; and the count of the day's traffic. Work that keeps the processor busy runs in a
-few threads (`trustlayer.api.workers`), so the service still answers while it goes on.
-Answers over 1 KB are compressed when the client accepts gzip.
+and what a page can do to a link (see `trustlayer.api.limits`): whoever made a link is the
+visitor its calls count for. What every request passes through on its way here, and back,
+is in `trustlayer.api.middleware`: the gate, which bounds what any request can take; the
+headers every answer carries; the log's one line per request; and the count of the day's
+traffic. Work that keeps the processor busy runs in a few threads
+(`trustlayer.api.workers`), so the service still answers while it goes on. Answers over
+1 KB are compressed when the client accepts gzip.
 
 Each feature has an off switch, an environment variable set to `off`: `TRUSTLAYER_LAB` (the
 Attack Lab, its real-agent mode included), `TRUSTLAYER_CONNECTOR` (personal links and
@@ -89,9 +90,9 @@ from trustlayer.api.lab import (
     RunRequest,
     UnknownScenario,
 )
-from trustlayer.api.limits import LINK_KEY, DailyBudget, Limiter, visitor
+from trustlayer.api.limits import DailyBudget, Limiter, Verdict, network, visitor
 from trustlayer.api.links import NAME as CONNECTOR_NAME
-from trustlayer.api.links import Link, Links, address, install_link
+from trustlayer.api.links import Link, Links, address, install_link, maker_of
 from trustlayer.api.middleware import (
     HEALTH,
     AccessLog,
@@ -132,17 +133,18 @@ SITE = "https://devt-code.github.io/TrustLayer/"
 SITE_ORIGIN = "https://devt-code.github.io"  # the demo pages' origin: the published site
 LAB_SWITCH = "TRUSTLAYER_LAB"
 CONNECTOR_SWITCH = "TRUSTLAYER_CONNECTOR"
-# 3.7 GB over a month of 31 days. Render's free plan allows 5, and counts what this can't
-# see: the refusals sent once a day's budget is gone, and what a restart forgets.
+# With the refusals' own tenth, 4.1 GB over a month of 31 days. Render's free plan allows 5,
+# and counts what this can't see: what the connections themselves cost, and what the service
+# sent before a restart.
 DAILY_BYTES = 120_000_000
 RUNS_PER_VISITOR = (20, 0.5)  # a burst of 20 runs, then one every 2 seconds
 RUNS_FOR_EVERYONE = (60, 5.0)  # a burst of 60, then 5 a second: what a tenth of a CPU runs
 CATALOGUE_MAX_AGE = 300  # seconds a browser may keep the list of scenarios
 LINKS_PER_VISITOR = (5, 5 / 3_600)  # a burst of 5 new links, then 5 an hour
 LINKS_FOR_EVERYONE = (60, 1.0)
-CALLS_PER_LINK = (60, 1.0)  # a burst of 60 requests to the connector, then one a second
+CALLS_PER_VISITOR = (60, 1.0)  # a burst of 60 requests through their links, then one a second
 CALLS_FOR_EVERYONE = (240, 20.0)
-ACTIONS_PER_LINK = (20, 1 / 3)  # what a page does to a link: a burst of 20, then 20 a minute
+ACTIONS_PER_VISITOR = (20, 1 / 3)  # what a page does to a link: 20 in a burst, then 20 a minute
 ACTIONS_FOR_EVERYONE = (120, 10.0)
 # Custom attacks that ask the Gemma judge, whose free quota every visitor shares.
 GEMMA_RUNS_PER_VISITOR = (10, 1 / 30)  # a burst of 10, then one every 30 seconds
@@ -276,10 +278,11 @@ def create_app(
         links, durable = Links.from_secret(settings.link_secret, clock=clock)
     if sandboxes is None:
         sandboxes = Sandboxes(clock=clock, judge=judge)
-    sandboxes.work = lambda link: partial(workers.run, f"{LINK_KEY}{link}")
+    sandboxes.work = lambda link: partial(workers.run, maker_of(link))
+    sandboxes.network = network
     connector = hosted_app(build_hosted_gateway(sandboxes))
     if call_limiter is None:
-        call_limiter = Limiter(*CALLS_PER_LINK, everyone=CALLS_FOR_EVERYONE)
+        call_limiter = Limiter(*CALLS_PER_VISITOR, everyone=CALLS_FOR_EVERYONE)
     if gemma_limiter is None:
         gemma_limiter = Limiter(*GEMMA_RUNS_PER_VISITOR, everyone=GEMMA_RUNS_FOR_EVERYONE)
     if stream_limiter is None:
@@ -289,7 +292,7 @@ def create_app(
     if agent_limiter is None:
         agent_limiter = Limiter(*AGENT_RUNS_PER_VISITOR, everyone=AGENT_RUNS_FOR_EVERYONE)
     if action_limiter is None:
-        action_limiter = Limiter(*ACTIONS_PER_LINK, everyone=ACTIONS_FOR_EVERYONE)
+        action_limiter = Limiter(*ACTIONS_PER_VISITOR, everyone=ACTIONS_FOR_EVERYONE)
 
     def lab_state() -> dict[str, Any]:
         """Whether the Attack Lab runs here, and if not, why."""
@@ -419,8 +422,9 @@ def create_app(
     @app.head(HEALTH, include_in_schema=False)  # for uptime checkers that only ask for headers
     async def health() -> dict[str, Any]:
         """Whether the service is up, what it runs, how much of today's traffic budget it
-        has used, and how busy it is: the requests and streams it's answering now, and how
-        many it has refused since it started, by why."""
+        has used, and how busy it is: the requests and streams it's answering now, the ones
+        whose bodies are still on their way, how many it has refused since it started, by
+        why, and how many of those it hung up on."""
         current: Lab | None = app.state.lab
         return {
             "ok": True,
@@ -432,10 +436,13 @@ def create_app(
             "scenarios": len(current.offered()) if current else None,
             "sandboxes": len(sandboxes),
             "traffic_today": allowances.budget.snapshot(),
+            "refusals_today": allowances.refusals.snapshot(),
             "load": {
+                "arriving": allowances.bodies.total,
                 "requests": allowances.at_once.total,
                 "streams": allowances.streams.total,
                 "refused": dict(sorted(allowances.refused.items())),
+                "hung_up": allowances.hung_up,
             },
             "lab": lab_state(),
             "connector": connector_state(),
@@ -449,12 +456,8 @@ def create_app(
         opens the "add custom connector" dialog already filled in."""
         verdict = link_limiter.take(request.state.visitor)
         if not verdict.allowed:
-            raise HTTPException(
-                429,
-                f"That's a lot of links. Try again in {verdict.retry_after} s.",
-                {"Retry-After": str(verdict.retry_after)},
-            )
-        link = links.issue()
+            raise _refused(verdict, "That's a lot of links.")
+        link = links.issue(request.state.visitor)
         service = settings.service_url or str(request.base_url).rstrip("/")
         url = address(service, link.token)
         return JSONResponse(
@@ -475,13 +478,9 @@ def create_app(
         if link is None:
             raise HTTPException(404, "That isn't a valid link, or it has expired.")
         if acting:
-            verdict = action_limiter.take(link.id)
+            verdict = action_limiter.take(link.maker)
             if not verdict.allowed:
-                raise HTTPException(
-                    429,
-                    f"That's a lot at once for one link. Try again in {verdict.retry_after} s.",
-                    {"Retry-After": str(verdict.retry_after)},
-                )
+                raise _refused(verdict, "That's a lot at once.")
         return link, sandboxes.peek(link.id)
 
     def not_full(sandbox: Sandbox) -> None:
@@ -530,7 +529,7 @@ def create_app(
         chain holds, where it breaks if it doesn't, and its latest digest."""
         link, sandbox = linked(token, acting=True)
         records = list(sandbox.guard.log) if sandbox else []
-        broken = await workers.run(f"{LINK_KEY}{link.id}", find_break, records)
+        broken = await workers.run(link.maker, find_break, records)
         return {
             "records": len(records),
             "intact": broken is None,
@@ -624,13 +623,11 @@ def create_app(
         if judged:
             verdict = gemma_limiter.take(request.state.visitor)
             if not verdict.allowed:
-                headers["Retry-After"] = str(verdict.retry_after)
-                raise HTTPException(
-                    429,
+                why = (
                     "That's a lot of runs with the Gemma judge, whose free quota every visitor "
-                    f"shares. Try again in {verdict.retry_after} s, or run without the judge.",
-                    headers,
+                    "shares. You can run it without the judge."
                 )
+                raise _refused(verdict, why, headers)
         try:
             lane = WAITING if judged else LONG
             result = await workers.run(request.state.visitor, current.run_custom, body, lane=lane)
@@ -656,12 +653,11 @@ def create_app(
             )
         verdict = agent_limiter.take(request.state.visitor)
         if not verdict.allowed:
-            raise HTTPException(
-                429,
+            why = (
                 "That's a lot of runs with Gemma as the agent, whose free quota every visitor "
-                f"shares. Try again in {verdict.retry_after} s.",
-                {"Retry-After": str(verdict.retry_after)},
+                "shares."
             )
+            raise _refused(verdict, why)
         assert judge is not None  # the agent is on, so there's a model to ask
         service, loop, scenario = judge, asyncio.get_running_loop(), body.scenario
 
@@ -749,17 +745,14 @@ def create_app(
 
     def allow_a_run(request: Request) -> dict[str, str]:
         """The visitor's limits, for one run: the headers that say how many runs are left, or
-        a 429 that says when to try again."""
+        a refusal that says when to try again."""
         verdict = limiter.take(request.state.visitor)
         headers = {
             "RateLimit-Limit": str(verdict.limit),
             "RateLimit-Remaining": str(verdict.remaining),
         }
         if not verdict.allowed:
-            headers["Retry-After"] = str(verdict.retry_after)
-            raise HTTPException(
-                429, f"That's a lot of runs. Try again in {verdict.retry_after} s.", headers
-            )
+            raise _refused(verdict, "That's a lot of runs.", headers)
         return headers
 
     @app.get("/")
@@ -789,11 +782,7 @@ def create_app(
         the service sends it. It asks no model."""
         verdict = stream_limiter.take(request.state.visitor)
         if not verdict.allowed:
-            raise HTTPException(
-                429,
-                f"That's a lot of stream checks. Try again in {verdict.retry_after} s.",
-                {"Retry-After": str(verdict.retry_after)},
-            )
+            raise _refused(verdict, "That's a lot of stream checks.")
         return StreamingResponse(
             stream.check(kind, ticks, gap),
             media_type=stream.FORMATS[kind],
@@ -801,8 +790,9 @@ def create_app(
         )
 
     app.mount("/c", LinkGate(connector, links, call_limiter, sandboxes.room))
-    # Each middleware added wraps the ones before it, so the gate is the innermost: what it
-    # refuses still carries the headers, and is logged and counted (see the middleware).
+    # Each middleware added wraps the ones before it, so everything passes the gate before
+    # any of the service's code sees it, and what it refuses still carries the headers, and
+    # is logged and counted (see the middleware).
     closed = {}
     if not settings.lab:
         closed["/api/lab"] = (
@@ -814,7 +804,6 @@ def create_app(
             "The connector is switched off on this demo service for now. The recorded "
             "replays on the site still work."
         )
-    app.add_middleware(Gate, allow=allowances, closed=closed)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.allowed_origins),
@@ -822,13 +811,14 @@ def create_app(
         allow_headers=["Content-Type"],
         max_age=600,
     )
+    app.add_middleware(Gate, allow=allowances, closed=closed, origins=settings.allowed_origins)
     # Streams stay uncompressed: a proxy may hold back a compressed stream to pack it whole.
     unpacked = (*DEFAULT_EXCLUDED_CONTENT_TYPES, stream.NDJSON)
     app.add_middleware(GZipMiddleware, minimum_size=1000, exclude_content_types=unpacked)
     app.add_middleware(SecurityHeaders)
     app.add_middleware(AccessLog)
     who = partial(visitor, links=links, behind_cloudflare=settings.behind_cloudflare)
-    app.add_middleware(CountBytes, budget=allowances.budget, who=who)
+    app.add_middleware(CountBytes, allow=allowances, who=who)
     return app
 
 
@@ -906,6 +896,18 @@ def _packed(answer: Mapping[str, Any]) -> tuple[bytes, bytes]:
 
 def _off(state: str, why: str) -> dict[str, Any]:
     return {"on": False, "state": state, "why": why}
+
+
+def _refused(verdict: Verdict, why: str, headers: Mapping[str, str] | None = None) -> HTTPException:
+    """The answer for a request over a limit: a 429 that says `why` when it's the visitor's
+    own, or a 503 when everyone's is low, and when to try again."""
+    status, said = (503, "The demo is busy.") if verdict.everyone else (429, why)
+    wait = verdict.retry_after
+    return HTTPException(
+        status,
+        f"{said} Try again in {wait} s.",
+        {**(headers or {}), "Retry-After": str(wait)},
+    )
 
 
 def _load_lab(folder: str) -> Lab | None:

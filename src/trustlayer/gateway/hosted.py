@@ -21,6 +21,11 @@ there's no room for a new one, the one idle longest makes way, if it has been id
 YIELD_SECONDS; otherwise the new link waits, so nobody can push out a sandbox in use. A
 restart drops them all; a link still works after one, with a fresh sandbox.
 
+Anyone can make links, a few an hour, and each is good for days, so one visitor could save
+up enough of them to take every sandbox. One network's links (`Sandboxes.network`) hold at
+most a quarter of the sandboxes, and past that a new one takes the place of their own that
+has been idle longest. The last quarter is for networks that have none.
+
 A new sandbox checks the hosted tool list against the pins before its first answer, as
 the local gateway does when a client connects. The hosted tools are fixed and pinned, so
 that one check, and its one audit record, holds for as long as the sandbox does, however
@@ -85,6 +90,7 @@ YIELD_SECONDS = 600  # a sandbox idle this long makes way for a new one when the
 MAX_CALLS = 500  # calls one sandbox answers; then the link needs a fresh start
 MAX_TEXT = 200_000  # characters those calls may carry, in arguments and results together
 MAX_RECORDS = 2_500  # audit records it keeps
+KEPT = 1 / 4  # of the sandboxes: what one network may hold, and what's for those with none
 NO_ROOM = (
     "Every sandbox of the TrustLayer demo is in use right now. Try again in a few minutes. The "
     "recorded replays on the site still work."
@@ -176,7 +182,8 @@ class Sandboxes:
         self.idle = idle
         self.state: StateStore | None = None  # where held calls wait; set as the service starts
         self.work: Callable[[str], Work] | None = None  # how a link's checks run in a thread
-        self._items: OrderedDict[str, Sandbox] = OrderedDict()
+        self.network: Callable[[str], str] = str  # whose a link is; its own, unless it's set
+        self._items: OrderedDict[str, Sandbox] = OrderedDict()  # used last, last
 
     def get(self, link: str) -> Sandbox:
         """The link's sandbox, made now if it has none, and marked as just used. Raises
@@ -185,10 +192,10 @@ class Sandboxes:
         self._expire(now)
         sandbox = self._items.get(link)
         if sandbox is None:
-            if not self.room(link):
+            place = self._place(link, now)
+            if place is None:
                 raise ToolError(NO_ROOM)
-            if len(self._items) >= self.limit:
-                self.drop(next(iter(self._items)))
+            self.drop(place)
             sandbox = self._items[link] = self._make(link, now)
         else:
             self._items.move_to_end(link)
@@ -204,10 +211,20 @@ class Sandboxes:
         """Whether the link has a sandbox, or could get one now."""
         now = self.clock()
         self._expire(now)
-        if link in self._items or len(self._items) < self.limit:
-            return True
+        return link in self._items or self._place(link, now) is not None
+
+    def _place(self, link: str, now: float) -> str | None:
+        """Whose place a new sandbox for the link would take: a link's, or "" for a free one.
+        None when there's no room."""
+        network = self.network(link)
+        theirs = [other for other in self._items if self.network(other) == network]
+        share = int(self.limit * KEPT)
+        if theirs and len(theirs) >= share > 0:
+            return theirs[0]
+        if len(self._items) < self.limit - (share if theirs else 0):
+            return ""
         longest_idle = next(iter(self._items.values()))
-        return now - longest_idle.seen >= YIELD_SECONDS
+        return longest_idle.link if now - longest_idle.seen >= YIELD_SECONDS else None
 
     def drop(self, link: str) -> bool:
         """Forget the link's sandbox, and the calls it holds, so its next call starts a fresh

@@ -17,7 +17,7 @@ import uvicorn
 
 from trustlayer.api import server
 from trustlayer.api.app import Settings, create_app
-from trustlayer.api.limits import DailyBudget
+from trustlayer.api.limits import DailyBudget, Limiter
 from trustlayer.api.middleware import Allowances
 from trustlayer.api.server import OPTIONS
 
@@ -25,10 +25,16 @@ HEALTH = b"GET /healthz HTTP/1.1\r\nHost: demo\r\n\r\n"
 
 
 @contextlib.contextmanager
-def running(monkeypatch: pytest.MonkeyPatch, headers: float = 0.4, **changes: Any) -> Iterator[int]:
+def running(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: float = 0.4,
+    allow: Allowances | None = None,
+    **changes: Any,
+) -> Iterator[int]:
     """The demo on a real socket, with limits short enough for a test; it yields the port."""
     monkeypatch.setattr(server, "HEADER_SECONDS", headers)
-    allow = Allowances(DailyBudget(1_000_000), body_seconds=0.4)
+    if allow is None:
+        allow = Allowances(DailyBudget(1_000_000), body_seconds=0.4)
     app = create_app(Settings(scenarios="no such folder"), allowances=allow)
     options = {**OPTIONS, "log_config": None, "log_level": "error", "timeout_keep_alive": 0.8}
     config = uvicorn.Config(app, host="127.0.0.1", port=0, **{**options, **changes})
@@ -112,6 +118,40 @@ def test_a_body_that_stops_halfway_gets_an_answer(monkeypatch: pytest.MonkeyPatc
         half.sendall(b"POST /api/links HTTP/1.1\r\nHost: demo\r\nContent-Length: 100\r\n\r\n{")
         received = until_closed(half)
     assert received.startswith(b"HTTP/1.1 408") and b"x-content-type-options" in received
+
+
+def test_past_the_day_s_refusals_the_service_hangs_up_and_goes_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    allow = Allowances(DailyBudget(1_000_000), requests=Limiter(2, 5.0, everyone=(100, 50.0)))
+    allow.refusals = DailyBudget(0)
+    asks = b"GET / HTTP/1.1\r\nHost: demo\r\n\r\n"
+    with running(monkeypatch, allow=allow) as port:
+        with connect(port) as flood:
+            for _ in range(2):
+                flood.sendall(asks)
+                assert next_answer(flood)[0] == 200
+            flood.sendall(asks * 3)  # the first is over the limit, and the others never count
+            assert until_closed(flood) == b"", "no answer, not even an error's"
+        assert allow.hung_up == 1 and allow.refused == {"rate": 1}
+        time.sleep(0.5)  # until the visitor may ask again
+        with connect(port) as later:
+            later.sendall(asks)
+            assert next_answer(later)[0] == 200
+    assert allow.bodies.total == allow.at_once.total == 0
+
+
+def test_a_request_with_two_lengths_gets_an_answer_and_nothing_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # What one side takes for the end of a body, another could take for its middle: the rest
+    # of the connection isn't read, so nothing can be hidden in it.
+    hidden = b"0\r\n\r\nGET /healthz HTTP/1.1\r\nHost: demo\r\n\r\n"
+    head = b"POST /api/links HTTP/1.1\r\nHost: demo\r\nTransfer-Encoding: chunked\r\n"
+    with running(monkeypatch) as port, connect(port) as both:
+        both.sendall(head + b"Content-Length: %d\r\n\r\n" % len(hidden) + hidden)
+        received = until_closed(both)
+    assert received.startswith(b"HTTP/1.1 400") and received.count(b"HTTP/1.1") == 1
 
 
 def test_past_its_connections_the_service_says_it_s_busy_at_once(

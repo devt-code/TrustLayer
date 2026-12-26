@@ -253,7 +253,7 @@ TrustLayer/
 **Demo safety.**
 - Each visitor gets a sandbox, and it expires.
 - The fake tools can't reach the real internet, and visitors can't add tools.
-- Rate, input-size, processor-time and session limits, for each visitor and for everyone.
+- Rate, input-size, processor-time and session limits, for each visitor and for everyone. The last quarter of whatever everyone shares is kept for visitors who have used little of it lately, so that a few can't keep the rest out.
 - A strict Content Security Policy, and visitor text is never rendered as HTML.
 - An off switch for each feature, real-agent mode included.
 

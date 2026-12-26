@@ -99,9 +99,9 @@ GEMMA_NOTE = (
 JUDGE_REPORT = "judge"  # ml/reports/judge.json, as `make judge-test` writes it
 
 BUDGETS_NOTE = (
-    "The targets in the plan's performance section, checked against this eval. Two are "
-    "measured against the live demo service after each deploy, by its smoke test. CI "
-    "reports every budget on each push."
+    "The targets in the plan's performance section, checked against this eval. CI fails when "
+    "one is over, so a change that breaks it isn't published. Two are checked against the live "
+    "demo service instead, by the smoke test that follows each deploy."
 )
 
 # The model reports the Classic ML section reads, as `make train`, `make challenger`,

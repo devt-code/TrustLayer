@@ -113,8 +113,8 @@ judge-record:  ## Ask Gemma every question the eval's Gemma rows ask, into scena
 agent-check:  ## Run a sample of scenarios with Gemma as the agent, into ml/reports/agent.md (GEMINI_API_KEY in .env; ARGS=--plan only shows the runs)
 	uv run $(if $(wildcard .env),--env-file .env) python -m ml.agent_check --scenarios scenarios --out ml/reports $(ARGS)
 
-budgets:  ## Check the results against the plan's budgets (ARGS=--enforce fails on any that's over)
-	uv run trustlayer budgets --results results/results.json $(ARGS)
+budgets:  ## Check the results against the plan's budgets, and fail if one is over
+	uv run trustlayer budgets --results results/results.json --enforce
 
 check: lint test eval budgets site web-test web  ## Everything CI runs, in the same order
 

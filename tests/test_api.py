@@ -366,8 +366,9 @@ def serving(app: Any) -> Iterator[str]:
 
 
 def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_commit(
-    capsys: pytest.CaptureFixture[str],
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     settings = Settings(commit="feedface", scenarios=str(ROOT / "scenarios"))
     with serving(create_app(settings)) as url:
         smoke = _smoke_script()
@@ -396,6 +397,7 @@ def test_the_smoke_test_passes_against_a_real_server_and_fails_on_the_wrong_comm
         assert "from here, network included (target: under 1 s)" in out
         assert "ok: budget: tool calls through a link took " in out
         assert "at the 95th percentile, of 10 (target: under 100 ms)" in out
+        assert "::notice" not in out, "only a GitHub workflow has a page to put it on"
         assert "Server time per answer (median): /healthz " in out
         assert ", a tool call through a link " in out
         assert smoke.main(["--url", url, "--commit", "c0ffee", "--wait", "0.3"]) == 1
@@ -432,6 +434,71 @@ def test_the_smoke_test_passes_while_features_are_switched_off(
     assert "ok: skipped the Attack Lab, which is off here: its address says so with a 503" in out
     assert "ok: skipped the published replays: they need the Attack Lab" in out
     assert "ok: skipped the connector, which is off here: its address says so with a 503" in out
+
+
+def test_a_live_budget_is_broken_only_when_it_s_over_three_times(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    smoke = _smoke_script()
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    slept: list[float] = []
+    monkeypatch.setattr(smoke.time, "sleep", slept.append)
+
+    def timed(*times: float) -> Any:
+        """A budget of a second, measured as these times, one after the other."""
+        first, *later = times
+        measured = iter(later)
+        return smoke.LiveBudget("a run took {}", 1_000.0, first, lambda: next(measured))
+
+    def checked(*found: Any) -> list[str]:
+        slept.clear()
+        report = smoke.Report()
+        report.budgets.extend(found)
+        smoke.check_live_budgets("https://demo.example", report)
+        return report.lines
+
+    assert checked(timed(999.4)) == ["budget: a run took 999 ms (target: under 1 s)"]
+    assert slept == [], "one that's met is measured once"
+    calls = smoke.LiveBudget("calls took {}", 100.0, 4.25, lambda: 0.0)
+    assert checked(timed(1_000.0, 120.0), calls) == [
+        "budget: a run took 120 ms (target: under 1 s), at try 2 of 3",
+        "budget: calls took 4.2 ms (target: under 100 ms)",
+    ]
+    assert slept == [smoke.BUDGET_PAUSE], "the limit itself is over, as in the plan's 'under'"
+    assert "waiting: a run took 1000 ms, so it's measured again" in capsys.readouterr().out
+    over = r"^budget: a run took 1300 ms \(target: under 1 s\), at try 3 of 3$"
+    with pytest.raises(smoke.SmokeFailure, match=over):
+        checked(timed(1_100.0, 1_200.0, 1_300.0, 10.0))
+    assert slept == [smoke.BUDGET_PAUSE] * 2
+
+    # In a GitHub workflow they also go on the run's page, as one line.
+    capsys.readouterr()
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    checked(timed(120.0), calls)
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "::notice title=Budgets of the demo service::https://demo.example: a run took 120 ms "
+        "(target: under 1 s); calls took 4.2 ms (target: under 100 ms)"
+    )
+    checked()  # nothing was measured: the features were off
+    assert capsys.readouterr().out == ""
+
+
+def test_a_live_budget_is_measured_on_answers_not_on_refusals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    smoke = _smoke_script()
+
+    def answer(ms: float | None, status: int = 200) -> Any:
+        headers = {} if ms is None else {"server-timing": f"app;dur={ms}"}
+        return smoke.Answer(status, headers, b"", 0.5)
+
+    ten = [answer(float(ms)) for ms in range(1, 11)]
+    assert smoke._percentile_95(ten) == 10.0, "of 10, the 95th percentile is the slowest"
+    assert smoke._percentile_95([answer(float(ms)) for ms in range(1, 101)]) == 95.0
+    with pytest.raises(smoke.SmokeFailure, match="made to time the service got a 429"):
+        smoke._percentile_95([*ten, answer(0.1, status=429)])
+    with pytest.raises(smoke.SmokeFailure, match="doesn't say how long the server took"):
+        smoke._percentile_95([*ten, answer(None)])
 
 
 def test_the_smoke_test_compares_live_runs_with_the_published_replays(

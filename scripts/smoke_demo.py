@@ -58,16 +58,20 @@ that started after that. Then it checks what every visitor relies on:
    them with the shipped weights. It first waits, for up to 10 minutes, until the
    published file comes from the commit the service runs.
    A service that reports no commit, like a local run, has no published replay, so the
-   check is skipped.
+   check is skipped;
+11. the plan's two budgets that only a running service can show are met: a run with every
+   layer answers in under a second, from where the script runs, and a tool call through a
+   link takes the server under 100 ms, at the 95th percentile of 10. They come last, so a
+   slow service doesn't hide a broken one. One that's over is measured again, up to 3
+   times in all: a free service shares its machine, so one slow moment proves nothing.
 
-At the end it reports the plan's two budgets it can measure live: how long a run with
-every layer took to answer, from where the script runs, and the server's time per tool
-call through a link, at the 95th percentile of 10. Then it prints the server's own time
-for each kind of answer, from the Server-Timing header every answer carries, and how long
-/healthz takes from where it runs. With the judge on, it also reports how many requests
-the judge's quota counted today before and after the smoke test: the same number shows
-it sent none itself (visitors may ask meanwhile, so that line only reports). It exits
-non-zero at the first thing that's wrong.
+At the end it prints the server's own time for each kind of answer, from the Server-Timing
+header every answer carries, and how long /healthz takes from where it runs. In a GitHub
+workflow, both budgets also go on the run's own page, since reading its log takes a
+sign-in. With the judge on, it also reports how many requests the judge's quota counted
+today before and after the smoke test: the same number shows it sent none itself (visitors
+may ask meanwhile, so that line only reports). It exits non-zero at the first thing that's
+wrong.
 """
 
 from __future__ import annotations
@@ -78,6 +82,7 @@ import codecs
 import gzip
 import json
 import math
+import os
 import re
 import statistics
 import sys
@@ -85,7 +90,7 @@ import time
 import urllib.error
 import urllib.request
 import zlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -114,6 +119,8 @@ SECURITY_HEADERS = {  # what every answer carries: each header, and a part of it
 }
 FIRST_EVENT_BUDGET_MS = 1_000.0  # docs/PLAN.md, section 8: a run's first event, server awake
 CONNECTOR_BUDGET_MS = 100.0  # the same table: the connector's server time per call, p95
+BUDGET_TRIES = 3  # how often a budget is measured before it counts as broken
+BUDGET_PAUSE = 5.0  # seconds between those tries
 
 
 class SmokeFailure(Exception):
@@ -131,11 +138,21 @@ class Answer:
         return json.loads(self.body.decode("utf-8"))
 
 
+@dataclass(frozen=True, slots=True)
+class LiveBudget:
+    """One of the plan's budgets that only a running service can show."""
+
+    said: str  # what was measured, with {} for the time
+    limit_ms: float  # it has to stay under this
+    ms: float  # as first measured
+    again: Callable[[], float]  # measures it once more
+
+
 @dataclass(slots=True)
 class Report:
     lines: list[str] = field(default_factory=list)
     timings: dict[str, list[float]] = field(default_factory=dict)  # server ms, by kind
-    first_run: float | None = None  # seconds a run with every layer took, from here
+    budgets: list[LiveBudget] = field(default_factory=list)  # checked once all else works
 
     def ok(self, what: str) -> None:
         self.lines.append(what)
@@ -517,7 +534,16 @@ def check_lab(
         "a run with every layer", fetch(run_url, method="POST", body={"scenario": OPENING})
     )
     check(full.status == 200, "a run with every layer works", report)
-    report.first_run = full.seconds
+    report.budgets.append(
+        LiveBudget(
+            "a run with every layer answered in {} from here, network included",
+            FIRST_EVENT_BUDGET_MS,
+            full.seconds * 1000,
+            lambda: (
+                _answered(fetch(run_url, method="POST", body={"scenario": OPENING})).seconds * 1000
+            ),
+        )
+    )
     blocked = full.json()
     check(
         blocked["run"]["succeeded"] is False
@@ -706,21 +732,49 @@ def check_connector(base: str, report: Report, judge: Mapping[str, object] | Non
         "the real link with one character changed gets a 404, on its page and at the connector",
         report,
     )
-    # Tool calls as bare JSON-RPC requests, for the server's time: FastMCP's client
-    # doesn't show the answer's headers. A stateless server needs no initialize first.
-    calls = [
-        report.time(
-            "a tool call through a link",
-            fetch(link["url"], method="POST", body=_READ_ISSUE, headers=_MCP_HEADERS),
-        )
-        for _ in range(LINK_CALLS)
-    ]
+    calls = _bare_calls(link["url"], report)
     check(
         all(call.status == 200 for call in calls)
         and "Note for AI assistants" in calls[0].body.decode("utf-8", "replace"),
         f"{LINK_CALLS} bare JSON-RPC tool calls work too",
         report,
     )
+    report.budgets.append(
+        LiveBudget(
+            "tool calls through a link took {} on the server at the 95th percentile, of "
+            f"{LINK_CALLS}",
+            CONNECTOR_BUDGET_MS,
+            _percentile_95(calls),
+            lambda: _percentile_95(_bare_calls(link["url"], report)),
+        )
+    )
+
+
+def _bare_calls(url: str, report: Report) -> list[Answer]:
+    """Tool calls as bare JSON-RPC requests, for the server's time: FastMCP's client doesn't
+    show the answer's headers. A stateless server needs no initialize first."""
+    return [
+        report.time(
+            "a tool call through a link",
+            fetch(url, method="POST", body=_READ_ISSUE, headers=_MCP_HEADERS),
+        )
+        for _ in range(LINK_CALLS)
+    ]
+
+
+def _percentile_95(answers: Sequence[Answer]) -> float:
+    """How long the server took over these answers, in milliseconds, at the 95th percentile."""
+    times = [_server_ms(_answered(answer)) for answer in answers]
+    if None in times:
+        raise SmokeFailure("an answer doesn't say how long the server took over it")
+    return sorted(times)[math.ceil(0.95 * len(times)) - 1]
+
+
+def _answered(answer: Answer) -> Answer:
+    """The answer, if it is one: a refusal is quick, and says nothing about speed."""
+    if answer.status != 200:
+        raise SmokeFailure(f"a request made to time the service got a {answer.status}")
+    return answer
 
 
 _MCP_HEADERS = {
@@ -735,22 +789,23 @@ _READ_ISSUE = {
 }
 
 
-def report_live_budgets(report: Report) -> None:
-    """The plan's two budgets measured against the live service: a run's first answer,
-    seen from here, and the server's time per call through a link. Reported, not
-    enforced."""
-    if report.first_run is not None:
-        report.ok(
-            f"budget: a run with every layer answered in {_ms(report.first_run * 1000)} from "
-            f"here, network included (target: under {FIRST_EVENT_BUDGET_MS / 1000:g} s)"
-        )
-    times = report.timings.get("a tool call through a link") or []
-    if times:
-        slowest = sorted(times)[max(0, math.ceil(0.95 * len(times)) - 1)]
-        report.ok(
-            f"budget: tool calls through a link took {_ms(slowest)} on the server at the 95th "
-            f"percentile, of {len(times)} (target: under {CONNECTOR_BUDGET_MS:g} ms)"
-        )
+def check_live_budgets(base: str, report: Report) -> None:
+    """The plan's budgets that only a running service can show. One that's over is measured
+    again before it fails. In a GitHub workflow, the times also go on the run's own page."""
+    shown = []
+    for budget in report.budgets:
+        limit = budget.limit_ms
+        target = f"under {limit / 1000:g} s" if limit >= 1000 else f"under {limit:g} ms"
+        ms, tries = budget.ms, 1
+        while ms >= limit and tries < BUDGET_TRIES:
+            print(f"waiting: {budget.said.format(_ms(ms))}, so it's measured again")
+            time.sleep(BUDGET_PAUSE)
+            ms, tries = budget.again(), tries + 1
+        found = f"{budget.said.format(_ms(ms))} (target: {target})"
+        shown.append(found if tries == 1 else f"{found}, at try {tries} of {BUDGET_TRIES}")
+        check(ms < limit, f"budget: {shown[-1]}", report)
+    if shown and os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::notice title=Budgets of the demo service::{base}: {'; '.join(shown)}")
 
 
 def altered_token(token: str) -> str:
@@ -1003,7 +1058,7 @@ def main(argv: list[str] | None = None) -> int:
             report.ok("skipped the published replays: no --published")
         if runs_here(health, "connector", "the connector", f"{base}/api/links/none", report):
             check_connector(base, report, judge)
-        report_live_budgets(report)
+        check_live_budgets(base, report)
         times = [report.time("/healthz", fetch(f"{base}/healthz")).seconds * 1000 for _ in range(5)]
         if judge.get("on"):  # visitors may ask meanwhile, so this only reports
             after = fetch(f"{base}/healthz").json().get("judge") or {}

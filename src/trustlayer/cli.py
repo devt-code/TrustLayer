@@ -74,7 +74,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     budgets.add_argument("--results", default="results/results.json", help="results file to read")
     budgets.add_argument(
-        "--enforce", action="store_true", help="exit 1 when a budget the eval measures is over"
+        "--enforce",
+        action="store_true",
+        help="exit 1 when a budget the eval measures is over, or wasn't measured",
     )
 
     serve = commands.add_parser(
@@ -656,7 +658,7 @@ def _budgets(results_path: str, *, enforce: bool) -> int:
     except (OSError, ValueError, KeyError, TypeError) as error:
         return _error(f"{path} isn't a results file this version can read: {error}")
     _say(budget_checks.format_checks(checks, enforce=enforce))
-    return 1 if enforce and budget_checks.over(checks) else 0
+    return 1 if enforce and budget_checks.broken(checks) else 0
 
 
 def _site(results_path: str, out: str, reports_dir: str) -> int:

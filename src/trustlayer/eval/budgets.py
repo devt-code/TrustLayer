@@ -9,13 +9,15 @@ Four of the plan's eight budgets come out of the eval itself:
   recorded answers let it run;
 - approval prompts per normal task: the full ladder's row, the one the site's tiles show.
 
-Two are measured live, against the demo service, by the post-deploy smoke test
-(scripts/smoke_demo.py): a run's first answer and the connector's time per call. The
-site's first content holds by design: the results page is static, with no scripts. And
-how long the service takes to wake is watched, not enforced: that's Render's.
+Two are checked live, against the demo service, by the post-deploy smoke test
+(scripts/smoke_demo.py), which fails when one is over: a run's first answer and the
+connector's time per call. The site's first content holds by design: the results page is
+static, with no scripts. And how long the service takes to wake is watched, not enforced:
+that's Render's.
 
-`trustlayer budgets` prints each one. With `--enforce` it fails when any the eval measures
-is over. CI reports them on every push.
+`trustlayer budgets` prints each one. With `--enforce`, as `make budgets` and CI run it, it
+fails when any the eval measures is over, or wasn't measured at all: only Gemma's may be
+missing, because its answers need an API key to record.
 """
 
 from __future__ import annotations
@@ -80,7 +82,7 @@ BUDGETS: tuple[Budget, ...] = (
 
 ELSEWHERE = {
     DESIGN: "a static page with no scripts, served from GitHub Pages",
-    LIVE: "measured after each deploy, against the live service, by the smoke test",
+    LIVE: "checked after each deploy, against the live service, by the smoke test",
     WATCHED: "watched, not enforced: it's how long Render takes to start a sleeping free "
     "service, and the pages wake it as they open",
 }
@@ -119,25 +121,47 @@ def over(checks: Sequence[Check]) -> list[Check]:
     return [found for found in checks if found.status == OVER]
 
 
+def broken(checks: Sequence[Check]) -> list[Check]:
+    """The budgets that stop a commit: any that's over, and any the eval should have measured
+    and didn't, or a check that broke would pass for a budget that's met."""
+    return [
+        found
+        for found in checks
+        if found.status == OVER or (found.status == NOT_MEASURED and found.budget.name != "gemma")
+    ]
+
+
 def format_checks(checks: Sequence[Check], *, enforce: bool = False) -> str:
-    """The budgets as `trustlayer budgets` prints them: two lines each."""
+    """The budgets as `trustlayer budgets` prints them: two lines each, then what's over. When
+    they're enforced, each of those gets a line that CI also shows on the run's own page
+    (.github/problem-matcher.json)."""
     lines = ["Budgets, from docs/PLAN.md (section 8):"]
     for found in checks:
-        target = found.budget.target[:1].lower() + found.budget.target[1:]
-        said = ", ".join(part for part in (found.measured, found.detail) if part)
         lines += [
-            f"  {found.status:<13}{found.budget.label}; target: {target}",
-            f"  {'':<13}{said}",
+            f"  {found.status:<13}{found.budget.label}; {_target(found.budget)}",
+            f"  {'':<13}{_said(found)}",
         ]
-    late = over(checks)
+    late = broken(checks) if enforce else over(checks)
     lines.append("")
     if not late:
         lines.append("Every budget the eval measures is met.")
+    elif enforce:
+        lines += [
+            f"FAILED: {found.budget.label}: {_said(found)} ({_target(found.budget)})"
+            for found in late
+        ]
     else:
         names = ", ".join(found.budget.label for found in late)
-        then = "" if enforce else " Reporting only: --enforce fails on them."
-        lines.append(f"{len(late)} over: {names}.{then}")
+        lines.append(f"{len(late)} over: {names}. Reporting only: --enforce fails on them.")
     return "\n".join(lines)
+
+
+def _target(budget: Budget) -> str:
+    return f"target: {budget.target[:1].lower()}{budget.target[1:]}"
+
+
+def _said(found: Check) -> str:
+    return ", ".join(part for part in (found.measured, found.detail) if part)
 
 
 def _core(budget: Budget, results: Mapping[str, Any]) -> Check:

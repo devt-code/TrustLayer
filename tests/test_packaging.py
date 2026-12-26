@@ -3,8 +3,9 @@ files the gateway needs, a README whose links work on PyPI and whose example pol
 what it says, a changelog that starts with this version, a release workflow that publishes
 only the version its tag names, and a security policy and a bypass form that hold up.
 
-CI's package job builds the wheel, installs it into a clean environment and runs
-scripts/smoke_installed.py against it; these tests guard the source side of that.
+CI's package job builds the wheel, installs it into a clean environment, and runs
+scripts/smoke_installed.py and then every test against it; these tests guard the source side
+of that.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from trustlayer.core import (
     record_answer,
 )
 from trustlayer.core.provenance import GUARANTEED, W
+from trustlayer.eval import budgets
 from trustlayer.gateway.guard import LAYERS
 from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
@@ -266,6 +268,9 @@ def test_a_failed_check_shows_on_the_run_s_own_page() -> None:
     assert shown("smoke test failed: /healthz gave 502") == ["/healthz gave 502"]
     test = "tests/test_api.py::test_health - assert 1 == 2"
     assert shown(f"FAILED {test}") == shown(f"ERROR {test}") == [test]
+    over = budgets.Check(budgets.BUDGETS[0], budgets.OVER, "2.40 ms", "over by 0.40 ms")
+    *_, line = budgets.format_checks([over], enforce=True).splitlines()
+    assert shown(line) == [line.removeprefix("FAILED: ")] and "2.40 ms" in line
     for fine in ("ok: 25 runs in 2 s", "1 failed, 9 passed in 2.50s", "ERROR: the demo's own log"):
         assert not shown(fine)
     says = {"abuse_demo": "'FAILED'}: {", "xss_demo": "'FAILED'}: {"}
@@ -278,6 +283,26 @@ def test_a_failed_check_shows_on_the_run_s_own_page() -> None:
         checkout, matcher = ci["jobs"][job]["steps"][:2]
         assert checkout["uses"].startswith("actions/checkout@"), "the file has to be there"
         assert matcher == {"run": 'echo "::add-matcher::.github/problem-matcher.json"'}
+
+
+def test_ci_runs_every_test_on_the_installed_package_too() -> None:
+    """The check job has the locked version of everything TrustLayer needs, a new user the
+    newest. So the package job adds only the tests' own tools to its clean environment, at
+    their locked versions, and never this checkout's source."""
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    runs = [step.get("run", "") for step in ci["jobs"]["package"]["steps"]]
+    python = '"$RUNNER_TEMP/clean/bin/python"'
+    export, choose, install, test = runs[-1].splitlines()
+    assert export == "uv export --locked --only-group dev --only-group ml --no-hashes \\"
+    chosen = re.fullmatch(r"  \| grep -E '\^\((\S+)\)==' > \"\$RUNNER_TEMP/tools\.txt\"", choose)
+    assert install == f'uv pip install --python {python} -r "$RUNNER_TEMP/tools.txt"'
+    assert test == f"{python} -m pytest"
+    assert f"uv pip install --python {python} dist/*.whl" in runs[-3]
+    assert runs[-2] == f"{python} scripts/smoke_installed.py"
+    assert PYPROJECT["tool"]["pytest"]["ini_options"]["pythonpath"] == ["."], "src isn't on it"
+    groups = PYPROJECT["dependency-groups"]
+    needed = {re.split("[>=]", tool)[0] for tool in (*groups["dev"], *groups["ml"])}
+    assert chosen and set(chosen[1].split("|")) == needed - {"ruff"}, "ruff runs no tests"
 
 
 def test_the_release_workflow_publishes_the_tag_s_version_through_trusted_publishing() -> None:

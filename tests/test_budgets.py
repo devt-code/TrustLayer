@@ -1,5 +1,5 @@
 """The budgets in docs/PLAN.md (section 8), checked against an eval's results, and the
-command that reports them, or fails on them when told to."""
+command that reports them, or fails on them when told to, as CI tells it."""
 
 from __future__ import annotations
 
@@ -162,7 +162,12 @@ def test_the_command_reports_and_fails_only_when_told_to(
         "1 over: Passing a 64 KB tool result to the agent. Reporting only: --enforce fails on them."
     )
     assert main(["budgets", "--results", str(path), "--enforce"]) == 1
-    assert "Reporting only" not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Reporting only" not in out
+    assert out.endswith(
+        "\n\nFAILED: Passing a 64 KB tool result to the agent: 47.6 ms, the whole scan, which the "
+        "agent then waited for, over by 27.6 ms (target: 95th percentile under 20 ms)\n"
+    )
     path.write_text(json.dumps(results()), encoding="utf-8")
     assert main(["budgets", "--results", str(path), "--enforce"]) == 0
     assert "Every budget the eval measures is met." in capsys.readouterr().out
@@ -173,11 +178,59 @@ def test_the_command_reports_and_fails_only_when_told_to(
     assert "isn't a results file" in capsys.readouterr().err
 
 
-def test_ci_and_make_check_report_the_budgets_after_the_eval() -> None:
+def test_every_budget_that_s_over_gets_a_line_of_its_own_when_enforced() -> None:
+    slow = results(scan_64kb={"to_agent_ms_p95": 21.5, "ms_p95": 47.6})
+    slow["rows"][2]["summary"].update(prompts_per_normal_task=0.25)
+    said = budgets.format_checks(budgets.check(slow), enforce=True)
+    assert [line for line in said.splitlines() if line.startswith("FAILED")] == [
+        "FAILED: Passing a 64 KB tool result to the agent: 21.5 ms, then the full scan behind it, "
+        "off the agent's path: 47.6 ms, over by 1.50 ms (target: 95th percentile under 20 ms)",
+        "FAILED: Approval prompts per normal task: 0.25 in the full ladder's row, + Classic ML, "
+        "over by 0.05 (target: under 0.2)",
+    ]
+
+
+def test_an_enforced_budget_that_wasn_t_measured_stops_a_commit_too(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Or a mistake that ends the timing would turn the check off, and nobody would hear."""
+    assert budgets.broken(budgets.check(results())) == [], "Gemma's may be missing: it needs a key"
+    untimed = results(scan_64kb=None)
+    for found in untimed["rows"]:
+        found["summary"]["core_us_p95"] = None
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps(untimed), encoding="utf-8")
+    assert main(["budgets", "--results", str(path)]) == 0
+    assert "Every budget the eval measures is met." in capsys.readouterr().out
+    assert main(["budgets", "--results", str(path), "--enforce"]) == 1
+    assert [line for line in capsys.readouterr().out.splitlines() if "FAILED" in line] == [
+        "FAILED: TrustLayer time per call, without Gemma: no row was timed "
+        "(target: 95th percentile under 2 ms)",
+        "FAILED: Passing a 64 KB tool result to the agent: the eval didn't time it "
+        "(target: 95th percentile under 20 ms)",
+    ]
+    assert [check.budget.name for check in budgets.broken(budgets.check({}))] == [
+        "core",
+        "scan",
+        "prompts",
+    ]
+
+
+def test_ci_and_make_check_stop_at_a_budget_that_s_over() -> None:
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
-    runs = [step.get("run", "") for step in ci["jobs"]["check"]["steps"]]
-    assert runs.index("make budgets") == runs.index("make eval") + 1
+    steps = ci["jobs"]["check"]["steps"]
+    runs = [step.get("run", "") for step in steps]
+    at = runs.index("make budgets")
+    assert at == runs.index("make eval") + 1
+    assert "continue-on-error" not in steps[at] and "if" not in steps[at]
+    # Nothing of a commit that's over is published: both deploys wait for this job.
+    assert {name for name, job in ci["jobs"].items() if "check" in job.get("needs", ())} == {
+        "demo",
+        "deploy",
+    }
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    recipe = re.search(r"^budgets:.*\n\t(.+)$", makefile, flags=re.MULTILINE)
+    assert recipe is not None and recipe.group(1).endswith(" --enforce")
     check = re.search(r"^check: (.+?)  ##", makefile, flags=re.MULTILINE)
     assert check is not None
     order = check.group(1).split()

@@ -221,6 +221,8 @@ def plan_init(
         or any(map(_from_testrange, before.get("mcpServers", {}).values()))
     )
 
+    movable = {name: _spec(entry) for name, entry in _movable(servers).items()}
+    already = _names_behind(movable, gateway_servers)
     kept: dict[str, Any] = {}
     for name, entry in servers.items():
         if name == ENTRY:
@@ -230,13 +232,10 @@ def plan_init(
             plan.left[name] = why
             kept[name] = entry
             continue
-        spec = _spec(entry)
-        new_name = _name_behind(name, spec, gateway_servers, plan.moved) or _usable_name(
-            name, taken=set(gateway_servers)
-        )
+        new_name = already.get(name) or _usable_name(name, taken=set(gateway_servers))
         if new_name != name:
             plan.renamed[name] = new_name
-        gateway_servers[new_name] = spec
+        gateway_servers[new_name] = movable[name]
         plan.moved.append(new_name)
 
     if testrange:
@@ -536,18 +535,31 @@ def _why_it_stays(entry: Any) -> str:
     return ""
 
 
-def _name_behind(name: str, spec: Any, behind: dict[str, Any], moved: list[str]) -> str | None:
-    """The name this very server has behind TrustLayer already: installers add theirs to the
-    client's file again. None when it isn't there."""
-    numbered = re.compile(re.escape(_usable_name(name, taken=set())) + r"(-\d+)?")
-    return next(
-        (
-            there
-            for there, known in behind.items()
-            if known == spec and there not in moved and numbered.fullmatch(there)
-        ),
-        None,
-    )
+def _names_behind(servers: dict[str, Any], behind: dict[str, Any]) -> dict[str, str]:
+    """The names these servers have behind TrustLayer already, where they are: installers add
+    theirs to the client's file again. Two can look alike, `files` and `files-2` with the
+    same command, so this pairs as many as it can, or one of them would start twice."""
+    could: dict[str, list[str]] = {}
+    for name, spec in servers.items():
+        usual = _usable_name(name, taken=set())
+        numbered = re.compile(re.escape(usual) + r"(-\d+)?")
+        same = [there for there, known in behind.items() if known == spec]
+        could[name] = sorted(filter(numbered.fullmatch, same), key=lambda there: there != usual)
+    whose: dict[str, str] = {}
+
+    def pair(name: str, tried: set[str]) -> bool:
+        """Finds this one a name, if need be by moving another one to its next best."""
+        for there in could[name]:
+            if there not in tried:
+                tried.add(there)
+                if there not in whose or pair(whose[there], tried):
+                    whose[there] = name
+                    return True
+        return False
+
+    for name in servers:
+        pair(name, set())
+    return {name: there for there, name in whose.items()}
 
 
 def _usable_name(name: str, taken: set[str]) -> str:

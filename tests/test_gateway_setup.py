@@ -260,6 +260,15 @@ ROUNDS = st.tuples(  # what the user does to the file, then what they run
 @settings(max_examples=200, deadline=None)
 @example([([("files", A)], "init"), ([("files", B)], "init"), ([("files", B)], "init")])
 @example([([("files", B), ("files-2", B)], "init"), ([("files", REMOTE)], "undo")])
+# Two that look alike, added again in the other order: neither may start a third time.
+@example([([("files-2", B), ("files", B)], "init"), ([("files", B), ("files-2", B)], "init")])
+@example(
+    [
+        ([("files", A)], "init"),
+        ([("files", B), ("files-2", B)], "init"),
+        ([("files-2", B), ("files", B)], "init"),
+    ]
+)
 @given(st.lists(ROUNDS, min_size=1, max_size=6))
 def test_undo_gives_every_server_back_once(rounds: list[Any]) -> None:
     """Whatever happened in between: init again, the test range, servers added and removed,

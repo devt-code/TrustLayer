@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from trustlayer.core.events import ToolDefinition
-from trustlayer.gateway.auditlog import trustlayer_home
+from trustlayer.gateway.auditlog import make_folder, trustlayer_home
 from trustlayer.judge.client import DEFAULT_MODEL
 from trustlayer.judge.scheduler import DEFAULT_LIMITS
 from trustlayer.judge.service import DEADLINE
@@ -229,7 +229,7 @@ def write_pins(path: str | Path, tools: Mapping[str, ToolDefinition]) -> Path:
             for _, tool in sorted(tools.items())
         ],
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_folder(path.parent)
     draft = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     draft.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(draft, path)  # all at once, so a gateway reloading it never reads half a file

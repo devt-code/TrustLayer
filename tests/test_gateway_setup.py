@@ -115,6 +115,7 @@ def test_init_moves_local_servers_behind_trustlayer_and_keeps_everything_else(
     assert servers[1].env == {"NOTES_TOKEN": SECRET}
     assert backup is not None and backup.read_bytes() == original
     assert (mode(path), mode(gateway), mode(backup)) == (0o600, 0o600, 0o600)
+    assert mode(home) == 0o700
 
 
 def test_a_dry_run_writes_nothing_and_no_output_shows_a_secret(

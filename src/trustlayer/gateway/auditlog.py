@@ -21,6 +21,7 @@ This module reads and writes files, so it's shell code. It never imports FastMCP
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -38,6 +39,7 @@ SCHEMA = "1"
 BATCH = 50  # records written together
 FLUSH_SECONDS = 1.0  # the longest a record waits to be written
 MAX_BUFFER = 10_000  # records kept for another try while the disk refuses writes
+USUAL_HOME = "~/.trustlayer"
 LOG_FILE = "audit.db"
 
 _FIELDS = (
@@ -81,7 +83,29 @@ class AuditLogError(Exception):
 
 def trustlayer_home() -> Path:
     """Where TrustLayer keeps its state: $TRUSTLAYER_HOME, or ~/.trustlayer."""
-    return Path(os.environ.get("TRUSTLAYER_HOME") or "~/.trustlayer").expanduser()
+    return Path(os.environ.get("TRUSTLAYER_HOME") or USUAL_HOME).expanduser()
+
+
+def make_folder(folder: Path) -> None:
+    """Make a folder for a file of TrustLayer's, if it isn't there. TrustLayer's home is made for
+    its owner alone, since what's in it says what the agent read and sent. The usual one is
+    closed to others in any case: 0.2.0 left it open to whoever could enter the user's home."""
+    home = trustlayer_home()
+    if home in (folder, *folder.parents):
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Path.expanduser would raise for an account that has no home, as in a container.
+        usual = home == Path(os.path.expanduser(USUAL_HOME))
+        if usual and home.stat().st_mode & 0o077:
+            with contextlib.suppress(OSError):  # someone else's folder: writing there will tell
+                home.chmod(0o700)
+    folder.mkdir(parents=True, exist_ok=True)
+
+
+def make_file(path: Path) -> None:
+    """Make an empty file for a database, if it isn't there, that only its owner can open. SQLite
+    takes an empty file for a new database, and makes the files beside it just as private."""
+    make_folder(path.parent)
+    os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
 
 
 def default_path() -> Path:
@@ -98,7 +122,7 @@ class AuditLog:
         self._flushed_at = clock()
         self._warned = False
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+            make_file(self.path)
             self._db = sqlite3.connect(self.path)
             self._db.execute("PRAGMA busy_timeout = 5000")
             self._db.execute("PRAGMA journal_mode = WAL")

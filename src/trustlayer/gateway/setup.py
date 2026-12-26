@@ -56,7 +56,7 @@ from typing import Any
 
 from trustlayer import __version__
 from trustlayer.core.cleaning import visible
-from trustlayer.gateway.auditlog import trustlayer_home
+from trustlayer.gateway.auditlog import make_folder, trustlayer_home
 from trustlayer.gateway.config import SERVER_NAME, ConfigError, config_from_dict
 from trustlayer.testrange import POLICY_FILE
 from trustlayer.testrange.world import DEFAULT_SPECS
@@ -624,6 +624,7 @@ def _free(path: Path) -> Path:
 def _write(path: Path, content: bytes, mode: int) -> None:
     """Write a file whole, at once, with the given permissions from the start. A link stays
     one: the file it leads to is written."""
+    make_folder(path.parent)
     path = Path(os.path.realpath(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     draft = path.with_name(f".{path.name}.{os.getpid()}.tmp")

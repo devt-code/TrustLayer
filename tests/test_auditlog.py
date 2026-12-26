@@ -13,6 +13,7 @@ import asyncio
 import functools
 import os
 import sqlite3
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,7 @@ from trustlayer.gateway.auditlog import (
     format_records,
     format_reports,
     read_latest,
+    trustlayer_home,
     verify,
 )
 from trustlayer.gateway.guard import LAYERS, Guard
@@ -362,3 +364,75 @@ def test_when_the_disk_refuses_records_a_send_doesn_t_run_but_a_read_does(
         "TrustLayer blocked mail.send_email: it couldn't write the decision to its audit log"
     )
     assert world.outbound == []
+
+
+# Who can open it
+
+
+def mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def test_the_tests_stay_out_of_your_own_folder() -> None:
+    """One of them used to open it, through `trustlayer verify`."""
+    assert trustlayer_home() != Path("~/.trustlayer").expanduser()
+
+
+def test_only_you_can_open_what_trustlayer_keeps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The log says what the agent read and sent, and a held call shows what it would send."""
+    home = tmp_path / "some" / "where"
+    monkeypatch.setenv("TRUSTLAYER_HOME", str(home))
+    log, state = AuditLog(default_path()), StateStore(home / "state.db")
+    for record in a_chain():
+        log.write(record, urgent=True)
+    state.request_reset("s1")
+    kept = {path.name: mode(path) for path in home.iterdir()}
+    assert {"audit.db", "audit.db-wal", "state.db", "state.db-wal"} <= set(kept)
+    assert set(kept.values()) == {0o600} and mode(home) == 0o700
+
+
+def test_the_usual_folder_is_closed_if_an_earlier_version_left_it_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("TRUSTLAYER_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    usual = tmp_path / ".trustlayer"
+    usual.mkdir()
+    usual.chmod(0o755)
+    AuditLog(default_path())
+    assert mode(usual) == 0o700
+
+
+def test_a_folder_you_made_keeps_its_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    monkeypatch.setenv("TRUSTLAYER_HOME", str(shared))
+    AuditLog(default_path())
+    assert (mode(shared), mode(shared / "audit.db")) == (0o755, 0o600)
+
+
+def test_an_account_without_a_home_can_say_where_to_keep_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A container that runs as a bare number has none."""
+
+    def nobody(_: int) -> Any:
+        raise KeyError("no such user")
+
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr("pwd.getpwuid", nobody)
+    monkeypatch.setenv("TRUSTLAYER_HOME", str(tmp_path / "data"))
+    AuditLog(default_path())
+    assert mode(tmp_path / "data") == 0o700
+
+
+def test_a_state_in_memory_leaves_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The demo service keeps its held calls that way."""
+    monkeypatch.chdir(tmp_path)
+    StateStore(":memory:").request_reset("s1")
+    assert not list(tmp_path.iterdir())

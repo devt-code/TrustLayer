@@ -46,7 +46,7 @@ from typing import Any
 
 from trustlayer.core.cleaning import visible
 from trustlayer.core.events import ToolDefinition
-from trustlayer.gateway.auditlog import trustlayer_home
+from trustlayer.gateway.auditlog import make_file, trustlayer_home
 
 STATE_FILE = "state.db"
 SCHEMA = "1"
@@ -176,7 +176,8 @@ class StateStore:
         self.path = Path(path).expanduser()
         self._clock = clock
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+            if str(path) != ":memory:":  # which SQLite never writes to disk
+                make_file(self.path)
             self._db = sqlite3.connect(self.path)
             self._db.execute("PRAGMA busy_timeout = 5000")
             self._db.execute("PRAGMA journal_mode = WAL")

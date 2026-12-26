@@ -11,7 +11,7 @@ endif
 # The data the models train and test on stays outside the project, which may sync to iCloud.
 DATA ?= $(HOME)/.cache/trustlayer/data
 
-.PHONY: install fmt lint test eval budgets site check clean web-install web-test web-dev web data audit dataset train card challenger heldout scorecard bench package demo smoke-demo probe-gemma judge-test judge-record agent-check
+.PHONY: install fmt lint test eval budgets site check clean web-install web-test web-dev web data audit dataset train card challenger heldout scorecard bench package demo smoke-demo abuse-demo xss-demo probe-gemma judge-test judge-record agent-check
 
 install:  ## Create the environment and install the project plus dev tools
 	uv sync
@@ -91,6 +91,12 @@ demo:  ## Run the demo service locally, on http://127.0.0.1:8000 (with the Gemma
 
 smoke-demo:  ## Smoke-test a running demo service (DEMO_URL=... to pick one; the live one by default)
 	uv run python scripts/smoke_demo.py --url "$(DEMO_URL)" --published "$(PUBLISHED)"
+
+abuse-demo:  ## Attack demo services of its own on this machine, to see that their limits hold (ARGS="--url ..." visits a running one, gently)
+	uv run python scripts/abuse_demo.py $(ARGS)
+
+xss-demo:  ## Show every page hostile text in Google Chrome, to see that it stays text (run `make eval` and `make web-install` first)
+	uv run python scripts/xss_demo.py
 
 probe-gemma:  ## Check your Gemini API key with Gemma and time the answers (reads GEMINI_API_KEY from .env; never prints it)
 	uv run $(if $(wildcard .env),--env-file .env) python scripts/probe_gemma.py

@@ -22,6 +22,8 @@ It reads `results.json`, the file `make eval` writes. The published site keeps t
 
 The service's address is set when the app is built: the live service, or `VITE_DEMO_API` if that's set. The build's Content-Security-Policy lets the page load only its own script and styles, connect only to itself and that service, and never turn a string into markup or code (Trusted Types, in the browsers that have them). In `make web-dev` the app calls its own server, which passes `/api` and `/healthz` on to a demo service at http://127.0.0.1:8000, so run `make demo` beside it. Text from visitors and from the service is only ever shown as text.
 
+`make xss-demo` checks that last part in a real browser. It builds these pages and the results page, starts a demo service of its own, and puts 30 texts that would run on a careless page (`tests/xss.json`) wherever a stranger's words can go: the results, an address, the link this browser keeps, your own attack, an agent's calls and name, and Gemma's answers. Nothing may run, become an element or a link, or make the browser complain. Then it writes the same texts straight into the pages' HTML, as a mistake in the code would, to see that the Content-Security-Policy still stops them.
+
 ## Commands
 
 Run these from the project root. The viewer needs Node.js 22.18 or later.
@@ -32,6 +34,7 @@ make web-dev       # serve it locally on results/results.json (run make eval fir
 make demo          # in another terminal: the demo service the live pages call in make web-dev
 make web-test      # type-check, then run the tests in test/
 make web           # build into _site/replay/ (run make site first)
+make xss-demo      # show the pages hostile text in Google Chrome (run make eval first)
 ```
 
 ## Layout
@@ -54,7 +57,7 @@ src/service.tsx     the demo service's status chip, and what the pages say while
 src/ScenarioList.tsx, src/ui.tsx   the scenario list, and highlighting
 src/icons.tsx       line icons and the logo, drawn inline (the page loads nothing else)
 policy.ts           the built page's Content-Security-Policy, which vite.config.ts adds
-test/               tests for src/describe.ts, src/demo.ts and policy.ts, run by Node's own test runner
+test/               tests for src/describe.ts, src/demo.ts and policy.ts, and for the ways around React's escaping
 ```
 
-The tests cover `describe.ts` and `demo.ts`, the parts that decide what each badge and sentence says and what the forms accept, and `policy.ts`. Node runs them directly, stripping the types, so they need no test framework.
+The tests cover `describe.ts` and `demo.ts`, the parts that decide what each badge and sentence says and what the forms accept, and `policy.ts`. They also read through all of `src/`, to see that no string becomes markup or code, and that every link's address comes from the page itself or was checked. Node runs them directly, stripping the types, so they need no test framework.

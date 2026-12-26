@@ -23,7 +23,7 @@ See the [roadmap](https://github.com/devt-code/TrustLayer/blob/main/docs/PLAN.md
 
 **Replays:** https://devt-code.github.io/TrustLayer/replay/ shows every run one tool call at a time: what the agent read, where the injection was, what it tried next, which layer allowed, asked about or blocked each call, and what the two models made of it: the classifier's score for every result, and the scorecard's for every data-sending call, term by term.
 
-**Live demo:** the [Attack Lab](https://devt-code.github.io/TrustLayer/replay/#/lab) runs any scenario, or an attack you write, on the demo service under any mix of layers, and lets you answer TrustLayer's prompts yourself. [Connect](https://devt-code.github.io/TrustLayer/replay/#/connect) makes a personal link that puts TrustLayer between claude.ai and a sandbox of fake tools, and shows each decision as it happens. Two more parts are built but wait for a Gemini API key the service doesn't have yet, and the pages say so. One is the Gemma judge: a scenario replays Gemma's recorded answers, while your own attack, or your link once you turn the judge on for it, asks it live, through Google's free tier, which may use what it's sent. The other is Gemma as the agent: a real model decides every call itself, through the same layers, and the page follows the run as it happens. The service runs on a free plan, so its first answer can take a minute while it wakes up. Every visitor gets a limited share of it, so that nobody can use it up for everyone else, and the pages say so when a part of it is switched off or the day's traffic is spent.
+**Live demo:** the [Attack Lab](https://devt-code.github.io/TrustLayer/replay/#/lab) runs any scenario, or an attack you write, on the demo service under any mix of layers, and lets you answer TrustLayer's prompts yourself. [Connect](https://devt-code.github.io/TrustLayer/replay/#/connect) makes a personal link that puts TrustLayer between claude.ai and a sandbox of fake tools, and shows each decision as it happens. Two more parts are built but wait for a Gemini API key the service doesn't have yet, and the pages say so. One is the Gemma judge: a scenario replays Gemma's recorded answers, while your own attack, or your link once you turn the judge on for it, asks it live, through Google's free tier, which may use what it's sent. The other is Gemma as the agent: a real model decides every call itself, through the same layers, and the page follows the run as it happens. The service runs on a free plan, so its first answer can take a minute while it wakes up. Every visitor gets a limited share of it, and part of everything is kept for those who have used little, so that nobody can use it up alone. The pages say so when a part of it is switched off or the day's traffic is spent.
 
 ## Use it with Claude
 
@@ -102,6 +102,8 @@ make site      # build the results page into _site/
 make bench     # time calls through the gateway, end to end, a send's wait for a big result's scan, and the judge's waits with a stand-in model
 make package   # build the package, install it into a clean environment and smoke-test it
 make demo      # run the demo service locally, on http://127.0.0.1:8000
+
+make abuse-demo   # attack a demo service of its own on this machine, to see that its limits hold
 ```
 
 On macOS, if the project folder is inside an iCloud-synced Documents folder, run `make install` instead of `uv sync`. iCloud marks dot-folders such as `.venv` as hidden, and Python 3.12 ignores hidden `.pth` files, which breaks the editable install. In that case the Makefile keeps the environment in `~/.venvs/trustlayer`.
@@ -114,6 +116,7 @@ The replay viewer (`web/`) needs [Node.js](https://nodejs.org/) 22.18 or later. 
 make web-install   # install its packages
 make web-dev       # run it locally on results/results.json, and the live pages with make demo beside it
 make web           # build it into _site/replay/, after make site
+make xss-demo      # show every page hostile text in Google Chrome, after make eval, to see that it stays text
 ```
 
 ## How the benchmark works
@@ -140,7 +143,7 @@ src/trustlayer/gateway/    the MCP gateway, built on FastMCP: one server in fron
 src/trustlayer/api/        the demo service, built on FastAPI: the API behind the live demo
 ml/                        data audit, dataset builder, training, held-out tests, model cards
 web/                       the replay viewer and the live demo's pages (React, Vite and TypeScript)
-scripts/                   smoke tests: an installed package, and a running demo service
+scripts/                   smoke tests of the package and the demo service, and attacks on the demo's limits and pages
 Dockerfile, render.yaml    the demo service's image, and its Render Blueprint (free plan)
 scenarios/                 attack and normal scenarios
 spikes/                    throwaway experiments

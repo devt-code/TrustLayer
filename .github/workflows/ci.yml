@@ -60,6 +60,10 @@ jobs:
       - name: Build the replay viewer
         run: make web
 
+      # In the runner's own Chrome, with the pages and a demo service of its own.
+      - name: Show the pages hostile text
+        run: make xss-demo
+
       - name: Upload the results page
         if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v5
@@ -104,7 +108,7 @@ jobs:
           enable-cache: true
 
       # The smoke test talks MCP through FastMCP's client, a runtime dependency.
-      - name: Install what the smoke test needs
+      - name: Install what the tests of it need
         run: uv sync --locked --no-default-groups
 
       - name: Build the image
@@ -120,6 +124,10 @@ jobs:
         run: >-
           uv run --no-sync python scripts/smoke_demo.py --url http://localhost:10000
           --commit "$GITHUB_SHA" --wait 60
+
+      # As hard as it can: each part gets a container of its own, of Render's free size.
+      - name: Attack it
+        run: uv run --no-sync python scripts/abuse_demo.py --image trustlayer-demo
 
       - name: Show its log
         if: always()
@@ -176,6 +184,12 @@ jobs:
         run: >-
           uv run --no-sync python scripts/smoke_demo.py --url "$DEMO_URL" --commit "$GITHUB_SHA"
           --started-after "$ASKED_AT" --wait 1500 --published "$PUBLISHED_RESULTS"
+
+      # About 40 requests. The image job makes the real attack: Render's terms rule out a heavy
+      # load, and a flood would spend the day's traffic.
+      - name: Check its limits, gently
+        if: steps.deploy.outputs.skipped != 'true'
+        run: uv run --no-sync python scripts/abuse_demo.py --url "$DEMO_URL"
 
   deploy:
     name: Deploy the results page

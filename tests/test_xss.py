@@ -111,7 +111,8 @@ def test_hostile_results_leave_the_page_s_shape_as_it_was(xss: Any, results: dic
     reports = read_reports(ROOT / "ml" / "reports")
     # The page has a note for each reason a row didn't run, so here each row has its own.
     skipped = [{**row, "why": f"{row['name']} waits"} for row in results["skipped_rows"]]
-    results = {**results, "skipped_rows": skipped}
+    # And a commit, which goes into links to GitHub: CI's results have one, a local run's don't.
+    results = {**results, "skipped_rows": skipped, "commit": "0f78866a" * 5}
     plain = Page(render_page(results, reports))
     first = (results["rows"][0], results["adaptive"]["rows"][0])
     runs = [run["id"] for row in first for run in row["scenarios"]]

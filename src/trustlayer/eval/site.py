@@ -755,8 +755,7 @@ def _judge_test(found: dict[str, Any], commit: str | None) -> str:
         "fixed sample, so a few points either way are noise; one model, one version of the "
         "questions, at temperature 0. Google's free tier may use what it receives."
     )
-    ref = commit or "main"
-    link = f"{REPO_URL}/blob/{ref}/ml/reports/judge.md"
+    link = f"{_files(commit)}/ml/reports/judge.md"
     return "\n".join(
         [
             "<h3>The judge's own test</h3>",
@@ -781,11 +780,14 @@ def _seconds(value: float | None) -> str:
 
 def _cards(commit: str | None) -> str:
     """Links to the full model cards, at the commit the page was built from."""
-    ref = commit or "main"
-    links = " · ".join(
-        f'<a href="{_e(REPO_URL)}/blob/{_e(ref)}/{_e(path)}">{_e(name)}</a>' for name, path in CARDS
-    )
+    files = _files(commit)
+    links = " · ".join(f'<a href="{_e(files)}/{_e(path)}">{_e(name)}</a>' for name, path in CARDS)
     return f'<p class="lede">The model cards, with their data, metrics and limits: {links}</p>'
+
+
+def _files(commit: str | None) -> str:
+    """Where GitHub shows the repository's files, at the commit the page was built from."""
+    return f"{REPO_URL}/blob/{quote(commit or 'main', safe='')}"
 
 
 def _table(header: str, lines: list[str]) -> str:
@@ -834,9 +836,8 @@ def _badge(sc: dict[str, Any] | None) -> str:
 def _footer(results: dict[str, Any]) -> str:
     commit = results.get("commit")
     if commit:
-        source = (
-            f'commit <a href="{_e(REPO_URL)}/commit/{_e(commit)}"><code>{_e(commit[:7])}</code></a>'
-        )
+        link = f"{REPO_URL}/commit/{quote(commit, safe='')}"
+        source = f'commit <a href="{_e(link)}"><code>{_e(commit[:7])}</code></a>'
     else:
         source = "a local run"
     policy = results.get("policy", {}).get("name", "unknown")

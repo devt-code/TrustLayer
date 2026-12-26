@@ -1,7 +1,7 @@
 """What the published package promises: one version everywhere, both command names, the
 files the gateway needs, a README whose links work on PyPI and whose example policy does
-what it says, a changelog that starts with this version, and a release workflow that
-publishes only the version its tag names.
+what it says, a changelog that starts with this version, a release workflow that publishes
+only the version its tag names, and a security policy and a bypass form that hold up.
 
 CI's package job builds the wheel, installs it into a clean environment and runs
 scripts/smoke_installed.py against it; these tests guard the source side of that.
@@ -17,6 +17,7 @@ import pytest
 import yaml
 
 import trustlayer
+from trustlayer.api.lab import CustomRequest
 from trustlayer.cli import DESCRIBE_TOOLS, main
 from trustlayer.core import (
     Action,
@@ -29,14 +30,18 @@ from trustlayer.core import (
     inspect_result,
     record_answer,
 )
+from trustlayer.core.provenance import GUARANTEED, W
 from trustlayer.gateway.guard import LAYERS
 from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
 
 ROOT = Path(__file__).resolve().parents[1]
-PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+PROJECT = PYPROJECT["project"]
 README = (ROOT / "README.md").read_text(encoding="utf-8")
 CHANGELOG = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+SECURITY = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+FORMS = ROOT / ".github" / "ISSUE_TEMPLATE"
 REPOSITORY = "https://github.com/devt-code/TrustLayer"
 
 
@@ -85,21 +90,90 @@ def anchor(heading: str) -> str:
     return re.sub(r"[^\w\- ]", "", heading.strip().lower()).replace(" ", "-")
 
 
+# Pages GitHub makes of a repository: each with the file it shows, if it's one of ours.
+PAGES = {
+    "/security/policy": "SECURITY.md",
+    "/security/advisories/new": "SECURITY.md",  # open once private reports are switched on
+    "/issues/new?template=bypass.yml": ".github/ISSUE_TEMPLATE/bypass.yml",
+}
+
+
 def test_links_into_the_repository_lead_somewhere() -> None:
-    """The README's, the changelog's, and the one `trustlayer init` prints."""
-    inside = [
-        link
-        for link in [*links_in(README), *links_in(CHANGELOG), DESCRIBE_TOOLS]
-        if link.startswith(REPOSITORY)
-    ]
-    assert len(inside) > 10
+    """The README's, the changelog's, the security policy's, the issue forms', the report
+    panel's in the viewer, and the one `trustlayer init` prints."""
+    texts = [README, CHANGELOG, f"({DESCRIBE_TOOLS})", SECURITY]
+    texts += [path.read_text(encoding="utf-8") for path in sorted(FORMS.iterdir())]
+    panel = (ROOT / "web" / "src" / "report.ts").read_text(encoding="utf-8")
+    texts.append(panel.replace("${REPO_URL}", REPOSITORY))
+    inside = [link for text in texts for link in re.findall(rf"{REPOSITORY}[^\s)`\"']*", text)]
+    assert len(inside) > 25
     for link in inside:
         page, _, name = link.removeprefix(REPOSITORY).partition("#")
-        path = ROOT / (re.sub(r"^/(blob|tree)/main/", "", page) or "README.md")
+        if page.startswith("/issues/new?${"):  # the panel's own, which it fills in
+            continue
+        path = ROOT / PAGES.get(page, re.sub(r"^/(blob|tree)/main/", "", page) or "README.md")
         assert path.exists(), link
         if name:
             headings = re.findall(r"^#+ (.+)$", path.read_text(encoding="utf-8"), flags=re.M)
             assert name in {anchor(heading) for heading in headings}, link
+
+
+def test_the_docs_name_make_targets_that_exist() -> None:
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    targets = set(re.findall(r"^([a-z-]+):", makefile, flags=re.M))
+    web = (ROOT / "web" / "README.md").read_text(encoding="utf-8")
+    named = {
+        name
+        for text in (README, SECURITY, web)
+        for name in re.findall(r"(?:^|`)make ([a-z-]+)", text, flags=re.M)
+    }
+    assert {"test", "replay-report", "abuse-demo", "web"} <= named
+    assert named <= targets
+
+
+def test_the_security_policy_has_its_facts_right() -> None:
+    # One fingerprint shared is a copy in what's sent, two in what a tool is asked.
+    assert f"up to {GUARANTEED - 1} letters and digits in something sent" in SECURITY
+    assert f"up to {GUARANTEED - 1 + W} in what a tool that only reads is asked" in SECURITY
+    # The same bytes every time takes the same build tool every time.
+    [builder] = PYPROJECT["build-system"]["requires"]
+    assert re.fullmatch(r"hatchling==[\d.]+", builder)
+    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert re.search(r'^ +version: "[\d.]+"$', release, flags=re.M), "and the same uv"
+
+
+def test_the_bypass_form_follows_github_s_rules() -> None:
+    """GitHub shows no form at all when one of these is broken, and says so only on its own
+    pages, once the file is there."""
+    form = yaml.safe_load((FORMS / "bypass.yml").read_text(encoding="utf-8"))
+    assert form["name"] and form["description"]
+    assert set(form) <= {"name", "description", "title", "body"}, "labels would have to exist"
+    fields = [field for field in form["body"] if field["type"] != "markdown"]
+    assert [field["id"] for field in fields] == ["attack", "happened", "version", "notes", "checks"]
+    labels = [field["attributes"]["label"] for field in fields]
+    assert len({label.lower() for label in labels}) == len(labels)
+    assert not any("password" in label.lower() for label in labels)
+    for field in form["body"]:
+        assert field["type"] in {"markdown", "textarea", "input", "checkboxes"}
+        assert set(field) <= {"type", "id", "attributes", "validations"}
+        assert field["type"] != "markdown" or field["attributes"]["value"].strip()
+    boxes = [box["label"] for box in fields[-1]["attributes"]["options"]]
+    assert len(set(boxes)) == len(boxes) == 2
+    chooser = yaml.safe_load((FORMS / "config.yml").read_text(encoding="utf-8"))
+    assert set(chooser) == {"blank_issues_enabled", "contact_links"}
+    assert all(set(link) == {"name", "url", "about"} for link in chooser["contact_links"])
+
+
+def test_the_lab_is_where_the_security_policy_says() -> None:
+    routes = (ROOT / "web" / "src" / "describe.ts").read_text(encoding="utf-8")
+    form = (FORMS / "bypass.yml").read_text(encoding="utf-8")
+    for text in (SECURITY, form):
+        [page] = re.findall(r"https://devt-code\.github\.io/TrustLayer/replay/(#[\w/]+)", text)
+        assert f'CUSTOM_ROUTE = "{page}"' in routes
+    example = ROOT / "tests" / "bypass-report.json"
+    asked = yaml.safe_load(example.read_text(encoding="utf-8"))
+    fields = {name: asked[name] for name in asked if name not in {"version", "commit"}}
+    assert set(fields) == set(CustomRequest.model_fields), "a report is a request to it"
 
 
 def test_the_changelog_starts_with_this_version() -> None:

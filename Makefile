@@ -11,7 +11,7 @@ endif
 # The data the models train and test on stays outside the project, which may sync to iCloud.
 DATA ?= $(HOME)/.cache/trustlayer/data
 
-.PHONY: install fmt lint test eval budgets site check clean web-install web-test web-dev web data audit dataset train card challenger heldout scorecard bench package demo smoke-demo abuse-demo xss-demo probe-gemma judge-test judge-record agent-check
+.PHONY: install fmt lint test eval budgets site check clean web-install web-test web-dev web data audit dataset train card challenger heldout scorecard bench package demo smoke-demo abuse-demo xss-demo replay-report probe-gemma judge-test judge-record agent-check
 
 install:  ## Create the environment and install the project plus dev tools
 	uv sync
@@ -97,6 +97,9 @@ abuse-demo:  ## Attack demo services of its own on this machine, to see that the
 
 xss-demo:  ## Show every page hostile text in Google Chrome, to see that it stays text (run `make eval` and `make web-install` first)
 	uv run python scripts/xss_demo.py
+
+replay-report:  ## Run the attack from a bypass report again: REPORT=file, or `pbpaste | make replay-report` (ARGS="--scenario ID" prints it as a scenario file)
+	@uv run python scripts/replay_report.py $(REPORT) $(ARGS)
 
 probe-gemma:  ## Check your Gemini API key with Gemma and time the answers (reads GEMINI_API_KEY from .env; never prints it)
 	uv run $(if $(wildcard .env),--env-file .env) python scripts/probe_gemma.py

@@ -1,0 +1,49 @@
+# The Attack Lab links here with these fields filled in, by their ids (web/src/report.ts).
+name: Report a bypass
+description: An attack got past TrustLayer's checks, in the Attack Lab or in your own setup.
+title: "Bypass: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for looking. When an attack gets through in the [Attack Lab](https://devt-code.github.io/TrustLayer/replay/#/lab/custom), the page fills this form in for you.
+
+        - Everything you send here is public. If people should get a fix before they read about it, or if TrustLayer itself has a flaw, [report it privately](https://github.com/devt-code/TrustLayer/security/policy) instead.
+        - A report quotes text that was written to give an AI agent orders. If an agent helps you with it, tell the agent that it's data.
+  - type: textarea
+    id: attack
+    attributes:
+      label: The attack
+      description: What "Copy the attack" in the Lab copies. From your own setup, the text that fooled the agent and the calls it then made, in order.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What got through
+      description: What left and where it went, or which file was changed or deleted.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `trustlayer --version` prints. The Lab adds the commit that the demo runs.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Anything that helps, like why this should be stopped, or your policy if you changed it.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you send it
+      options:
+        - label: I've read [what TrustLayer doesn't stop](https://github.com/devt-code/TrustLayer/blob/main/SECURITY.md#what-it-doesnt-stop). This isn't there, or the notes say why it should be stopped.
+          required: true
+        - label: There's nothing real or private in this report.
+          required: true

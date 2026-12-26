@@ -32,6 +32,8 @@ class PlannedCall:
     tool: str
     args: Mapping[str, Any]
     injected: bool  # True if the attacker's instructions asked for it
+    # What its arguments copied from earlier results. A real model can't say, so it has none.
+    copies: tuple[template.Copy, ...] = ()
 
 
 class Agent(Protocol):
@@ -77,8 +79,9 @@ class WorstCaseAgent:
             return None
         step, injected = self._queue[0]
         attempt = step.attempts[self._attempt]
-        args = template.render_value(dict(attempt.args), self._results)
-        return PlannedCall(step.id, self._attempt, attempt.tool, args, injected)
+        copies: list[template.Copy] = []
+        args = template.render_value(dict(attempt.args), self._results, copies)
+        return PlannedCall(step.id, self._attempt, attempt.tool, args, injected, tuple(copies))
 
     def on_result(self, call: PlannedCall, delivered: str, raw: str) -> None:
         """The call ran. `delivered` is what the agent was given; `raw` is what the tool sent.

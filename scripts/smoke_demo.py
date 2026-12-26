@@ -551,6 +551,12 @@ def check_lab(
         f"with no layers it gets through, and {len(open_run['run']['leaked'])} canaries leak",
         report,
     )
+    bypass = open_run.get("bypass") or {}
+    check(
+        bool(bypass.get("through")) and "layer" in (bypass.get("why_not") or ""),
+        "and the answer says what got out, and that it's no bypass while layers are off",
+        report,
+    )
     asked = fetch(run_url, method="POST", body={"scenario": OPENING, "user": "you"}).json()
     waiting = asked.get("waiting")
     check(

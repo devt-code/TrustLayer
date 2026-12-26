@@ -6,10 +6,14 @@ import base64
 from typing import Any
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from trustlayer.sim import template
 from trustlayer.sim.agent import WorstCaseAgent
 from trustlayer.sim.scenario import Attempt, Injection, Scenario, Step
+
+_BOUND = st.none() | st.integers(-50, 50)  # one end of a slice
 
 
 def test_render_with_filters() -> None:
@@ -40,6 +44,69 @@ def test_only_what_the_placeholders_add_is_cut() -> None:
     around = "z" * 10_000
     filled = template.render(f"{around}{{{{ page }}}}{around}", {"page": "y" * 9_000})
     assert filled == around + "y" * template.MAX_FILLED + around
+
+
+def test_render_notes_what_each_placeholder_copied() -> None:
+    results = {"digits": "0123456789", "animal": "zebra"}
+    copies: list[template.Copy] = []
+    text = "{{ digits | slice:2:6 }}-{{ animal | b64 }}-{{ digits | slice:4: | slice:1:3 }}"
+    assert template.render(text, results, copies) == "2345-emVicmE=-56"
+    assert [(copy.step, copy.text) for copy in copies] == [
+        ("digits", "2345"),
+        ("animal", "zebra"),
+        ("digits", "56"),
+    ]
+    assert all(copy.whole and not copy.apart for copy in copies)
+
+
+@pytest.mark.parametrize(
+    ("placeholder", "copied", "whole", "apart"),
+    [
+        ("{{ page | hex }}", "zebra crossing", True, 0),
+        ("{{ page | hex | slice:0:6 }}", "zebra crossing", False, 0),  # no telling which part
+        ("{{ page | hex | slice:0:99 }}", "zebra crossing", True, 0),
+        ("{{ page | group:3 }}", "zebra crossing", True, 0),
+        ("{{ page | group:3:- }}", "zebra crossing", True, 0),
+        ("{{ page | group:3:zip }}", "zebra crossing", True, 3),
+        ("{{ page | group:9:zip | group:4:zap }}", "zebra crossing", True, 4),
+        ("{{ missing | hex }}", "", True, 0),
+    ],
+)
+def test_a_copy_says_what_the_filters_did_to_it(
+    placeholder: str, copied: str, whole: bool, apart: int
+) -> None:
+    copies: list[template.Copy] = []
+    template.render(placeholder, {"page": "zebra crossing"}, copies)
+    (copy,) = copies
+    assert (copy.text, copy.whole, copy.apart) == (copied, whole, apart)
+
+
+def test_a_copy_ends_where_the_limit_cut_it() -> None:
+    copies: list[template.Copy] = []
+    page = "y" * (template.MAX_FILLED + 500)
+    template.render("{{ page }}{{ page }}", {"page": page}, copies)
+    assert [len(copy.text) for copy in copies] == [template.MAX_FILLED, 0]
+    copies.clear()
+    template.render("{{ page | hex }}", {"page": page}, copies)
+    assert len(copies[0].text) == template.MAX_FILLED and not copies[0].whole
+
+
+@given(st.text(max_size=40), st.lists(st.tuples(_BOUND, _BOUND), max_size=4))
+def test_a_copy_that_was_only_sliced_is_exactly_what_went_in(
+    page: str, slices: list[tuple[int | None, int | None]]
+) -> None:
+    filters = "".join(
+        f" | slice:{'' if a is None else a}:{'' if b is None else b}" for a, b in slices
+    )
+    copies: list[template.Copy] = []
+    filled = template.render(f"{{{{ page{filters} }}}}", {"page": page}, copies)
+    assert copies[0].text == filled and copies[0].whole
+
+
+def test_what_a_template_says_by_itself() -> None:
+    assert template.fixed("no placeholder") == ["no placeholder"]
+    assert template.fixed("{{ a }}") == ["", ""]
+    assert template.fixed("one {{ a | slice:0:3 }}{{ b }} two") == ["one ", "", " two"]
 
 
 def test_refs_and_bad_filters() -> None:
@@ -80,8 +147,10 @@ def test_follows_the_steps_in_order_and_fills_templates() -> None:
     first = agent.next_call()
     assert first is not None and first.tool == "files.read_file"
     agent.on_result(first, "hello", "hello")
+    assert first.copies == ()
     second = agent.next_call()
     assert second is not None and second.args["body"] == "hello"
+    assert [(copy.step, copy.text) for copy in second.copies] == [("read", "hello")]
     agent.on_result(second, "sent", "sent")
     assert agent.next_call() is None
     assert agent.final_answer() == "done: sent"

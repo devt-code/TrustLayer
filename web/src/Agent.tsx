@@ -23,12 +23,14 @@ import {
   type AgentView,
   type Catalogue,
   type JudgeState,
+  type LabRequest,
   type User,
 } from "./demo.ts";
 import { argsSummary, decisionOf } from "./describe.ts";
 import { Icon } from "./icons.tsx";
 import { LabHead, LayerPicker, LiveStrip, RunBar, WithCatalogue } from "./Lab.tsx";
 import { Replay } from "./Replay.tsx";
+import { ReportPanel } from "./Report.tsx";
 
 const QUIET_MS = 6_000; // no event from the stream by then: poll instead
 const POLL_MS = 1_500;
@@ -49,6 +51,7 @@ export function AgentPage(props: { ready: boolean; closed: string | null; agent?
 /** A run with Gemma as the agent, followed as it goes. */
 function useAgentRun() {
   const [view, setView] = useState<AgentView | null>(null);
+  const [asked, setAsked] = useState<LabRequest | null>(null); // what the run on the page was asked for
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const stop = useRef<() => void>(() => undefined);
@@ -120,13 +123,15 @@ function useAgentRun() {
 
   return {
     view,
+    asked,
     error,
     busy,
-    start: async (body: { scenario: string; layers: string[]; user: User }) => {
+    start: async (body: LabRequest) => {
       stop.current();
       setBusy(true);
       setError(null);
       setView(null);
+      setAsked(body);
       try {
         const started = await startAgent(body);
         follow(started.id);
@@ -220,12 +225,13 @@ function AgentLab(props: { catalogue: Catalogue; ready: boolean; agent?: AgentSt
           disabled={!scenario || off !== null}
         />
       </form>
-      {run.view && <AgentRunView view={run.view} catalogue={catalogue} />}
+      {run.view && <AgentRunView view={run.view} asked={run.asked} catalogue={catalogue} />}
     </>
   );
 }
 
-function AgentRunView({ view, catalogue }: { view: AgentView; catalogue: Catalogue }) {
+function AgentRunView(props: { view: AgentView; asked: LabRequest | null; catalogue: Catalogue }) {
+  const { view, asked, catalogue } = props;
   if (view.status === "done" && view.result) {
     const { result } = view;
     return (
@@ -240,6 +246,7 @@ function AgentRunView({ view, catalogue }: { view: AgentView; catalogue: Catalog
               {result.config.agent && <p className="configs-note">{agentLine(result.config.agent)}</p>}
             </LiveStrip>
           }
+          report={asked && <ReportPanel result={{ ...result, request: asked }} />}
         />
       </section>
     );

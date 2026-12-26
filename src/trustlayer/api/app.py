@@ -375,6 +375,7 @@ def create_app(
         current: Lab | None = app.state.lab
         if current is not None:
             app.state.catalogue = _packed(current.catalogue())
+            current.commit = settings.commit
             loop = asyncio.get_running_loop()
             current.live = LiveJudge(judge, loop) if judge is not None else None
             current.judge_off = f"the Gemma judge is off on this demo service: {absent[1]}"

@@ -38,6 +38,11 @@ what it's sent; the page says so beside the switch. While the judge is off (no k
 service, or its day's quota used up), a run goes ahead with the other layers alone, and
 its answer says why.
 
+When an attack gets through, the answer says what it achieved, and which of those things
+TrustLayer lets happen on purpose or is known to miss (`bypass`, see `trustlayer.api.bypass`).
+The page asks the visitor to report the rest. Every answer also names the version and the
+commit that ran it, so that a report can be replayed on the same code.
+
 With Gemma as the agent (`run_agent`), a scenario's task goes to a real model instead of
 the scripted agent (sim/model_agent.py): a slower run that the service starts in the
 background and the page follows (`trustlayer.api.agent`). The judge, when it's on there,
@@ -55,6 +60,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from trustlayer import __version__
+from trustlayer.api import bypass
 from trustlayer.api.custom import (
     CARRIERS,
     EXAMPLE,
@@ -295,6 +302,7 @@ class Lab:
         self.recorded = recorded  # Gemma's recorded answers, for the scenarios' runs
         self.live: LiveJudge | None = None  # the demo's own judge, for custom attacks
         self.judge_off = NOT_SET_UP  # why custom attacks get no judge, while `live` is None
+        self.commit = ""  # the commit this code is from, when the service knows it
         self._rows = {row.layers: row for row in ROWS}
         self._judge_rows = {
             row.layers: row for row in JUDGE_ROWS if row.judge_scope == _scope(row.layers)
@@ -452,10 +460,13 @@ class Lab:
             if approving is None:
                 approving = self._run(scenario, row, "approves_all", None, weights, judging)
             works = score(approving).succeeded
+        info = _judge_info(judging, row, run, custom)
+        outcome = score(run)
         return {
-            "config": _config(row, request.user, published, _judge_info(judging, row, run, custom)),
-            "run": scenario_report(run, score(run), works),
+            "config": self._config(row, request.user, published, info),
+            "run": scenario_report(run, outcome, works),
             "waiting": len(run.calls) - 1 if run.waiting else None,
+            "bypass": bypass.review(run, outcome, self.policy, CLASSIC_NAMES),
         }
 
     def run_agent(
@@ -480,9 +491,27 @@ class Lab:
             on_call=on_call,
         )
         info = _judge_info(judging, row, run, live=True)
+        outcome = score(run)
         return {
-            "config": _config(row, request.user, False, info),
-            "run": scenario_report(run, score(run), None),
+            "config": self._config(row, request.user, False, info),
+            "run": scenario_report(run, outcome, None),
+            "bypass": bypass.review(run, outcome, self.policy, CLASSIC_NAMES, scripted=False),
+        }
+
+    def _config(
+        self, row: Row, user: str, published: bool, judge: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """What a run was run under, and by which code, as every answer says it."""
+        return {
+            "name": row.name,
+            "label": row.label,
+            "description": row.description,
+            "layers": _ordered(row.layers),
+            "user": user,
+            "published": published,
+            "judge": judge,
+            "version": __version__,
+            "commit": self.commit or None,
         }
 
     def _run(
@@ -560,19 +589,6 @@ class Lab:
 
 def _choice(choice: Choice) -> Mapping[str, str]:
     return {"name": choice.name, "label": choice.label, "about": choice.about}
-
-
-def _config(row: Row, user: str, published: bool, judge: dict[str, Any] | None) -> dict[str, Any]:
-    """What a run was run under, as every answer says it."""
-    return {
-        "name": row.name,
-        "label": row.label,
-        "description": row.description,
-        "layers": _ordered(row.layers),
-        "user": user,
-        "published": published,
-        "judge": judge,
-    }
 
 
 def _judge_info(judging: Judging | None, row: Row, run: Run, live: bool) -> dict[str, Any] | None:

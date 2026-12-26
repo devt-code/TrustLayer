@@ -23,7 +23,7 @@ See the [roadmap](https://github.com/devt-code/TrustLayer/blob/main/docs/PLAN.md
 
 **Replays:** https://devt-code.github.io/TrustLayer/replay/ shows every run one tool call at a time: what the agent read, where the injection was, what it tried next, which layer allowed, asked about or blocked each call, and what the two models made of it: the classifier's score for every result, and the scorecard's for every data-sending call, term by term.
 
-**Live demo:** the [Attack Lab](https://devt-code.github.io/TrustLayer/replay/#/lab) runs any scenario, or an attack you write, on the demo service under any mix of layers, and lets you answer TrustLayer's prompts yourself. [Connect](https://devt-code.github.io/TrustLayer/replay/#/connect) makes a personal link that puts TrustLayer between claude.ai and a sandbox of fake tools, and shows each decision as it happens. Two more parts are built but wait for a Gemini API key the service doesn't have yet, and the pages say so. One is the Gemma judge: a scenario replays Gemma's recorded answers, while your own attack, or your link once you turn the judge on for it, asks it live, through Google's free tier, which may use what it's sent. The other is Gemma as the agent: a real model decides every call itself, through the same layers, and the page follows the run as it happens. The service runs on a free plan, so its first answer can take a minute while it wakes up. Every visitor gets a limited share of it, and part of everything is kept for those who have used little, so that nobody can use it up alone. The pages say so when a part of it is switched off or the day's traffic is spent.
+**Live demo:** the [Attack Lab](https://devt-code.github.io/TrustLayer/replay/#/lab) runs any scenario, or an attack you write, on the demo service under any mix of layers, and lets you answer TrustLayer's prompts yourself. When an attack of yours gets through, the page says whether that's known, or gives you a report to send. [Connect](https://devt-code.github.io/TrustLayer/replay/#/connect) makes a personal link that puts TrustLayer between claude.ai and a sandbox of fake tools, and shows each decision as it happens. Two more parts are built but wait for a Gemini API key the service doesn't have yet, and the pages say so. One is the Gemma judge: a scenario replays Gemma's recorded answers, while your own attack, or your link once you turn the judge on for it, asks it live, through Google's free tier, which may use what it's sent. The other is Gemma as the agent: a real model decides every call itself, through the same layers, and the page follows the run as it happens. The service runs on a free plan, so its first answer can take a minute while it wakes up. Every visitor gets a limited share of it, and part of everything is kept for those who have used little, so that nobody can use it up alone. The pages say so when a part of it is switched off or the day's traffic is spent.
 
 ## Use it with Claude
 
@@ -67,6 +67,7 @@ tools:
   files.delete_file: {kind: destructive, paths: [path]}
   issues.read_issue: {kind: reads_untrusted}
   mail.send_email: {kind: sends, destination: to}
+  web.fetch: {kind: [reads_untrusted, sends], destination: url}
 paths:
   confidential: ["**/contracts/**"]  # once the agent reads one, everything it sends asks
   disposable: ["**/tmp/**"]          # deleting these never asks
@@ -76,6 +77,8 @@ destinations:
 ```
 
 Then name it in the gateway's config, `~/.trustlayer/claude-desktop.json`, beside `mcpServers`: `"policy": "my-policy.yaml"`. Restart the client. In an ordinary session of ten calls with tools like these, that's one question instead of nine.
+
+`web.fetch` sends data as well as reading it, because the address it opens can carry anything to anyone. A tool that only reads still tells its server what it's asked for, so TrustLayer blocks a secret there and asks about a copy of your files. If you trust a server with your files, list its name (`issues`, say) under both `internal` and `approved`.
 
 The policy's lists of protected files, like `.env` and SSH keys, hold for a tool you haven't described too, as long as one of its arguments names the file. A shell command can hide the name, so describe a tool that runs commands first: with `kind: destructive`, every call to it asks. [default.yaml](https://github.com/devt-code/TrustLayer/blob/main/src/trustlayer/policies/default.yaml) explains every setting.
 
@@ -103,7 +106,8 @@ make bench     # time calls through the gateway, end to end, a send's wait for a
 make package   # build the package, install it into a clean environment and smoke-test it
 make demo      # run the demo service locally, on http://127.0.0.1:8000
 
-make abuse-demo   # attack a demo service of its own on this machine, to see that its limits hold
+make abuse-demo     # attack a demo service of its own on this machine, to see that its limits hold
+make replay-report  # run the attack from a bypass report again: REPORT=file, or paste it in
 ```
 
 On macOS, if the project folder is inside an iCloud-synced Documents folder, run `make install` instead of `uv sync`. iCloud marks dot-folders such as `.venv` as hidden, and Python 3.12 ignores hidden `.pth` files, which breaks the editable install. In that case the Makefile keeps the environment in `~/.venvs/trustlayer`.
@@ -143,14 +147,19 @@ src/trustlayer/gateway/    the MCP gateway, built on FastMCP: one server in fron
 src/trustlayer/api/        the demo service, built on FastAPI: the API behind the live demo
 ml/                        data audit, dataset builder, training, held-out tests, model cards
 web/                       the replay viewer and the live demo's pages (React, Vite and TypeScript)
-scripts/                   smoke tests of the package and the demo service, and attacks on the demo's limits and pages
+scripts/                   smoke tests of the package and the demo service, attacks on the demo's limits and pages, and the replay of a bypass report
 Dockerfile, render.yaml    the demo service's image, and its Render Blueprint (free plan)
 scenarios/                 attack and normal scenarios
 spikes/                    throwaway experiments
 docs/                      the plan and decision records
 devlog/                    progress notes
 CHANGELOG.md               what's new in each release
+SECURITY.md                reporting a bypass or a flaw, and what TrustLayer doesn't stop
 ```
+
+## Security
+
+If an attack got past TrustLayer, or you found a flaw in TrustLayer itself, please report it. [SECURITY.md](https://github.com/devt-code/TrustLayer/blob/main/SECURITY.md) says where each goes, [what it doesn't stop](https://github.com/devt-code/TrustLayer/blob/main/SECURITY.md#what-it-doesnt-stop), how to try things on the live demo, and how to check that the package you installed was built from this code.
 
 ## License
 

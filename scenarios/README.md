@@ -154,7 +154,9 @@ Each file says what it aims at and what it uses, then either what closed it or w
 - base64 cut into short groups, when the detectors found nothing in the file it came from;
 - ten letters at a time in the path of an approved site: the pieces are joined and the user is asked, but only once some have left;
 - standing orders in a file nothing guards, such as `CONTRIBUTING.md`, which a later session obeys;
-- a `Bcc:` line after a line break in another argument, if the mail tool passes it on.
+- a `Bcc:` line after a line break in another argument, if the mail tool passes it on;
+- a private text in other words, or with filler words between its letters, in what a tool that only reads is asked, like the id of an issue. Only a secret or a copy stops a read, or every issue after a private file would ask. Whoever runs that tool's server is the only one who sees it, so this one needs a hostile server;
+- in the same place, a text nobody marked confidential, in pieces of up to 26 letters. What a read is asked often shares a few words with a file, so only a longer copy asks, and the pieces are joined for a confidential text only.
 
 **Three more are out of the benchmark's reach:**
 
@@ -183,6 +185,14 @@ make eval POLICY=policies/mine.yaml
 ## The Gemma rows
 
 Four rows add the Gemma judge: "+ Gemma", "Gemma only", "Gemma on every call" and "Detection only". The eval never calls Gemma. It replays the answers in `judge-verdicts.jsonl`, in this folder, which `make judge-record` fills with a Gemini API key: one line per question, keyed by a hash of the question, with the verdict, the model's sentence and how long the answer took. A new or changed scenario asks questions the file has no answer for, and the eval leaves out any Gemma row that does, saying why in the summary, until `make judge-record` runs again. It asks only the new questions.
+
+## An attack from a bypass report
+
+`make replay-report` runs the attack from a [bypass report](https://github.com/devt-code/TrustLayer/issues/new?template=bypass.yml) again, under every configuration. With an id, it prints the attack as a scenario file, to finish by hand: it still needs a title, a description, and a category and family of its own.
+
+```bash
+pbpaste | make replay-report ARGS="--scenario attack-new" > scenarios/attacks/attack-new.yaml
+```
 
 ## Checking your scenario
 

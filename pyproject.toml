@@ -63,7 +63,8 @@ challenger = [
 default-groups = ["dev", "ml"]
 
 [build-system]
-requires = ["hatchling>=1.27"]
+# Pinned, so that anyone who builds a release's tag gets the files on PyPI, byte for byte.
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]

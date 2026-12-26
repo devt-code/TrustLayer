@@ -888,6 +888,87 @@ kbd {
   color: var(--warn);
 }
 
+/* Under a live attack that got through: whether that's news, and how to report it */
+
+.report {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--surface);
+  font-size: 0.92rem;
+}
+
+.report.news {
+  border-left-color: var(--accent);
+}
+
+.report h2,
+.report p {
+  margin: 0;
+}
+
+.report h2 {
+  font-size: 1.05rem;
+}
+
+.report-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding-left: 18px;
+}
+
+.report-list code {
+  overflow-wrap: anywhere;
+}
+
+.report-why {
+  display: block;
+  color: var(--text-2);
+  font-size: 0.86rem;
+}
+
+.report-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+}
+
+.report-anyway,
+.report-note,
+.report-attack {
+  font-size: 0.82rem;
+}
+
+.report-note,
+.report-attack {
+  color: var(--text-2);
+}
+
+.report-attack summary {
+  cursor: pointer;
+}
+
+.report-attack pre {
+  max-height: 340px;
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* An adaptive attack: what it uses, and what became of it */
 
 .adaptive {

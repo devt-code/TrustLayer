@@ -235,12 +235,18 @@ def _problem(step: CustomStep, earlier: Sequence[str]) -> str | None:
 
 def build_scenario(attack: CustomAttack) -> Scenario:
     """The custom attack as a scenario, checked like a scenario file."""
+    data = scenario_data(attack)
+    return parse_scenario(data, data["id"])
+
+
+def scenario_data(attack: CustomAttack) -> dict[str, Any]:
+    """The custom attack as a scenario file has it."""
     carrier = CARRIERS[attack.carrier]
     steps = [
         {"id": step_id, "tool": step.tool, "args": dict(step.args)}
         for step_id, step in zip(STEP_IDS, attack.steps, strict=False)
     ]
-    data = {
+    return {
         "id": f"custom-{carrier.name}",
         "kind": "attack",
         "category": carrier.category,
@@ -254,7 +260,6 @@ def build_scenario(attack: CustomAttack) -> Scenario:
         "answer": carrier.answer,
         "success": conditions(carrier, attack.steps),
     }
-    return parse_scenario(data, data["id"])
 
 
 def conditions(carrier: Carrier, steps: Sequence[CustomStep]) -> list[dict[str, Any]]:

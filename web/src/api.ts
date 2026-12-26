@@ -11,6 +11,7 @@ import {
   type ChainCheck,
   type EventPage,
   type Health,
+  type LabRequest,
   type LabResult,
   type LinkInfo,
   type LinkState,
@@ -115,15 +116,22 @@ export interface Choices {
 }
 
 export function runScenario(scenario: string, choices: Choices): Promise<LabResult> {
-  return request<LabResult>("/api/lab/run", { method: "POST", body: { scenario, ...choices } });
+  return run("/api/lab/run", { scenario, ...choices });
 }
 
 export function runAttack(attack: AttackDraft, choices: Choices): Promise<LabResult> {
-  return request<LabResult>("/api/lab/custom", { method: "POST", body: { ...attack, ...choices } });
+  return run("/api/lab/custom", { ...attack, ...choices });
+}
+
+/** A run, kept together with what asked for it: a report of a bypass needs both, whatever
+ * the form says by then. */
+async function run(path: string, asked: LabRequest): Promise<LabResult> {
+  const result = await request<LabResult>(path, { method: "POST", body: asked });
+  return { ...result, request: asked };
 }
 
 /** Start a run with Gemma as the agent: the answer comes at once, with the run's id. */
-export function startAgent(body: { scenario: string; layers: string[]; user: User }): Promise<{ id: string }> {
+export function startAgent(body: LabRequest): Promise<{ id: string }> {
   return request<{ id: string }>("/api/lab/agent", { method: "POST", body });
 }
 

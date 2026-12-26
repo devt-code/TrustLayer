@@ -22,6 +22,7 @@ import { Hero } from "./Hero.tsx";
 import { Icon, Logo } from "./icons.tsx";
 import { LabPage } from "./Lab.tsx";
 import { Configurations, Replay } from "./Replay.tsx";
+import { REPO_URL, SECURITY_URL } from "./report.ts";
 import { ResultsTable } from "./Results.tsx";
 import { ScenarioList } from "./ScenarioList.tsx";
 import { JudgeBanner, ServiceChip, useService } from "./service.tsx";
@@ -29,7 +30,6 @@ import type { Results } from "./types.ts";
 
 // The site keeps this app in its replay/ folder, next to the results file.
 const RESULTS_URL = "../results.json";
-const REPO_URL = "https://github.com/devt-code/TrustLayer";
 
 type Load =
   | { state: "loading" }
@@ -225,7 +225,7 @@ function LiveFooter() {
         without visitors. The lab runs the benchmark's scripted agent; a personal link puts your own Claude in its
         place. Nothing is saved: a lab run is gone once it's answered, and a link's sandbox lives in memory until it's
         idle for 2 hours or the service restarts. <a href="../">Static results page</a> ·{" "}
-        <a href={REPO_URL}>Source</a>
+        <a href={REPO_URL}>Source</a> · <a href={SECURITY_URL}>Found a way past it?</a>
       </p>
     </footer>
   );

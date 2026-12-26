@@ -23,6 +23,7 @@ import {
 import { AGENT_ROUTE, CUSTOM_ROUTE, labRoute, layerInSentence, routeFor, type Route } from "./describe.ts";
 import { Icon } from "./icons.tsx";
 import { Replay } from "./Replay.tsx";
+import { ReportPanel } from "./Report.tsx";
 import { Closed } from "./service.tsx";
 
 type Loaded = { state: "loading" } | { state: "failed"; message: string } | { state: "ready"; catalogue: Catalogue };
@@ -323,6 +324,7 @@ export function LiveReplay(props: {
         config={strip}
         waiting={waiting}
         scorecardNote={scorecardNote}
+        report={<ReportPanel result={result} />}
       />
     </section>
   );

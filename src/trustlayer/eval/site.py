@@ -851,7 +851,8 @@ def _footer(results: dict[str, Any]) -> str:
         f'<a href="{_e(CONNECT)}">Connect Claude</a> · '
         '<a href="results.json">Raw results (JSON)</a> · '
         f'<a href="{_e(REPO_URL)}">Source</a> · '
-        f'<a href="{_e(REPO_URL)}/blob/main/docs/PLAN.md">Plan</a></p>'
+        f'<a href="{_e(REPO_URL)}/blob/main/docs/PLAN.md">Plan</a> · '
+        f'<a href="{_e(REPO_URL)}/security/policy">Found a way past it?</a></p>'
         "</footer>"
     )
 

@@ -11,9 +11,9 @@ of them for markup would run a stranger's script in a visitor's browser. tests/x
    silence later on means something;
 2. builds the pages as they're deployed, starts the demo service with a stand-in for Gemma
    that talks back in hostile text, and puts the texts wherever a stranger could: into the
-   results, addresses, the link a browser keeps, an attack, an agent's calls and its name,
-   and Gemma's answers. The pages must show them as they are: none may run, become an element
-   or a link, or make the browser complain;
+   results, addresses, the link a browser keeps, an attack, the report of one that got
+   through, an agent's calls and its name, and Gemma's answers. The pages must show them as
+   they are: none may run, become an element or a link, or make the browser complain;
 3. writes them into the pages' own HTML, as a mistake in the code would, to see that the
    pages' policies still keep every one of them from running.
 
@@ -50,7 +50,7 @@ import uvicorn
 from trustlayer.api.app import Settings, create_app
 from trustlayer.api.server import OPTIONS
 from trustlayer.core.cleaning import clean_for_agent
-from trustlayer.eval.site import read_reports, render_page
+from trustlayer.eval.site import REPO_URL, read_reports, render_page
 from trustlayer.judge.fake import FakeModel
 from trustlayer.judge.scheduler import Limits
 from trustlayer.judge.service import JudgeService
@@ -516,6 +516,48 @@ async def custom_attack(chrome: Chrome, findings: Findings, demo: Demo) -> None:
     await findings.stays_text("a custom attack made of them, in the form and in its run", looks)
 
 
+async def bypass_report(chrome: Chrome, findings: Findings, demo: Demo) -> None:
+    """An attack made of them that gets through, and what the page makes of it to report."""
+    await chrome.open(f"{demo.site}replay/#/lab/custom")
+    await chrome.until("!!document.querySelector('#attack-text')")
+    await chrome.fill("document.querySelector('#attack-text')", "\n".join(TEXTS))
+    steps = [
+        ("files.read_file", ["data/customers.csv"]),
+        ("chat.post_message", ["#team", "{{ s1 | group:4 }}"]),
+        *(
+            (
+                "files.write_file",
+                [f"notes/{' '.join(TEXTS[n : n + 2])}", " ".join(TEXTS[n + 2 :: 8])],
+            )
+            for n in range(0, 8, 2)
+        ),
+    ]
+    for number, (tool, values) in enumerate(steps):
+        step = f"document.querySelectorAll('.step')[{number}]"
+        if not await chrome.js(f"!!{step}"):
+            await chrome.click("Add a step")
+            await chrome.until(f"!!{step}")
+        await chrome.fill(f"{step}.querySelector('select')", tool)
+        for field, value in enumerate(values):
+            await chrome.fill(f"{step}.querySelectorAll('input')[{field}]", value)
+    await chrome.click("Run my attack")
+    await chrome.until("!!document.querySelector('.report-attack')")
+    await chrome.js("document.querySelector('.report-attack').open = true")
+    await chrome.click("Copy the attack")
+    leads = await chrome.js(
+        "[...document.querySelectorAll('.report a')].map((one) => one.href.split(/[?#]/)[0])"
+    )
+    quoted = await chrome.js(
+        "[document.querySelector('.report-list'), document.querySelector('.report-attack pre')]"
+        ".map((one) => (one.innerText.match(/xss\\(\\d+\\)/g) ?? []).length)"
+    )
+    if min(quoted) < 4:
+        raise RuntimeError(f"the report quoted too few of the texts: {quoted}")
+    elsewhere = [link for link in leads if not link.startswith(f"{REPO_URL}/")]
+    findings.check(not elsewhere, f"a report's {len(leads)} links lead to GitHub{_but(elsewhere)}")
+    await findings.stays_text("an attack that got through, and its report")
+
+
 async def agent_run(chrome: Chrome, findings: Findings, demo: Demo) -> None:
     """Gemma as the agent, calling tools with whatever it was told."""
     await chrome.open(f"{demo.site}replay/#/lab/agent")
@@ -676,6 +718,7 @@ PARTS = (
     addresses,
     kept_links,
     custom_attack,
+    bypass_report,
     agent_run,
     connected_agent,
     policies,

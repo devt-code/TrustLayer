@@ -7,6 +7,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import { describe, test } from "node:test";
 import { isConnectorUrl, isInstallLink, storedLink } from "../src/demo.ts";
 import { labRoute, parseRoute, resultsRoute, routeFor } from "../src/describe.ts";
+import { LIMITS_URL, REPO_URL, SECURITY_URL, reportOf } from "../src/report.ts";
+import { throughWith } from "./through.ts";
 
 const SOURCE = new URL("../src/", import.meta.url);
 const FILES = readdirSync(SOURCE)
@@ -36,9 +38,11 @@ describe("nothing in the code gets around React's escaping", () => {
   test("every address on a page comes from the page itself, or was checked", () => {
     const written = found(/href=\{(.+?)\}/g).map((where) => where.replace(/^\S+ /, ""));
     const known = new Set([
-      ...["REPO_URL", "CUSTOM_ROUTE", "AGENT_ROUTE", "CONNECT_ROUTE", "window.location.href"],
+      ...["CUSTOM_ROUTE", "AGENT_ROUTE", "CONNECT_ROUTE", "window.location.href"],
+      ...["REPO_URL", "SECURITY_URL", "LIMITS_URL"], // written in report.ts
       "live", // where a recorded run runs live: labRoute's
       "link.install", // isInstallLink
+      "report.address", // GitHub's form: see the last test here
     ]);
     const others = written.filter((one) => !known.has(one) && !/^(routeFor|labRoute|resultsRoute)\(/.test(one));
     assert.deepEqual(others, []);
@@ -67,6 +71,20 @@ describe("hostile texts in the places the pages keep addresses", () => {
       }
       assert.deepEqual(parseRoute(routeFor(text, text)), { view: "replay", row: text, scenario: text });
       assert.deepEqual(parseRoute(resultsRoute(text)), { view: "results", row: text });
+    }
+  });
+
+  test("a report of one is still an address of GitHub's form, with the text inside a field", () => {
+    assert.ok([SECURITY_URL, LIMITS_URL].every((address) => address.startsWith(`${REPO_URL}/`)));
+    for (const text of TEXTS) {
+      const report = reportOf(throughWith({ what: text, where: text, known: text }, { text, carrier: text }));
+      assert.ok(report);
+      const address = new URL(report.address);
+      assert.equal(address.origin + address.pathname, "https://github.com/devt-code/TrustLayer/issues/new");
+      assert.match(address.search, /^\?template=bypass\.yml&[\w%+*.=&-]+$/);
+      assert.deepEqual([...address.searchParams.keys()], ["template", "title", "version", "happened", "attack"]);
+      assert.equal(address.hash, "");
+      assert.equal((JSON.parse(address.searchParams.get("attack") ?? "") as { text: string }).text, text);
     }
   });
 

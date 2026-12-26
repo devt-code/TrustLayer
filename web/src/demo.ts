@@ -100,6 +100,9 @@ export interface LiveConfig {
   user: User;
   published: boolean; // the benchmark's own run: the same as the recorded replay
   judge?: LiveJudge | null; // what the Gemma judge did, when the run had it on
+  agent?: AgentInfo; // only when a real model was the agent
+  version?: string; // the code that ran it
+  commit?: string | null;
 }
 
 export interface LiveJudge {
@@ -117,6 +120,28 @@ export interface LabResult {
   run: ScenarioRun;
   waiting: number | null; // the call that waits for the visitor's answer, if one does
   injection?: { score: number; label: string }; // a custom attack's text, as the classifier saw it
+  bypass?: Bypass | null; // what an attack got through, when it did
+  request?: LabRequest; // what this page asked for: the service doesn't send it back
+}
+
+/** What a run was asked for: a scenario or an attack of the visitor's own, the layers, and
+ * who answers. */
+export type LabRequest = ({ scenario: string } | AttackDraft) & {
+  layers: string[];
+  user: User;
+  answers?: string[];
+};
+
+/** What an attack got through, and whether that's news. */
+export interface Bypass {
+  why_not: string | null; // why the run as a whole says nothing about a bypass
+  through: Through[];
+}
+
+export interface Through {
+  what: string; // in the service's own words
+  where: string; // an address or a file: the attacker's words, perhaps
+  known: string | null; // why TrustLayer let it, or null when nobody expected it
 }
 
 // What the personal link endpoints send.
@@ -917,7 +942,7 @@ export type AgentEvent =
   | { event: "start"; seq: number; scenario: string; model: string; label: string; layers: string[]; user: User }
   | { event: "turn"; seq: number; turn: number }
   | { event: "call"; seq: number; index: number; call: Call }
-  | { event: "done"; seq: number; config: LiveConfig & { agent?: AgentInfo }; run: ScenarioRun }
+  | { event: "done"; seq: number; config: LiveConfig; run: ScenarioRun; bypass?: Bypass | null }
   | { event: "failed"; seq: number; why: string };
 
 export const AGENT_EVENTS = ["start", "turn", "call", "done", "failed"] as const;
@@ -932,7 +957,7 @@ export interface AgentView {
   model: string | null;
   turn: number; // the turn being waited on, or the last one
   calls: Call[];
-  result: (LabResult & { config: LiveConfig & { agent?: AgentInfo } }) | null;
+  result: LabResult | null;
   why: string | null; // why it failed
   last: number; // the newest event's number, -1 before any
 }
@@ -965,7 +990,11 @@ export function foldAgent(view: AgentView, events: readonly AgentEvent[]): Agent
         next = { ...next, calls: [...next.calls, event.call] };
         break;
       case "done":
-        next = { ...next, status: "done", result: { config: event.config, run: event.run, waiting: null } };
+        next = {
+          ...next,
+          status: "done",
+          result: { config: event.config, run: event.run, waiting: null, bypass: event.bypass ?? null },
+        };
         break;
       case "failed":
         next = { ...next, status: "failed", why: event.why };

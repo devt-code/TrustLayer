@@ -39,6 +39,7 @@ import {
 } from "./demo.ts";
 import { Icon } from "./icons.tsx";
 import { Closed } from "./service.tsx";
+import { useCopy } from "./ui.tsx";
 
 // Whether another page shows this one inside a frame. That page could lay its own over this
 // one and have the visitor approve a call unawares. The site's host, GitHub Pages, can't send
@@ -248,26 +249,13 @@ function LinkBox({ link, onForget }: { link: LinkInfo; onForget: () => void }) {
 /** Text in a box that wraps, with a button that copies it. A click on the text selects all
  * of it, for copying by hand. */
 function CopyLine({ text, label, secret = false }: { text: string; label: string; secret?: boolean }) {
-  const [copied, setCopied] = useState(false);
-  const box = useRef<HTMLElement>(null);
-  const select = () => {
-    if (box.current) window.getSelection()?.selectAllChildren(box.current);
-  };
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1_800);
-    } catch {
-      select(); // no clipboard access: select it for the visitor to copy
-    }
-  };
+  const { copied, box, copy, select } = useCopy<HTMLElement>(text);
   return (
     <div className="copy-line">
       <code ref={box} className={secret ? "copy-text secret" : "copy-text"} onClick={select}>
         {text}
       </code>
-      <button type="button" className="btn-secondary" onClick={() => void copy()} aria-label={label}>
+      <button type="button" className="btn-secondary" onClick={copy} aria-label={label}>
         <Icon name={copied ? "check" : "copy"} size={14} />
         {copied ? "Copied" : "Copy"}
       </button>

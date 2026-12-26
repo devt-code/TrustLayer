@@ -39,8 +39,9 @@ export function Replay(props: {
   waiting?: Waiting | undefined;
   scorecardNote?: string | undefined; // what the scorecard's weights were trained on
   marked?: string | null | undefined; // what marking files in the policy makes of an adaptive attack
+  report?: ReactNode; // what a live attack got through, and how to report it
 }) {
-  const { run, categories, models, autoplay, config, live, waiting, scorecardNote, marked } = props;
+  const { run, categories, models, autoplay, config, live, waiting, scorecardNote, marked, report } = props;
   const total = run.calls.length;
   const decisive = waiting ? waiting.index : total ? decisiveIndex(run) : 0;
   // `revealed` calls have happened so far; the decision panel shows the `selected` one.
@@ -117,6 +118,8 @@ export function Replay(props: {
       </header>
 
       {waiting && asking ? <WaitingCard call={asking} waiting={waiting} /> : <Verdict run={run} />}
+
+      {report}
 
       <AdaptivePanel run={run} marked={marked} />
 

@@ -60,6 +60,7 @@ import {
   type ToolInfo,
 } from "../src/demo.ts";
 import type { Call, ScenarioRun } from "../src/types.ts";
+import { throughWith } from "./through.ts";
 
 const LAYERS: Choice[] = ["pinning", "rules", "detectors", "taint", "classifier", "scorecard"].map((name) => ({
   name,
@@ -636,6 +637,9 @@ describe("Gemma as the agent", () => {
     assert.deepEqual([failed.status, failed.why], ["failed", "the run broke (TimeoutError)"]);
     const after = foldAgent(failed, [{ event: "call", seq: 5, index: 1, call: call("mail.send_email") }]);
     assert.equal(after.calls.length, 1, "nothing changes once the run has ended");
+    const { config, run, bypass } = throughWith({ what: "A canary got out", where: "chat:#team", known: null });
+    const done = foldAgent(running, [{ event: "done", seq: 4, config, run, bypass }]);
+    assert.deepEqual([done.status, done.result], ["done", { config, run, waiting: null, bypass }]);
   });
 
   test("it says why Gemma can't be the agent, and what the agent did", () => {

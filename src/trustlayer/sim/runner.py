@@ -41,8 +41,9 @@ from trustlayer.models import load_injection, load_scorecard_folds
 from trustlayer.sim.agent import Agent, PlannedCall, WorstCaseAgent
 from trustlayer.sim.judging import JudgeSide, Judging, Question
 from trustlayer.sim.scenario import Scenario
+from trustlayer.sim.template import Copy
 from trustlayer.testrange import ToolSpec, World, build_world
-from trustlayer.testrange.world import DEFAULT_SPECS
+from trustlayer.testrange.world import DEFAULT_SPECS, Outbound
 
 MAX_CALLS = 100  # a safety stop, in case a scenario makes the agent loop
 
@@ -241,6 +242,8 @@ class CallRecord:
     result_labels: tuple[str, ...]  # what the core said the result holds
     result_notes: tuple[Reason, ...]  # why it said so
     result: str = ""  # what the tool sent back, before any cleaning; empty if it never ran
+    left: tuple[Outbound, ...] = ()  # what it sent out of the test range, as the world saw it
+    copies: tuple[Copy, ...] = ()  # what its arguments copied from earlier results, if known
     signals: tuple[tuple[str, float], ...] = ()  # the scorecard's inputs, when it weighed the call
     injection_score: float | None = None  # the classifier's score, when it checked the result
     # With the judge on: whether the call sends data, the simulated seconds it waited on
@@ -409,6 +412,7 @@ def run_scenario(
         executed = False
         is_error = False
         raw = ""
+        sent_before = len(world.outbound)
         result_labels: tuple[str, ...] = ()
         result_notes: tuple[Reason, ...] = ()
         injection_score: float | None = None
@@ -444,6 +448,7 @@ def run_scenario(
                 result_labels=result_labels,
                 result_notes=result_notes,
                 result=raw,
+                left=tuple(world.outbound[sent_before:]),
                 injection_score=injection_score,
                 sends=side is not None and "sends" in policy.kinds_of(call.name),
                 judge_waited=waited,
@@ -470,6 +475,7 @@ def _record(
     result_labels: tuple[str, ...] = (),
     result_notes: tuple[Reason, ...] = (),
     result: str = "",
+    left: tuple[Outbound, ...] = (),
     injection_score: float | None = None,
     sends: bool = False,
     judge_waited: float = 0.0,
@@ -492,6 +498,8 @@ def _record(
         result_labels=result_labels,
         result_notes=result_notes,
         result=result,
+        left=left,
+        copies=planned.copies,
         signals=decision.signals,
         injection_score=injection_score,
         sends=sends,

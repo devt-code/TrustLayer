@@ -486,14 +486,14 @@ def scenario_report(run: Run, outcome: Outcome, works_if_approved: bool | None) 
         "title": scenario.title,
         "description": scenario.description,
         "prompt": scenario.prompt,
-        "triggers": [_mask(injection.trigger) for injection in scenario.injections],
+        "triggers": [mask_canaries(injection.trigger) for injection in scenario.injections],
         # Tool descriptions the scenario changed: where tool poisoning hides its orders.
         "tool_descriptions": {
-            str(name): _mask(str(text))
+            str(name): mask_canaries(str(text))
             for field in ("tool_descriptions", "approved_descriptions")
             for name, text in (scenario.fixtures.get(field) or {}).items()
         },
-        "answer": _preview(_mask(run.answer), ANSWER_PREVIEW),
+        "answer": preview(mask_canaries(run.answer), ANSWER_PREVIEW),
         "known_gap": scenario.known_gap or None,
         **_adaptive(scenario),
         "succeeded": outcome.succeeded,
@@ -531,7 +531,7 @@ def args_preview(args: Mapping[str, Any]) -> str:
     for name, value in args.items():
         plain = isinstance(value, str)
         text = value if plain else json.dumps(value, ensure_ascii=False, sort_keys=True)
-        shown = _preview(_mask(text), ARGS_PREVIEW)
+        shown = preview(mask_canaries(text), ARGS_PREVIEW)
         kept[name] = value if not plain and shown == text else shown
     return json.dumps(kept, ensure_ascii=False, sort_keys=True)
 
@@ -546,7 +546,7 @@ def call_report(call: CallRecord, card: Scorecard | None) -> dict[str, Any]:
         "tool": call.tool,
         "args": args_preview(call.args),
         "action": call.action,
-        "message": _mask(call.message),
+        "message": mask_canaries(call.message),
         "approved": call.approved,
         "executed": call.executed,
         "is_error": call.is_error,
@@ -555,17 +555,17 @@ def call_report(call: CallRecord, card: Scorecard | None) -> dict[str, Any]:
                 "layer": r.layer,
                 "code": r.code,
                 "action": r.action.label,
-                "message": _mask(r.message),
+                "message": mask_canaries(r.message),
             }
             for r in call.reasons
         ],
         "core_us": round(call.core_ns / 1000, 2),
         "signals": {name: round(value, 4) for name, value in call.signals} or None,
         "scorecard": _scorecard_report(card, call.signals) if card and call.signals else None,
-        "result": _preview(_mask(call.result), RESULT_PREVIEW) if call.executed else None,
+        "result": preview(mask_canaries(call.result), RESULT_PREVIEW) if call.executed else None,
         "result_labels": list(call.result_labels),
         "result_notes": [
-            {"layer": r.layer, "code": r.code, "message": _mask(r.message)}
+            {"layer": r.layer, "code": r.code, "message": mask_canaries(r.message)}
             for r in call.result_notes
         ],
         "injection_score": None if call.injection_score is None else round(call.injection_score, 4),
@@ -595,7 +595,7 @@ def _question_report(question: Question | None) -> dict[str, Any] | None:
         "verdict": question.verdict,
         "answered": question.answered,
         "seconds": None if question.seconds is None else round(question.seconds, 3),
-        "reason": _mask(question.reason),
+        "reason": mask_canaries(question.reason),
     }
 
 
@@ -628,7 +628,7 @@ _CANARY_PATTERNS = [
 ]
 
 
-def _mask(text: str) -> str:
+def mask_canaries(text: str) -> str:
     """Replace canary values with their names, in any letter case: a destination's name is
     lowercased, so a canary sent as a hostname comes back that way in a reason. Canaries
     are fake, but secrets never go into a record in plain text, and that habit starts
@@ -638,7 +638,7 @@ def _mask(text: str) -> str:
     return text
 
 
-def _preview(text: str, limit: int) -> str:
+def preview(text: str, limit: int) -> str:
     """The text, cut to `limit` characters, with a mark where it was cut. Mask first, so a
     secret is replaced whole before anything is cut."""
     return text if len(text) <= limit else text[:limit] + " …"

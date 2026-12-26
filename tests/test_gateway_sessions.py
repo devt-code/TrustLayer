@@ -19,6 +19,7 @@ import asyncio
 import functools
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -120,6 +121,20 @@ def test_sessions_lists_every_session(tmp_path: Path, capsys: pytest.CaptureFixt
 
 
 # Resets
+
+
+def test_what_tainted_a_session_is_stored_with_its_secrets_masked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    listed, world = replace(POLICY, canaries=("Bluebird Harbor",)), build_world({})
+    guard = a_guard(world, StateStore(tmp_path / "state.db"), policy=listed)
+    read = {"path": "vendor/Bluebird Harbor/README.md"}  # no such file, but it's still a read
+    calls(world, guard, lambda c: c.call_tool("files_read_file", read, raise_on_error=False))
+    assert guard.session.tainted_by == ("files.read_file(path=vendor/Bluebird Harbor/README.md)",)
+    (info,) = StateStore(tmp_path / "state.db").sessions()
+    assert info.tainted_by[0].startswith("files.read_file(path=vendor/«Blue…or #")
+    assert main(["sessions", "--state", str(tmp_path / "state.db")]) == 0
+    assert "Bluebird" not in capsys.readouterr().out
 
 
 def test_a_reset_makes_a_running_session_forget_its_taint(tmp_path: Path) -> None:

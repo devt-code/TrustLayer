@@ -150,7 +150,7 @@ class Sandbox:
             "prompts": self.prompts,
             "calls": self.calls,
             "full": self.full or None,
-            "tainted_by": list(session.tainted_by),
+            "tainted_by": list(self.guard.tainted_by),
             "tainted_reads": len(session.tainted_by),
             "approved": sorted(session.approved_destinations),
             "records": len(self.guard.log),

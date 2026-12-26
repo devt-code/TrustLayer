@@ -33,6 +33,7 @@ from trustlayer.core import (
     taint,
 )
 from trustlayer.core.cleaning import clean_for_agent
+from trustlayer.core.events import NAME
 from trustlayer.models import load_injection
 from trustlayer.policies import load_policy
 from trustlayer.testrange import POLICY_FILE
@@ -170,12 +171,15 @@ def test_a_check_that_failed_as_a_whole_blocks_sends_and_lets_reads_go() -> None
     error = RuntimeError("the arguments held hunter2")
     send = engine.failed_decision(RULES, call("mail.send_email", to="a@x.example"), error)
     read = engine.failed_decision(RULES, call("files.read_file", path="notes/a.md"), error)
+    asks = engine.failed_decision(RULES, call("issues.read_issue", id="7"), error)
     unknown = engine.failed_decision(RULES, call("nosuch.tool"), error)
     assert send.action == Action.BLOCK
     assert send.message.startswith("TrustLayer blocked mail.send_email.")
     assert read.action == Action.ALLOW and read.message == ""
+    assert asks.action == Action.ASK, "someone else's server would get what nothing has read"
+    assert asks.message.startswith("The agent wants to run issues.read_issue.")
     assert unknown.action == Action.BLOCK, "a tool no policy describes counts as one that sends"
-    messages = [reason.message for reason in (*send.reasons, *read.reasons)]
+    messages = [reason.message for reason in (*send.reasons, *read.reasons, *asks.reasons)]
     assert all("RuntimeError" in m and "hunter2" not in m for m in messages), "only its type"
 
 
@@ -234,3 +238,5 @@ def test_every_text_in_a_call_is_read_by_name() -> None:
     with_keys = list(nested.argument_texts(keys=True))
     assert sorted(with_keys) == sorted([*texts, *keys, ("message.*", "parts")])
     assert list(call("files.list_files").argument_texts(keys=True)) == []
+    names = [(NAME, name) for name in ("to", "message", "body", "cc")]
+    assert list(nested.told()) == [*with_keys, *names], "what it tells a server ends with them"

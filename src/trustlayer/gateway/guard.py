@@ -31,14 +31,14 @@ How calls overlap:
 
 When something fails (P7):
 - if the core fails on a call as a whole, a data-sending or destructive call is blocked,
-  and a read goes ahead;
+  one that asks someone else's server for something needs the user's approval, and any
+  other read goes ahead;
 - if a result can't even be cleaned, the agent doesn't get it, and the session counts
   as tainted. If its check fails once the agent has it, the session counts as tainted
   too, as if a stranger wrote the result;
 - a server gets `call_timeout` seconds to answer a call, and a call waits no longer than
   that, plus a margin, for the calls and checks ahead of it. Past that it's decided as a
-  check that failed: a data-sending or destructive call is blocked, and a read goes
-  ahead;
+  check that failed, in the same way;
 - a data-sending or destructive call runs only once its decision, and the user's answer
   if there was a prompt, are written to the audit log on disk. If the disk refuses, the
   call doesn't run. Reads always do; their records follow in the next batch.
@@ -1078,7 +1078,7 @@ class Guard:
             self.state.update_session(
                 session.session_id,
                 calls=self._calls,
-                tainted_by=tainted,
+                tainted_by=self.tainted_by,
                 approved=approved,
                 client=self.client,
                 judge=self.judge_totals.as_dict() if self.judge is not None else None,
@@ -1090,6 +1090,11 @@ class Guard:
     def masked_arguments(self, call: ToolCall) -> tuple[str, ...]:
         """A call's arguments with every secret masked, for an approval prompt."""
         return masked_arguments(call, self._canaries)
+
+    @property
+    def tainted_by(self) -> tuple[str, ...]:
+        """What tainted the session, with every secret masked, to store or to show."""
+        return tuple(redact(source, self._canaries) for source in self.session.tainted_by)
 
     @property
     def _canaries(self) -> tuple[str, ...]:

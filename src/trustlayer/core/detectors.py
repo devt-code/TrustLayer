@@ -12,10 +12,12 @@ What they find:
                      social security numbers, and email addresses or phone numbers in
                      bulk, three or more at once
 
-On an outgoing call, the detectors read every argument of a tool that sends data out,
-including what the argument says once URL encoding, base64 and hex are undone, and with
-spelled-out runs joined. On a result, they label what came back, so the later layers know
-what the agent has seen.
+On an outgoing call, the detectors read everything the tool's server is told: every
+argument, what it says once URL encoding, base64 and hex are undone, with spelled-out runs
+joined, and even what the arguments are called. That holds for a tool that sends data out,
+and for one that only reads what strangers write, since it asks someone else's server for
+it. On a result, they label what came back, so the later layers know what the agent has
+seen.
 
 A finding never holds the value it found: only a masked preview and a short hash, so it
 can be logged safely. `redact` masks the same way in any text that gets written down,
@@ -42,7 +44,7 @@ from trustlayer.core.cleaning import (
     scan_views,
     unwrap,
 )
-from trustlayer.core.events import Reason, ToolCall, Verdict
+from trustlayer.core.events import NAME, Reason, ToolCall, Verdict, in_words
 from trustlayer.core.policy import Policy
 
 LAYER = "detectors"
@@ -53,6 +55,7 @@ POSSIBLE_SECRET_BITS = 3.5  # Shannon entropy per character; English prose is ne
 NOTE_EXCERPT = 60
 COMPARED = 100  # secrets that each random-looking token is compared with, to count it once
 LISTED = 20  # reasons one call gets: past that, the last one says how many more there are
+RANDOM = "a long random-looking token"
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,7 +281,7 @@ def _scan_view(view: str, canaries: Sequence[str], shapes: _Shapes) -> Iterator[
         if not _looks_random(token) or token in known:
             continue
         if not any(token in secret or secret in token for secret in compared):
-            yield _finding("possible_secret", "a long random-looking token", token)
+            yield _finding("possible_secret", RANDOM, token)
     for match in _CARD.finditer(view) if shapes.card else ():
         digits = re.sub(r"\D", "", match.group(0))
         if 13 <= len(digits) <= 19 and _luhn_ok(digits):
@@ -397,14 +400,20 @@ def _iban_ok(compact: str) -> bool:
 
 def check_call(policy: Policy, call: ToolCall) -> Verdict:
     """What the detectors say about the data a call would send out. Reasons come
-    strictest first. Calls that don't send anything aren't read."""
-    if "sends" not in policy.kinds_of(call.name):
+    strictest first. Calls that tell nobody anything aren't read.
+
+    A long random-looking token is worth a question in a message. In what a read is asked,
+    it's most likely the id of the thing to read, and in an argument's name, the name."""
+    asks = policy.asks_outside(call.name)
+    if not asks and "sends" not in policy.kinds_of(call.name):
         return Verdict()
     reasons: list[Reason] = []
     seen: set[tuple[str, str]] = set()
-    for argument, value in call.argument_texts(keys=True):
+    for argument, value in call.told():
         for finding in scan_outgoing(value, policy.canaries):
             if (finding.kind, finding.digest) in seen:
+                continue
+            if finding.name == RANDOM and (asks or argument == NAME):
                 continue
             seen.add((finding.kind, finding.digest))
             reasons.append(_outgoing_reason(policy, finding, argument))
@@ -423,7 +432,8 @@ def _outgoing_reason(policy: Policy, finding: Finding, argument: str) -> Reason:
         "possible_secret": policy.send_possible_secret,
         "personal_data": policy.send_personal_data,
     }
-    message = f"The {argument!r} argument would send {finding.describe()}."
+    where = in_words(argument)
+    message = f"{where[0].upper()}{where[1:]} would send {finding.describe()}."
     return Reason(LAYER, f"detectors.{finding.kind}", message, actions[finding.kind])
 
 
@@ -515,6 +525,29 @@ def redact(text: str, canaries: Sequence[str] = ()) -> str:
             if found or not readable:
                 spans.append(match.span())
     return _apply_masks(text, spans)
+
+
+# Names of arguments whose value is a secret. There are more of them than the scan looks for
+# in a text: here they only decide what gets masked, and masking too much costs little.
+_NAMED_SECRET = re.compile(
+    r"secret|token|passw|pass[_-]?(?:phrase|code)|pwd|credential|authorization|bearer|cookie"
+    r"|(?:api|access|private|auth|signing|encryption)[_-]?key|connection[_-]?string"
+    r"|(?<![a-z])(?:pin|otp|cvv|cvc|dsn|jwt)(?![a-z])"
+)
+_NEW_WORD = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")  # where a name like userPin starts a new word
+_FLAG = re.compile(r"true|false|none|null", re.I)
+_COUNT = re.compile(r"\d{1,5}")  # as in max_tokens=4096
+
+
+def redact_argument(name: str, text: str, canaries: Sequence[str] = ()) -> str:
+    """An argument's text as `redact` writes it, and masked whole when the argument's name
+    says that it's a secret. The text alone wouldn't show it: "correct horse" is a phrase
+    until it's the `password`."""
+    name = _NEW_WORD.sub("_", name).lower()
+    if text and _NAMED_SECRET.search(name) and not _FLAG.fullmatch(text):
+        if not ("token" in name and _COUNT.fullmatch(text)):
+            return _apply_masks(text, [(0, len(text))])
+    return redact(text, canaries)
 
 
 def _sensitive_spans(text: str, canaries: Sequence[str]) -> list[tuple[int, int]]:

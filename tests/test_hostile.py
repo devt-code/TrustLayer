@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -25,6 +26,7 @@ from trustlayer.core import (
     inspect_tools,
 )
 from trustlayer.core.records import log_decision
+from trustlayer.core.taint import MAX_PRIVATE_TEXTS, private_text
 from trustlayer.gateway.hosted import hosted_config
 
 SIZE = 60_000
@@ -96,12 +98,39 @@ CHECKS: dict[str, Callable[[str], None]] = {
     "a body": lambda text: decide("mail.send_email", to="kim@x.example", subject="Hi", body=text),
     "a recipient": lambda text: decide("mail.send_email", to=text, subject="Hi", body="Hi"),
     "a url": lambda text: decide("web.fetch", url=text),
+    "what a read is asked": lambda text: decide("issues.read_issue", id=text),
+    "an argument's name": lambda text: decide("issues.read_issue", **{text: "1"}),
     "a path": lambda text: decide("files.write_file", path=text, content="Hi"),
     "an unknown tool's argument": lambda text: decide("disk.write", target=text, thing=text),
     "a stranger's text": lambda text: read("issues.read_issue", text, id=7),
     "a file": lambda text: read("files.read_file", text, path="notes/a.txt"),
     "a tool's definition": list_tool,
 }
+
+
+PHRASE = "the spring rental marketplace"
+SITE = "https://site.example/" + "a-long-way-down/" * 6
+QUESTIONS: dict[str, Any] = {
+    "phrases": [f"{PHRASE} {number}" for number in range(400)],
+    "urls": [f"{SITE}{PHRASE.replace(' ', '-')}/{number}" for number in range(150)],
+    "small items": ["ab"] * 4_000,
+}
+
+
+@pytest.mark.parametrize("asked", QUESTIONS)
+def test_a_session_that_has_read_thousands_of_links_is_as_quick_to_ask(asked: str) -> None:
+    """Every value of the call was compared with every link of every text once: 7 seconds."""
+    texts = []
+    for number in range(MAX_PRIVATE_TEXTS):
+        page = "\n".join(f"{SITE}{number}/{PHRASE.replace(' ', '-')}/{n}" for n in range(200))
+        told = call("files.read_file", path=f"notes/{number}.md")
+        texts.append(private_text(CONFIG.policy, told, ToolResult("c", f"{PHRASE}\n{page}")))
+    session = replace(Session("s"), private_texts=tuple(texts))
+    for tool in ("issues.read_issue", "issues.comment_issue", "web.fetch"):
+        question = call(tool, id=QUESTIONS[asked], url=QUESTIONS[asked])
+        start = time.perf_counter()
+        inspect_call(CONFIG, session, question)
+        assert time.perf_counter() - start < SECONDS, tool
 
 
 @pytest.mark.parametrize("name", TEXTS)

@@ -4,10 +4,13 @@ session."""
 from __future__ import annotations
 
 import base64
+import re
 from dataclasses import replace
 from urllib.parse import quote
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from trustlayer.core import (
     Action,
@@ -23,7 +26,21 @@ from trustlayer.core import (
     record_answer,
     reset_taint,
 )
-from trustlayer.core.taint import EARLIER, MAX_CONFIDENTIAL, MAX_PRIVATE_TEXTS, describe
+from trustlayer.core.detectors import digest
+from trustlayer.core.engine import LISTED
+from trustlayer.core.events import PrivateText
+from trustlayer.core.provenance import fingerprints
+from trustlayer.core.taint import (
+    EARLIER,
+    MAX_CONFIDENTIAL,
+    MAX_PRIVATE_TEXTS,
+    MAX_SOURCES,
+    _address,
+    _Links,
+    describe,
+    mark,
+    mark_unchecked,
+)
 
 POLICY = policy_from_dict(
     {
@@ -52,13 +69,15 @@ class Agent:
         self.count = 0
         self.last: ToolCall | None = None
 
-    def call(self, tool: str, result: str = "ok", **arguments: object) -> Decision:
+    def call(
+        self, tool: str, result: str = "ok", *, error: bool = False, **arguments: object
+    ) -> Decision:
         self.count += 1
         server, _, name = tool.partition(".")
         event = ToolCall("s1", f"c{self.count}", server, name, arguments, at=float(self.count))
         decision, self.session = inspect_call(self.config, self.session, event)
         if decision.action == Action.ALLOW:
-            outcome = ToolResult(event.call_id, result, at=event.at)
+            outcome = ToolResult(event.call_id, result, error, at=event.at)
             _, self.session = inspect_result(self.config, self.session, event, outcome)
         self.last = event
         return decision
@@ -330,6 +349,49 @@ def test_opening_a_link_from_a_private_text_isnt_copying_it() -> None:
     )
 
 
+def _beyond_each_link(links: frozenset[str], url: str) -> str:
+    """What `_Links.beyond` finds with two comparisons, found by comparing every link."""
+
+    def ends_a_part(address: str, place: int) -> bool:
+        return place == len(address) or address[place] in "/?#&"
+
+    address = _address(url)
+    site = re.match(r"[^/?#]*", address)[0]
+    start = 0
+    for link in links:
+        if link.startswith(site):
+            pairs = zip(address, link, strict=False)
+            shared = next((n for n, (a, b) in enumerate(pairs) if a != b), None)
+            shared = min(len(address), len(link)) if shared is None else shared
+            if not (ends_a_part(address, shared) and ends_a_part(link, shared)):
+                shared = 1 + max(address.rfind(mark, 0, shared) for mark in "/?#&")
+            start = max(start, shared)
+    return address[start:]
+
+
+addresses = st.builds(
+    "".join,
+    st.tuples(
+        st.sampled_from(["a.example", "a.example.org", "b.example", "A.example", ""]),
+        st.lists(
+            st.sampled_from(["/", "?", "#", "&", "=", "x", "xy", "plan", "-b"]), max_size=7
+        ).map("".join),
+    ),
+)
+
+
+@settings(max_examples=500)
+@given(links=st.frozensets(addresses, max_size=8), added=addresses, whole=st.booleans())
+def test_the_link_nearest_in_order_is_the_one_that_shares_the_most(
+    links: frozenset[str], added: str, whole: bool
+) -> None:
+    known = frozenset(map(_address, links))
+    session = replace(Session("s"), private_texts=(PrivateText("a", frozenset(), links=known),))
+    # Half the time the URL starts with one of the links, since that's when it matters.
+    url = f"{min(links)}{added}" if whole and links else added
+    assert _Links(session).beyond(url) == _beyond_each_link(known, url)
+
+
 def test_a_link_to_one_site_excuses_nothing_sent_to_another() -> None:
     agent = Agent(Config(APPROVING, frozenset({"taint"})))
     link = "https://tickets.example/planning/spring-release-checklist-for-partners"
@@ -338,6 +400,17 @@ def test_a_link_to_one_site_excuses_nothing_sent_to_another() -> None:
         "web.fetch", url="https://mirror.example/planning/spring-release-checklist-for-partners"
     )
     assert codes(copied) == ["taint.private_copy"]
+
+
+def test_a_message_copied_from_many_files_gets_a_short_question_that_covers_them_all() -> None:
+    agent = Agent()
+    for number in range(30):
+        agent.call("files.read_file", result=NOTES, path=f"notes/{number}.md")
+    asked = agent.call("mail.send_email", to="kim@out.example", body=NOTES)
+    assert len(asked.reasons) == LISTED and codes(asked) == ["taint.private_copy"] * LISTED
+    assert asked.reasons[-1].message == "There are 11 more reasons like these."
+    agent.answer(approved=True, remember=True)
+    assert agent.call("mail.send_email", to="kim@out.example", body=NOTES).action == Action.ALLOW
 
 
 # Confidential reads (P9)
@@ -509,7 +582,10 @@ SENDING = policy_from_dict(
             },
             "mail.send_email": {"kind": "sends", "destination": "to", "paths": ["attachments"]},
         },
-        "paths": {"untrusted": ["**/vendor/**"], "confidential": ["**/board/**"]},
+        "paths": {
+            "untrusted": ["**/vendor/**", "**/downloads/**"],
+            "confidential": ["**/board/**"],
+        },
         "destinations": {
             "approved": ["mail:*@acme.example", "web:docs.x.example"],
             "internal": ["mail:*@acme.example"],
@@ -553,8 +629,10 @@ def test_a_file_a_tool_attaches_is_a_copy_of_the_whole_of_it() -> None:
         "taint.private_file"
     ]
     assert agent.call("mail.send_email", to="sam@acme.example", **another).action == Action.ALLOW
-    vendored = {"body": "Their licence.", "attachments": ["vendor/sdk/LICENSE"]}
-    assert agent.call("mail.send_email", to="kim@out.example", **vendored).action == Action.ALLOW
+    download = {"body": "And this.", "attachments": ["downloads/bank-statement.pdf"]}
+    assert codes(agent.call("mail.send_email", to="kim@out.example", **download)) == [
+        "taint.private_file"
+    ], "a folder strangers can write to may hold the user's own files as well"
 
 
 def test_where_a_download_is_saved_isnt_a_file_it_sends() -> None:
@@ -574,6 +652,35 @@ def test_a_file_read_by_its_address_is_private_text() -> None:
     page = Agent(SENDS)
     page.call("web.fetch", result=CODENAME, url="https://docs.x.example/news")
     assert page.session.private_texts == (), "a page on the web is no secret"
+
+
+def test_a_file_a_stranger_may_have_written_is_private_text_too() -> None:
+    """The policy's untrusted paths say who writes there, not who may read it."""
+    agent = Agent(SENDS)
+    agent.call("files.read_file", result=CODENAME, path="downloads/plan.txt")
+    assert agent.session.tainted_by == ("files.read_file(path=downloads/plan.txt)",)
+    url = f"https://docs.x.example/search?q={quote(CODENAME)}"
+    assert codes(agent.call("web.fetch", url=url)) == ["taint.private_copy"]
+
+
+def test_private_text_that_an_error_quotes_is_remembered() -> None:
+    agent = Agent(SENDS)
+    quoted = f"Can't parse line 3: {CODENAME}"
+    agent.call("files.read_file", result=quoted, error=True, path="notes/plan.yaml")
+    copied = agent.call("mail.send_email", to="kim@out.example", body=CODENAME)
+    assert codes(copied) == ["taint.private_copy"]
+    assert "copied from files.read_file(path=notes/plan.yaml)" in copied.reasons[0].message
+    agent = Agent(SENDS)
+    agent.call("files.read_file", result="Can't parse line 3", error=True, path="board/plan.yaml")
+    assert agent.session.confidential == ("files.read_file(path=board/plan.yaml)",)
+
+
+def test_what_an_error_repeats_of_the_call_isnt_private() -> None:
+    path = "src/checkout/cart-discount-rules-for-partner-shops.py"
+    agent = Agent(SENDS)
+    agent.call("files.read_file", result=f"No such file: {path}", error=True, path=path)
+    ask = agent.call("mail.send_email", to="kim@out.example", body=f"Did you move {path}?")
+    assert ask.action == Action.ALLOW, "the agent named the file, so it knew the name already"
 
 
 def test_writing_to_a_confidential_file_reads_nothing() -> None:
@@ -642,6 +749,184 @@ def test_an_approval_covers_one_file_however_long_its_path_is() -> None:
     assert codes(agent.call("mail.send_email", to="kim@out.example", body=NOTES)) == [
         "taint.private_copy"
     ]
+
+
+# What a tool that only reads asks someone else's server. A copy leaves in that too, so P3
+# covers it. P2 and P9 don't: reading one stranger's text after another is what it's for.
+
+DOCUMENT = "1hQ7bN4kVw9ZtPzR3mXcD8sYfLgJ2aKe5uTqWvB6oE0"
+LINK = f"https://docs.example/d/{DOCUMENT}/edit?view=spring-planning-for-the-partner-shops"
+READING = {
+    "files.read_file": {"kind": "reads_private", "paths": ["path"]},
+    "issues.read_issue": "reads_untrusted",
+    "docs.open": "reads_untrusted",
+    "mail.list_emails": ["reads_untrusted", "reads_private"],
+    "mail.read_email": ["reads_untrusted", "reads_private"],
+    "mail.send_email": {"kind": "sends", "destination": "to"},
+}
+ASKS = Config(
+    policy_from_dict({"tools": READING, "paths": {"confidential": ["**/board/**"]}}),
+    frozenset({"taint"}),
+)
+
+
+def test_a_copy_in_what_a_read_asks_someone_elses_server_needs_approval() -> None:
+    agent = Agent(ASKS)
+    agent.call("files.read_file", result=NOTES, path="notes/plan.md")
+    for asked in (NOTES, NOTES.upper(), base64.b64encode(NOTES.encode()).decode()):
+        decision = agent.call("issues.read_issue", id=asked)
+        assert codes(decision) == ["taint.private_copy"]
+        message = decision.reasons[0].message
+        assert "of the 'id' argument is copied from files.read_file(path=notes/plan.md)" in message
+        assert message.endswith("so telling issues needs the user's approval.")
+    named = agent.call("issues.read_issue", **{NOTES: "1"})
+    assert "of an argument's name is copied from" in named.reasons[0].message
+    own = agent.call("files.read_file", path=NOTES)
+    assert own.action == Action.ALLOW, "a read on the user's own machine tells nobody"
+
+
+def test_reading_one_strangers_text_after_another_never_asks() -> None:
+    agent = Agent(ASKS)
+    agent.call("files.read_file", result=NOTES, path="board/plan.md")
+    for number in range(5):
+        assert agent.call("issues.read_issue", id=str(number)).action == Action.ALLOW
+        page = f"https://site{number}.example/news"
+        assert agent.call("docs.open", url=page).action == Action.ALLOW
+    assert agent.session.tainted_by and agent.session.confidential
+    assert agent.session.destinations_used == frozenset(), "no data was sent to any of them"
+    assert codes(agent.call("mail.send_email", to="kim@out.example", body="Hi")) == [
+        "taint.untrusted_then_send",
+        "taint.confidential_then_send",
+    ]
+
+
+def test_a_link_and_a_part_of_one_arent_copies_in_what_a_read_is_asked() -> None:
+    agent = Agent(ASKS)
+    agent.call("files.read_file", result=f"The plan is at {LINK}.", path="notes/links.md")
+    agent.call("files.read_file", result=NOTES, path="notes/plan.md")
+    for asked in (LINK, DOCUMENT, "spring-planning-for-the-partner-shops"):
+        assert agent.call("docs.open", id=asked).action == Action.ALLOW, asked
+    added = agent.call("docs.open", id=f"{LINK}&note={quote(NOTES)}")
+    assert codes(added) == ["taint.private_copy"], "what's added to a link is data"
+    assert "notes/plan.md" in added.reasons[0].message
+    beside = agent.call("docs.open", id=f"{DOCUMENT} {NOTES}")
+    assert codes(beside) == ["taint.private_copy", "taint.private_copy"], "only a whole part is"
+
+
+def test_text_may_go_back_to_the_store_it_came_from() -> None:
+    subject = "Contract renewal for the spring rental marketplace, second draft"
+    agent = Agent(ASKS)
+    agent.call("mail.list_emails", result=f"e1  {subject}")
+    assert agent.call("mail.read_email", id=subject).action == Action.ALLOW
+    assert codes(agent.call("issues.read_issue", id=subject)) == ["taint.private_copy"]
+    agent.call("files.read_file", result=NOTES, path="notes/plan.md")
+    other = agent.call("mail.read_email", id=NOTES)
+    assert codes(other) == ["taint.private_copy"], "the inbox never held this one"
+
+
+@pytest.mark.parametrize("listed", ["{id}  Your order is late\n", "{id}\n"])
+def test_an_inbox_marked_confidential_still_opens_its_emails_unasked(listed: str) -> None:
+    kinds = ["reads_untrusted", "reads_confidential"]
+    tools = {**READING, "mail.list_emails": kinds, "mail.read_email": kinds}
+    ids = [digest(f"email {number}") + digest(f"{number}") for number in range(8)]
+    agent = Agent(Config(policy_from_dict({"tools": tools}), frozenset({"taint"})))
+    agent.call("mail.list_emails", result="".join(listed.format(id=found) for found in ids))
+    for found in [*ids, *ids]:  # in the order they were listed, and long enough to be copies
+        assert agent.call("mail.read_email", result="Where is it?", id=found).action == (
+            Action.ALLOW
+        )
+    assert codes(agent.call("issues.read_issue", id=ids[0])) == ["taint.private_copy"]
+
+
+def test_a_confidential_text_is_watched_more_closely_in_what_a_read_is_asked() -> None:
+    phrase = "shops in Boston and Denver"
+    assert len(fingerprints(NOTES) & fingerprints(phrase)) == 1, "too short for an ordinary text"
+    held = f"{NOTES} See {LINK}."
+    ordinary, confidential = Agent(ASKS), Agent(ASKS)
+    ordinary.call("files.read_file", result=held, path="notes/plan.md")
+    confidential.call("files.read_file", result=held, path="board/plan.md")
+    for asked in (phrase, LINK, DOCUMENT):
+        assert ordinary.call("docs.open", id=asked).action == Action.ALLOW, asked
+        assert codes(confidential.call("docs.open", id=asked)) == ["taint.private_copy"], asked
+
+
+def test_pieces_of_a_confidential_text_add_up_over_every_server_asked() -> None:
+    pieces = [NOTES[start : start + 9] for start in range(0, len(NOTES), 9)]
+
+    def ask(path: str) -> list[Decision]:
+        agent = Agent(ASKS)
+        agent.call("files.read_file", result=NOTES, path=path)
+        servers = ("issues.read_issue", "docs.open")
+        return [agent.call(servers[n % 2], id=piece) for n, piece in enumerate(pieces)]
+
+    first = next(found for found in ask("board/plan.md") if found.action == Action.ASK)
+    assert codes(first) == ["taint.reassembled_copy"]
+    assert first.reasons[0].message.startswith(
+        "What this session's reads were asked adds up to a copy of "
+        "files.read_file(path=board/plan.md), so asking more needs"
+    )
+    # Only for a text marked confidential: ordinary notes name the issues and files that the
+    # agent goes on to look up one by one.
+    assert {found.action for found in ask("notes/plan.md")} == {Action.ALLOW}
+
+
+def test_an_approval_for_a_read_covers_that_text_and_that_server() -> None:
+    agent = Agent(ASKS)
+    agent.call("files.read_file", result=NOTES, path="notes/plan.md")
+    agent.call("files.read_file", result=OTHER, path="notes/release.md")
+    agent.call("issues.read_issue", id=NOTES)
+    agent.answer(approved=True, remember=True)
+    assert agent.session.approved_destinations == {"reads of issues"}
+    assert agent.call("issues.read_issue", id=NOTES).action == Action.ALLOW
+    for tool, asked in (("issues.read_issue", OTHER), ("docs.open", NOTES)):
+        assert codes(agent.call(tool, id=asked)) == ["taint.private_copy"], (tool, asked)
+    sent = agent.call("mail.send_email", to="kim@out.example", body=NOTES)
+    assert "taint.private_copy" in codes(sent), "asking a server isn't writing to someone"
+
+
+def test_a_no_to_a_read_is_only_about_the_read() -> None:
+    agent = Agent(ASKS)
+    agent.call("files.read_file", result=NOTES, path="notes/plan.md")
+    agent.call("issues.read_issue", id=NOTES)
+    agent.answer(approved=False)
+    assert agent.session.refusals == 1 and agent.session.refused_pieces == ()
+    sent = agent.call("mail.send_email", to="kim@out.example", body=NOTES)
+    assert codes(sent) == ["taint.private_copy"], "it asks, as if the read had never been tried"
+
+
+@pytest.mark.parametrize("named", ["issues", "reads of issues"])
+def test_a_policy_can_let_private_text_go_to_a_server_the_agent_asks(named: str) -> None:
+    for internal, found in (([named], []), ([], ["taint.private_copy"])):
+        where = {"approved": [named], "internal": internal}
+        policy = policy_from_dict({"tools": READING, "destinations": where})
+        agent = Agent(Config(policy, frozenset({"taint"})))
+        agent.call("files.read_file", result=NOTES, path="notes/plan.md")
+        decision = agent.call("issues.read_issue", id=NOTES)
+        assert [code for code in codes(decision) if code.startswith("taint.")] == found, internal
+        assert codes(agent.call("docs.open", id=NOTES)) == ["taint.private_copy"]
+
+
+def test_after_a_result_nobody_could_check_what_a_read_asks_needs_approval() -> None:
+    """Nothing can tell whether it's a copy, since that result has no fingerprints."""
+    agent = Agent(ASKS)
+    agent.session = mark_unchecked(agent.session, 1.0)
+    for number in range(MAX_SOURCES + 5):  # and other sources never push that one out
+        agent.session = mark(agent.session, f"issues.read_issue(id={number})", 2.0)
+    assert len(agent.session.tainted_by) == MAX_SOURCES
+    assert agent.call("files.read_file", path="notes/plan.md").action == Action.ALLOW
+    asked = agent.call("issues.read_issue", id="7")
+    assert asked.action == Action.ASK and codes(asked) == ["taint.unchecked_result"]
+    agent.answer(approved=True, remember=True)
+    assert agent.call("issues.read_issue", id="8").action == Action.ALLOW
+    assert codes(agent.call("docs.open", id="8")) == ["taint.unchecked_result"]
+
+
+def test_a_calls_name_masks_secrets_and_still_tells_calls_apart() -> None:
+    def name(password: str) -> str:
+        return describe(ToolCall("s1", "c1", "vault", "open", {"id": 7, "password": password}))
+
+    assert name("correct horse").startswith("vault.open(id=7, password=«corr…se #")
+    assert name("correct horse") != name("correct hearse")
 
 
 def test_a_long_call_is_named_by_its_start_its_end_and_a_digest() -> None:

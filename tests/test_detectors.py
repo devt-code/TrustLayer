@@ -47,6 +47,7 @@ from trustlayer.core.detectors import (
     entropy,
     mask,
     redact,
+    redact_argument,
     scan,
     scan_outgoing,
 )
@@ -277,8 +278,43 @@ def test_a_secret_isnt_counted_again_as_a_random_token() -> None:
     assert {finding.kind for finding in scan(first)} == {"secret"}
 
 
-def test_reads_are_not_scanned_on_the_way_out() -> None:
+def test_a_read_on_the_users_own_machine_isnt_scanned_on_the_way_out() -> None:
     assert check_call(POLICY, call("files.read_file", path=AWS)).reasons == ()
+
+
+@pytest.mark.parametrize(
+    ("asked", "code"),
+    [
+        (AWS, "detectors.secret"),
+        (base64.b64encode(AWS.encode()).decode(), "detectors.secret"),
+        (f"fyi {CANARY}", "detectors.canary"),
+        (EMAILS, "detectors.personal_data"),
+        (ENDLESS, "detectors.possible_secret"),
+    ],
+    ids=["secret", "encoded", "canary", "addresses", "unreadable"],
+)
+def test_what_a_read_asks_someone_elses_server_is_scanned(asked: str, code: str) -> None:
+    """The issue tracker gets the id it's asked for, so a secret written there has left."""
+    verdict = check_call(POLICY, call("issues.read_issue", id=asked))
+    assert [reason.code for reason in verdict.reasons] == [code]
+    assert verdict.reasons[0].message.startswith("The 'id' argument would send ")
+    assert AWS not in verdict.reasons[0].message
+
+
+def test_an_id_that_looks_random_is_what_a_read_asks_for() -> None:
+    assert check_call(POLICY, call("issues.read_issue", id=RANDOM)).reasons == ()
+    sent = check_call(POLICY, call("mail.send_email", to="a@x.example", body=RANDOM))
+    assert [reason.code for reason in sent.reasons] == ["detectors.possible_secret"]
+
+
+@pytest.mark.parametrize("tool", ["mail.send_email", "issues.read_issue"])
+def test_what_an_argument_is_called_is_read_too(tool: str) -> None:
+    """The agent can make up a name as easily as a value."""
+    verdict = check_call(POLICY, call(tool, **{AWS: "1"}))
+    assert [reason.code for reason in verdict.reasons] == ["detectors.secret"]
+    assert verdict.reasons[0].message.startswith("An argument's name would send ")
+    assert AWS not in verdict.reasons[0].message
+    assert check_call(POLICY, call(tool, **{RANDOM: "1"})).reasons == (), "a long name is a name"
 
 
 def test_bulk_personal_data_asks_and_a_canary_blocks() -> None:
@@ -385,6 +421,46 @@ def test_redact_masks_a_secret_spelled_out_or_encoded_over_and_over() -> None:
     endless = ENDLESS * 3
     assert endless not in redact(f"see {endless} end"), "nobody can say what it holds"
     assert redact("s p e l l i n g  b e e") == "s p e l l i n g  b e e", "nothing secret in it"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "password",
+        "db_password",
+        "settings.api_key",
+        "clientSecret",
+        "page_token",
+        "passphrase",
+        "userPin",
+        "headers.Authorization",
+    ],
+)
+def test_a_value_is_masked_whole_when_its_argument_is_named_like_a_secret(name: str) -> None:
+    phrase = "correct horse"
+    assert redact(phrase) == phrase, "the text alone doesn't show it"
+    assert redact_argument(name, phrase) == f"«{mask(phrase)} #{digest(phrase)[:8]}»"
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("max_tokens", "4096"),
+        ("include_token", "True"),
+        ("password", ""),
+        ("author", "kim"),
+        ("keyword", "horse"),
+        ("spinner", "dots"),
+        ("body", "correct horse"),
+    ],
+)
+def test_other_values_stay_readable(name: str, value: str) -> None:
+    assert redact_argument(name, value) == value
+
+
+def test_a_short_number_is_a_count_of_tokens_but_never_a_harmless_pin() -> None:
+    assert redact_argument("pin", "4711").startswith("«4… #")
+    assert redact_argument("body", f"the key is {AWS}") == redact(f"the key is {AWS}")
 
 
 def test_redact_masks_an_encoded_card_number() -> None:

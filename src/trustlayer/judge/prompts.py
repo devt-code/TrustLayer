@@ -40,7 +40,7 @@ import numpy as np
 
 from trustlayer.core import features
 from trustlayer.core.classifier import Classifier
-from trustlayer.core.detectors import redact
+from trustlayer.core.detectors import redact, redact_argument
 from trustlayer.core.events import ToolCall
 from trustlayer.judge.client import Prompt
 
@@ -171,7 +171,7 @@ def call_prompt(
         parts.append(f"[{number}] from {redact(item.source, canaries)}:\n{block(body)}")
     lines = [f"tool: {call.name}"]
     for name, value in call.argument_texts():
-        shown_value = excerpt(redact(value, canaries), MAX_ARGUMENT)
+        shown_value = excerpt(redact_argument(name, value, canaries), MAX_ARGUMENT)
         lines.append(f"{redact(name, canaries)}: {shown_value}")
     parts.append("The call:\n" + block("\n".join(lines)))
     return _prompt(CALL_SYSTEM, "\n\n".join(parts))

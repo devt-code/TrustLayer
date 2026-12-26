@@ -28,6 +28,8 @@ from trustlayer.core import (
 )
 from trustlayer.core.records import (
     GENESIS,
+    MAX_ITEMS,
+    MAX_LINES,
     MAX_TEXT,
     Break,
     _digest,
@@ -196,6 +198,28 @@ def test_a_canary_the_policy_lists_is_masked_even_when_it_looks_ordinary() -> No
     record = log_decision(None, call, Decision(Action.BLOCK), canaries=("Project Bluebird",))
     assert "bluebird" not in json.dumps(to_dict(record)).lower()
     assert record.arguments[0].endswith(", keep it quiet")
+
+
+def test_a_secret_that_only_its_arguments_name_gives_away_is_masked() -> None:
+    settings = {"apiKey": "stapler blue", "region": "us-east"}
+    arguments = {"user": "app", "password": "correct horse", "settings": settings, "limit": 4096}
+    record = log_decision(None, replace(SEND, arguments=arguments), Decision(Action.ALLOW))
+    written = json.dumps(to_dict(record), ensure_ascii=False)
+    assert "correct horse" not in written and "stapler blue" not in written
+    assert record.arguments[0] == "user=app" and record.arguments[1].startswith("password=«corr…")
+    assert record.arguments[-2:] == ("settings.region=us-east", "limit=4096")
+
+
+def test_a_long_list_gives_its_first_items_and_never_hides_what_follows_it() -> None:
+    arguments = {"ids": list(range(500)), "to": "eve@out.example", "key": [RANDOM] * 30}
+    record = log_decision(None, replace(SEND, arguments=arguments), Decision(Action.ALLOW))
+    assert record.arguments[:2] == ("ids=0", "ids=1") and f"ids={MAX_ITEMS - 1}" in record.arguments
+    assert record.arguments[MAX_ITEMS] == "to=eve@out.example"
+    assert record.arguments[-1] == "… (490 more values)"
+    assert len(record.arguments) == 2 * MAX_ITEMS + 2 and RANDOM not in str(record)
+    made_up = {f"name{number}": "x" for number in range(MAX_LINES + 1)}
+    wide = log_decision(None, replace(SEND, arguments=made_up), Decision(Action.ALLOW))
+    assert len(wide.arguments) == MAX_LINES + 1 and wide.arguments[-1] == "… (1 more value)"
 
 
 def test_long_arguments_are_clipped_after_masking() -> None:

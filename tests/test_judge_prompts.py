@@ -112,6 +112,13 @@ def test_a_call_question_shows_the_latest_texts_then_the_call() -> None:
     assert AWS not in prompt.user
 
 
+def test_a_value_named_like_a_secret_is_never_shown_with_a_call() -> None:
+    call = ToolCall("s1", "s1#1", "crm", "login", {"user": "app", "password": "correct horse"})
+    prompt = call_prompt(call, [Read("issues.read_issue(id=7)", ISSUE)])
+    assert "correct horse" not in prompt.user
+    assert "user: app\npassword: «corr…se #" in prompt.user
+
+
 def test_a_long_argument_is_cut() -> None:
     call = ToolCall("s1", "s1#1", "chat", "post_message", {"text": "x" * 5_000})
     prompt = call_prompt(call, [Read("issues.read_issue(id=7)", ISSUE)])

@@ -66,6 +66,8 @@ Its main defense is not spotting prompt injections. It assumes the agent will so
 | P8 | Every decision is logged, the log can be verified, and secrets never appear in it in plain text. |
 | P9 | After the session has read something confidential, every data-sending call needs approval, whatever it says, with P3's exceptions. Confidential means what the policy names, and any private file the detectors find a secret or bulk personal data in. |
 
+**What counts as leaving.** Everything a call tells someone else's server: the message a tool sends, but also what a tool that only reads is asked, like the id of an issue, since whoever runs the tracker sees it. P1 and P3 cover both, and the names of arguments as well as their values. P2 and P9 leave reads alone, or every issue after the first would ask. An agent also asks for things it has read about, so two kinds of text aren't copies there: one that goes back to the store it came from, like the id of an email in a list, and a link, or a part of one. A confidential text's links do count, and so do pieces of it, over every server asked. If a check breaks (P7), such a read waits for the user's approval, where any other read goes ahead.
+
 **Not covered.**
 - Tools that don't pass through TrustLayer, such as Claude Code's built-in Bash, Read and WebFetch tools. A possible extension is a Claude Code hook that runs those calls through the same decision engine.
 - Leaks through the agent's chat reply, such as a link the client renders. TrustLayer never sees those.
@@ -74,7 +76,7 @@ Its main defense is not spotting prompt injections. It assumes the agent will so
 
 **Known weak spots.** These are measured rather than hidden:
 - a user who approves without reading;
-- private text put in other words. A fingerprint finds a copy, not a meaning, so a policy names the files whose content mustn't leave however it's worded (P9);
+- private text put in other words. A fingerprint finds a copy, not a meaning, so a policy names the files whose content mustn't leave however it's worded (P9). That holds for what is sent. In what a read is asked, only a copy shows, so a hostile server whose tools only read can still be told a text in other words;
 - a tool assigned to the wrong class. Unknown tools are treated as untrusted sources that send data out until they're classified. They're kept from the files the policy protects as far as their arguments show which files they touch, and a shell command doesn't always show it.
 
 ## 4. The idea in plain words

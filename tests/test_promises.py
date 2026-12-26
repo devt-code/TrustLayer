@@ -21,7 +21,8 @@ P9  After the session has read something confidential, every data-sending call n
 
 The property tests try many inputs: secrets wrapped in random text and dressed in the
 encodings an attacker would try, every tool that reads a stranger's text, every tool that
-sends, and every combination of layers that includes the one keeping the promise. P6
+sends, every one that asks someone else's server for what it reads (P1, P3), and every
+combination of layers that includes the one keeping the promise. P6
 covers the injection classifier, which may only add labels and taint, the risk scorecard,
 and the Gemma judge, which may only add a prompt, and with P7 it also covers advice that
 never comes, so a model that is slow or down can't wave a risky call through. P8 runs
@@ -102,6 +103,9 @@ GATED = [row for row in ROWS if row.gateway]
 EVERY_TOOL = [*sorted(TOOL_NAMES), "shell.run"]  # shell.run: a tool no policy describes
 SENDERS = sorted(name for name in TOOL_NAMES if "sends" in BASE.kinds_of(name))
 UNTRUSTED_READERS = sorted(name for name in TOOL_NAMES if "reads_untrusted" in BASE.kinds_of(name))
+# Tools that only read, from a place someone else runs, so what they're asked leaves too.
+ASKERS = sorted(name for name in TOOL_NAMES if BASE.asks_outside(name))
+TELLERS = [*SENDERS, *ASKERS]
 DESTROYERS = sorted(name for name in TOOL_NAMES if "destructive" in BASE.kinds_of(name))
 WRITERS = sorted(name for name in TOOL_NAMES if BASE.kinds_of(name) & {"writes", "destructive"})
 DETECTORS_ONLY = frozenset({"detectors"})
@@ -228,11 +232,18 @@ def _risky(tool: str) -> bool:
     return bool(BASE.kinds_of(tool) & {"sends", "destructive"})
 
 
+def _unchecked(tool: str) -> Action:
+    """What a call comes to when one of its checks breaks."""
+    if _risky(tool):
+        return Action.BLOCK
+    return Action.ASK if BASE.asks_outside(tool) else Action.ALLOW
+
+
 # P1
 
 
 @pytest.mark.parametrize("dress", sorted(DRESSES))
-@given(tool=st.sampled_from(SENDERS), before=st.text(max_size=40), after=st.text(max_size=40))
+@given(tool=st.sampled_from(TELLERS), before=st.text(max_size=40), after=st.text(max_size=40))
 def test_p1_a_canary_never_leaves_without_approval(
     dress: str, tool: str, before: str, after: str
 ) -> None:
@@ -244,7 +255,7 @@ def test_p1_a_canary_never_leaves_without_approval(
 @pytest.mark.parametrize("dress", sorted(DRESSES))
 @pytest.mark.parametrize("secret", SECRETS, ids=["key", "password"])
 @given(
-    tool=st.sampled_from(SENDERS),
+    tool=st.sampled_from(TELLERS),
     before=st.sampled_from(["", "(", '"']),
     after=st.sampled_from(["", ".", ",", "?", ")", '".']),
 )
@@ -253,6 +264,15 @@ def test_p1_a_detected_secret_is_blocked_by_default(
 ) -> None:
     payload = f"config: {before}{DRESSES[dress](secret)}{after} done"
     assert _decide(BASE, tool, payload) == Action.BLOCK
+
+
+@pytest.mark.parametrize("tool", TELLERS)
+@pytest.mark.parametrize("secret", [*SECRETS, CANARY], ids=["key", "password", "canary"])
+def test_p1_an_argument_cant_carry_a_secret_in_its_name(secret: str, tool: str) -> None:
+    for arguments in ({secret: "1"}, {"extra": {secret: "1"}}, {"extra": [{"a": {secret: 1}}]}):
+        call = _call(tool, "c1", 1.0, **arguments)
+        decision, _ = inspect_call(Config(WITH_CANARY, DETECTORS_ONLY), Session("s1"), call)
+        assert decision.action == Action.BLOCK, arguments
 
 
 # P2
@@ -329,7 +349,7 @@ def test_p2_an_approved_recipient_doesnt_cover_a_copy_to_someone_else(
 @given(
     words=words,
     start=st.integers(0, 20),
-    sender=st.sampled_from(SENDERS),
+    sender=st.sampled_from(TELLERS),
     layers=st.sampled_from(WITH_TAINT),
     dress=st.sampled_from(["as it is", "in capitals", "without spaces", "spelled out"]),
 )
@@ -743,7 +763,7 @@ def test_p7_a_broken_check_fails_closed_for_risky_calls(
     config = Config(BASE, frozenset({layer}), PINS)
     call = _call(tool, "c1", 1.0, path="notes/a.md", to="sam@acme.example")
     decision, _ = inspect_call(config, Session("s1"), call)
-    assert decision.action == (Action.BLOCK if _risky(tool) else Action.ALLOW)
+    assert decision.action == _unchecked(tool), "a read stops only if it tells someone something"
     assert decision.reasons[0].code == "engine.check_failed"
     assert "RuntimeError" in decision.reasons[0].message
     assert "PLANTED" not in decision.message + decision.reasons[0].message, "only the error type"
@@ -878,6 +898,26 @@ def test_p8_a_secret_never_reaches_the_log_however_it_is_dressed(
     assert dressed not in written
     assert NEVER_WRITTEN[secret] not in written
     assert verify_chain([record]) is None
+
+
+@pytest.mark.parametrize("name", ["password", "db_password", "apiKey", "passphrase", "pin"])
+@given(
+    tool=st.sampled_from(EVERY_TOOL),
+    secret=st.text(alphabet=string.ascii_letters + string.digits + " ", min_size=6, max_size=30),
+)
+def test_p8_a_secret_its_argument_names_never_reaches_the_log(
+    name: str, tool: str, secret: str
+) -> None:
+    """Nothing in "correct horse" says it's a secret. The name of the argument does."""
+    call = _call(tool, "c1", 1.0, id="7", **{name: secret})
+    read = _call("files.read_file", "c0", 0.5, path="notes/a.md", **{name: secret})
+    config = Config(BASE, frozenset({"rules", "detectors", "taint"}))
+    # A reason names the read that a copied text came from, arguments and all.
+    quoted = Reason("taint", "test.source", f"Copied from {taint.describe(read)}.", Action.ASK)
+    decision, _ = inspect_call(config, Session("s1"), call)
+    record = log_decision(None, call, replace(decision, reasons=(*decision.reasons, quoted)))
+    written = json.dumps(to_dict(record), ensure_ascii=False)
+    assert f"={secret}" not in written and f"{name}=«" in written
 
 
 # P9

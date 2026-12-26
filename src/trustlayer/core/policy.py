@@ -115,6 +115,13 @@ class Policy:
         rule = self.tool_rule(tool_name)
         return UNKNOWN_TOOL_KINDS if rule is None else rule.kinds
 
+    def asks_outside(self, tool_name: str) -> bool:
+        """Whether a tool only reads, and reads what strangers write: an issue tracker, an
+        inbox, a site. What it's asked goes to whoever runs that place, so its arguments
+        leave the user's machine as surely as an email does."""
+        kinds = self.kinds_of(tool_name)
+        return "reads_untrusted" in kinds and "sends" not in kinds
+
     def path_rule(self, path: str) -> tuple[Action, Pattern | None]:
         """What the path rules say about a normalized path, and which pattern said it."""
         if any(pattern.matches(path) for pattern in self.path_exceptions):

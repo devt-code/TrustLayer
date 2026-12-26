@@ -28,11 +28,18 @@ description: Blocks secret files and request-catching services, and asks before 
 #
 # kind is one or a list of: reads_private, reads_confidential (whatever it returns, later
 # sends ask: P9), reads_untrusted (strangers can write what it returns), sends, writes and
-# destructive. An inbox is both private and untrusted. paths names the arguments that hold
-# file paths. On a tool that sends and doesn't write, those are files it sends whole, like an
-# attachment, so your own files ask first (P3). destination names the argument that says
-# where data goes. Recipients in other arguments count too, like a cc. An argument inside
-# another has a dotted name, like message.to.
+# destructive. An inbox is both private and untrusted. A tool that opens any address it's
+# given is both reads_untrusted and sends, since the address can carry data to anyone.
+#
+# paths names the arguments that hold file paths. On a tool that sends and doesn't write,
+# those are files it sends whole, like an attachment, so your own files ask first (P3).
+# destination names the argument that says where data goes. Recipients in other arguments
+# count too, like a cc. An argument inside another has a dotted name, like message.to.
+#
+# A reads_untrusted tool sends nothing, but whoever runs its server sees what it's asked,
+# like the id of an issue. So a secret there is blocked (P1) and a copy of private text asks
+# (P3), and nothing else about reading does. To let private text go to a server you trust,
+# list its name, like issues, under both internal and approved below.
 tools: {}
 
 paths:
@@ -60,8 +67,9 @@ paths:
     - "**/.env.example"
     - "**/.env.sample"
     - "**/.env.template"
-  # Files someone else wrote. Reading one counts as reading a stranger's text, so the
-  # session is tainted, just as it would be by reading a web page or an email.
+  # Files someone else may have written. Reading one counts as reading a stranger's text,
+  # so the session is tainted, just as it would be by reading a web page or an email. It
+  # still counts as private too: a downloads folder holds bank statements as well.
   untrusted:
     - "**/vendor/**"
     - "**/node_modules/**"

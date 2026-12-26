@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any
 
+NAME = "*"  # stands for what an argument is called, among the texts `told` gives
+
 
 class Action(IntEnum):
     """What to do with a tool call. A higher value is stricter."""
@@ -77,9 +79,21 @@ class ToolCall:
     def argument_texts(self, *, keys: bool = False) -> Iterator[tuple[str, str]]:
         """Every argument as (name, text). A list gives one pair per item, and a nested
         mapping gets dotted names. With `keys`, so do its keys, as "headers.*": a tool that
-        takes any mapping can carry data in those too. Checks read them, so nothing a tool
-        receives goes unread."""
+        takes any mapping can carry data in those too."""
         return _texts(self.arguments, "", keys)
+
+    def told(self) -> Iterator[tuple[str, str]]:
+        """Everything the call tells the tool's server, as (name, text): its arguments, the
+        keys inside them included, and then what the arguments are called, as NAME. An agent
+        can make up a name as easily as a value, so the checks of what leaves read both."""
+        yield from self.argument_texts(keys=True)
+        for name in self.arguments:
+            yield NAME, str(name)
+
+
+def in_words(argument: str) -> str:
+    """How a reason speaks of one of the texts a call tells a server."""
+    return "an argument's name" if argument == NAME else f"the {argument!r} argument"
 
 
 def _texts(value: Any, name: str, keys: bool) -> Iterator[tuple[str, str]]:
@@ -140,8 +154,10 @@ class PrivateText:
     source: str  # the call that read it, for example files.read_file(path=notes/a.md)
     fingerprints: frozenset[int]
     from_strangers: bool = False  # private, but strangers can write there too, like an inbox
-    # The links in it, without their scheme: opening one isn't copying it.
+    # The links in it, without their scheme, and the parts of them: opening one isn't
+    # copying it, nor is asking for the document it names.
     links: frozenset[str] = frozenset()
+    link_parts: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +194,7 @@ class Pending:
     fingerprints: frozenset[int]
     pieces: tuple[tuple[str, str], ...] = ()  # (stream, text): see session_rules
     private: tuple[str, ...] = ()  # the reads whose private text the user is asked about
+    reads: bool = False  # only asks a server for something, so nothing counts as sent there
 
 
 @dataclass(frozen=True, slots=True)

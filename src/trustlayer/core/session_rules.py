@@ -6,7 +6,8 @@ They run in layer 4 with taint and provenance, and use only what the session rem
   destination and by the part of the call they travel in: an argument, or one query
   parameter or one folder of a URL. The reassembled text is compared with private texts,
   just like a copy in a single call, so a secret sent a few characters per request is
-  caught once enough of it has gone out.
+  caught once enough of it has gone out. What reads ask of someone else's servers is one
+  group, compared with the confidential texts alone.
 - Retries: data from a refused send is remembered, and sending it again through another
   channel is blocked. The user already said no.
 - Refusals: after `max_refusals` refused calls, the session may be acting for someone
@@ -34,6 +35,7 @@ MAX_REFUSED = 32
 MIN_REFUSED = 12  # letters and digits a refused piece needs to be remembered
 PARTS = 32  # parts of a URL's path, and of its query, read one by one: the last holds the rest
 SHOWN = 200  # characters of a call's destinations that its streams are named by
+ASKED = "what reads were asked"  # one stream for all of them, whatever server they asked
 _END = "\n"  # ends the destinations in a stream's name: no destination holds a line break
 _IN_PLACE = " part "  # marks the stream of what's written into where the data goes
 
@@ -131,22 +133,27 @@ def repeats_refused(session: Session, pieces: tuple[tuple[str, str], ...]) -> bo
 
 
 def commit(session: Session, pending: Pending) -> Session:
-    """A send went out: add its pieces to the streams, and note where it went."""
+    """A call went out: add its pieces to the streams, and note where it went. Asking a
+    server for something doesn't make it one more place that data was sent to."""
     streams = dict(session.streams)
     for stream, text in pending.pieces:
         streams[stream] = (streams.pop(stream, "") + text)[-MAX_STREAM:]
     kept = tuple(streams.items())[-MAX_STREAMS:]
+    places = frozenset() if pending.reads else frozenset(pending.destinations)
     return replace(
         session,
         sent=session.sent | pending.fingerprints,
         streams=kept,
-        destinations_used=session.destinations_used | frozenset(pending.destinations),
+        destinations_used=session.destinations_used | places,
         pending=None,
     )
 
 
 def refuse(session: Session, pending: Pending) -> Session:
-    """A send was refused: remember its data, so a retry elsewhere is refused too."""
+    """A send was refused: remember its data, so a retry elsewhere is refused too. A no to a
+    read is about the read, so the address it named can still be written to someone."""
+    if pending.reads:
+        return replace(session, pending=None)
     refused = list(session.refused_pieces)
     for stream, text in pending.pieces:
         normal = letters(text)

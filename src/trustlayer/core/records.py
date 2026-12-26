@@ -25,15 +25,18 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from trustlayer.core.detectors import redact
+from trustlayer.core.detectors import redact, redact_argument
 from trustlayer.core.events import Decision, Reason, ToolCall, ToolsDecision
 
 GENESIS = "0" * 64  # the link before the first record
 MAX_TEXT = 4096  # characters kept per argument or reason
+MAX_ITEMS = 20  # values kept of one argument that holds a list
+MAX_LINES = 200  # and of a whole call
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,11 +58,18 @@ class Record:
 
 def masked_arguments(call: ToolCall, canaries: Sequence[str] = ()) -> tuple[str, ...]:
     """A call's arguments as "name=value" lines, every secret masked: what a record keeps
-    and what an approval prompt shows."""
-    return tuple(
-        _clip(f"{redact(name, canaries)}={redact(text, canaries)}")
-        for name, text in call.argument_texts()
-    )
+    and what an approval prompt shows. A long list gives its first items, so it can't crowd
+    out the arguments after it, and a last line says how many values were left out."""
+    lines: list[str] = []
+    seen: Counter[str] = Counter()
+    for name, text in call.argument_texts():
+        seen[name] += 1
+        if seen[name] <= MAX_ITEMS and len(lines) < MAX_LINES:
+            masked = redact_argument(name, text, canaries)
+            lines.append(_clip(f"{redact(name, canaries)}={masked}"))
+    if left := seen.total() - len(lines):
+        lines.append(f"… ({left:,} more value{'s' if left > 1 else ''})")
+    return tuple(lines)
 
 
 def log_decision(

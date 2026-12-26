@@ -14,7 +14,8 @@ Incoming results:
 
 A layer runs only when the config switches it on, so the eval can measure what each layer
 adds. A layer that breaks never lets a risky call through: a data-sending or destructive
-call is blocked, and a read goes ahead (promise P7).
+call is blocked, one that asks someone else's server for something needs the user's
+approval, and any other read goes ahead (promise P7).
 
 Built so far: pinning; rules; cleaning and detectors; taint, provenance and session rules;
 the injection classifier, which labels results and taints the session for a likely
@@ -59,13 +60,13 @@ from trustlayer.core.events import (
     ToolResult,
     ToolsDecision,
     Verdict,
-    strictest,
 )
 from trustlayer.core.policy import EMPTY_POLICY, UNKNOWN_TOOL_KINDS, Policy
 from trustlayer.core.scorecard import Scorecard
 
 # Every layer, in pipeline order. A config names the ones it switches on.
 LAYERS = ("pinning", "rules", "detectors", "taint", "classifier", "scorecard", "judge")
+LISTED = 20  # reasons one decision gives
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,8 +178,8 @@ def inspect_call(
 
     if not reasons:
         reasons.append(_NO_FINDINGS if config.layers else _NO_LAYERS)
-    ordered = tuple(sorted(reasons, key=lambda reason: reason.action, reverse=True))
-    action = strictest(*(reason.action for reason in ordered))
+    ordered = _listed(reasons)
+    action = ordered[0].action
     if action == Action.BLOCK:
         message = messages.blocked(call, ordered)
     elif action == Action.ASK:
@@ -377,11 +378,15 @@ def inspect_result(
 
 def failed_decision(config: Config, call: ToolCall, exc: Exception) -> Decision:
     """The decision for a call whose check failed as a whole (P7): a data-sending or
-    destructive call is blocked, and a read goes ahead."""
-    verdict = _check_failed(config.policy, call, "engine", exc)
-    action = strictest(*(reason.action for reason in verdict.reasons))
-    message = messages.blocked(call, verdict.reasons) if action == Action.BLOCK else ""
-    return Decision(action=action, reasons=verdict.reasons, message=message)
+    destructive call is blocked, one that asks someone else's server for something needs
+    the user's approval, and any other read goes ahead."""
+    (reason,) = verdict = _check_failed(config.policy, call, "engine", exc).reasons
+    message = ""
+    if reason.action == Action.BLOCK:
+        message = messages.blocked(call, verdict)
+    elif reason.action == Action.ASK:
+        message = messages.approval_prompt(call, verdict)
+    return Decision(action=reason.action, reasons=verdict, message=message)
 
 
 def unchecked_result(config: Config, session: Session, at: float) -> Session:
@@ -390,6 +395,18 @@ def unchecked_result(config: Config, session: Session, at: float) -> Session:
     if "taint" in config.layers:
         return taint.mark_unchecked(session, at)
     return session
+
+
+def _listed(reasons: list[Reason]) -> tuple[Reason, ...]:
+    """A decision's reasons, the strictest first. A message copied from hundreds of files has
+    as many: past LISTED, the last one says how many more there are, so a question stays
+    readable and a session's log small. An approval covers them all, as it would by name."""
+    ordered = sorted(reasons, key=lambda reason: reason.action, reverse=True)
+    if len(ordered) > LISTED:
+        rest = ordered[LISTED - 1 :]
+        more = f"There are {len(rest)} more reasons like these."
+        ordered[LISTED - 1 :] = [replace(rest[0], message=more)]
+    return tuple(ordered)
 
 
 def _check_failed(policy: Policy, call: ToolCall, layer: str, exc: Exception) -> Verdict:
@@ -406,6 +423,14 @@ def _check_failed(policy: Policy, call: ToolCall, layer: str, exc: Exception) ->
             f"The {layer} check failed ({error}), so this data-sending or destructive call is "
             "blocked.",
             Action.BLOCK,
+        )
+    elif "reads_untrusted" in kinds:  # so what it says leaves the user's machine too
+        reason = Reason(
+            layer,
+            "engine.check_failed",
+            f"The {layer} check failed ({error}), and this call asks someone else's server for "
+            "something, so the user approves what it says first.",
+            Action.ASK,
         )
     else:
         reason = Reason(

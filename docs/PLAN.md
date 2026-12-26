@@ -1,6 +1,6 @@
 # TrustLayer: project plan
 
-*Status: stages 0 to 4 are done. Stage 5 (Gemma) is built and waits for an API key to run it with, and stage 6 (hardening) is under way. Last updated 2026-12-25.*
+*Status: stages 0 to 4 are done. Stage 5 (Gemma) is built and waits for an API key to run it with. Stage 6 (hardening) is done, except for what needs Gemma: its budget, and attacks aimed at the judge. Last updated 2026-12-26.*
 
 ## 1. Summary
 
@@ -230,6 +230,8 @@ TrustLayer/
 | Demo: first event of a run, with the server awake | Under 1 s (real-agent mode: under 2 s) |
 | Demo: server waking from sleep | About a minute, starting when the site opens |
 | Connector: server time per call | 95th percentile under 100 ms |
+
+The eval measures the first four, and CI stops a commit that breaks one before the results page or the demo gets it. Gemma's counts once its answers are recorded. The smoke test after each deploy checks the demo's first event and the connector's time on the live service, and fails when one is over. The site's first content holds by design, and waking is only watched, since that time is Render's.
 
 ## 9. Deployment and cost
 

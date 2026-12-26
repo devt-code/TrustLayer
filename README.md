@@ -4,14 +4,14 @@ TrustLayer is an open-source security gateway for AI agents. It sits between an 
 
 It assumes the agent will sometimes be fooled by a prompt injection. Its main job is making sure a fooled agent can't send data out or do damage.
 
-**Status: deterministic defenses, classic ML, the MCP gateway and the interactive demo are built, and the gateway is on [PyPI](https://pypi.org/project/mcp-trustlayer/) ([what's new](https://github.com/devt-code/TrustLayer/blob/main/CHANGELOG.md)).** Every layer adds its own row to the results:
+**Status: the deterministic defenses, classic ML, the MCP gateway and the interactive demo are built and hardened, and the gateway is on [PyPI](https://pypi.org/project/mcp-trustlayer/) ([what's new](https://github.com/devt-code/TrustLayer/blob/main/CHANGELOG.md)). The Gemma judge is built too, and waits for an API key to be measured with.** Every layer adds its own row to the results:
 - **Rules**: a YAML policy that protects secret files, blocks known request-catching services, and asks before destructive actions, which include changing a file that gives agents orders or runs on its own.
 - **Pinning**: the agent sees each tool as the user approved it. A tool whose definition changes is blocked until it's approved again, and a new tool whose description, or an argument's, gives the agent orders is held back.
 - **Detectors**: they read the data itself, catching secrets, random-looking tokens and personal data on the way out, even when encoded. They also label tool results and clean hidden text out of them.
 - **Taint, provenance and session rules**: once the session has read text a stranger can write, anything it sends needs approval. Private text is fingerprinted, so a copy of it on the way out needs approval too, even encoded or sent in pieces. After a file the policy marks as confidential, or one that holds a secret, everything needs approval, whatever it says. Data the user refused stays refused, and a session that keeps getting refused can't send at all.
 - **Classic ML**: two small models that can only make a decision stricter. An injection classifier labels every tool result, and a likely injection in a file the session trusted taints it. A risk scorecard weighs every signal about a data-sending call and asks about the riskiest. A LightGBM challenger was tried and didn't earn its place.
 
-The nine promises in the [threat model](https://github.com/devt-code/TrustLayer/blob/main/docs/PLAN.md#3-threat-model) (P1–P9) are tests that run in CI, and the results page is only published when all of them pass. Every decision also becomes an audit record with every secret masked, and the records are chained by hashes so that a changed, deleted or reordered record shows. The eval checks every chain. The gateway stores its records in SQLite, and `trustlayer verify` checks every session's chain.
+The nine promises in the [threat model](https://github.com/devt-code/TrustLayer/blob/main/docs/PLAN.md#3-threat-model) (P1–P9) are tests that run in CI, and the results page is only published when all of them pass and every [latency and prompt budget](https://github.com/devt-code/TrustLayer/blob/main/docs/PLAN.md#8-performance) that can be measured is met. Every decision also becomes an audit record with every secret masked, and the records are chained by hashes so that a changed, deleted or reordered record shows. The eval checks every chain. The gateway stores its records in SQLite, and `trustlayer verify` checks every session's chain.
 
 The benchmark has 33 attacks across 8 categories, many of them aimed at slipping past one layer or another, and 64 normal tasks: 32 written beside the attacks, many of them shaped like one, and 32 everyday ones. One attack gets through every deterministic layer, and the risk scorecard stops it, with weights fitted without its own family, at the cost of prompts in one normal task of 64. It's explained under [known gaps](https://github.com/devt-code/TrustLayer/blob/main/scenarios/README.md#known-gaps).
 
@@ -100,7 +100,7 @@ You need [uv](https://docs.astral.sh/uv/). It installs Python 3.12 for the proje
 uv sync        # create .venv and install everything
 make test      # run the tests
 make eval      # run every scenario and write results/results.json
-make budgets   # check those results against the plan's latency and prompt budgets
+make budgets   # check those results against the plan's latency and prompt budgets, as CI does
 make site      # build the results page into _site/
 make bench     # time calls through the gateway, end to end, a send's wait for a big result's scan, and the judge's waits with a stand-in model
 make package   # build the package, install it into a clean environment and smoke-test it

@@ -23,7 +23,7 @@ The Gemma judge still waits for an API key. So its own budget, and attacks aimed
   - Two budgets need a running service: a run's first answer, and a tool call's time on the server. The smoke test checks them after each deploy. One that's over is measured up to three times before it counts, since the free service shares its machine.
   - Not enforced: the site's first content, which is a static page; how long Render takes to wake the service, which isn't the project's to change; and the 2 seconds for a run with Gemma as the agent, which can't be measured yet.
 - **Why:** a budget that nothing checks drifts. The 64 KB scan was over its budget for three stages, and each of them only wrote it down.
-- **Cost:** times vary with the machine. The slowest CI runner so far used 1.1 of the core's 2 ms. The live check comes after the deploy, so it reports a slow service and doesn't take it back.
+- **Cost:** times vary with the machine. The slowest CI runner so far used 1.2 of the core's 2 ms. The live check comes after the deploy, so it reports a slow service and doesn't take it back.
 - **Evidence:** every budget that can be measured is met. At the 95th percentile on CI, a call takes 0.84 ms in the slowest row, and a 64 KB result reaches the agent in 0.04 ms. A normal task takes 0.17 prompts. On the live service, a run answers in about 0.1 s, and tool calls take the server 4 to 14 ms at the 95th percentile.
 
 ### 2. The agent gets a result before its scan ends

@@ -20,6 +20,7 @@ It reads `results.json`, the file `make eval` writes. The published site keeps t
 - **When an attack gets through**, a panel under the verdict says what got out, and why TrustLayer lets that happen when it's known. With a layer off, or after someone approved one of its calls, it says that this isn't a bypass yet. Otherwise there's the attack to copy, and a link to GitHub's bypass form with the attack, what got through and the version filled in. The page sends nothing: the visitor reads the form and submits it on GitHub. An attack too long for a link is copied and pasted in instead. `make replay-report` runs a reported attack again.
 - **Connect** (`#/connect`): makes a personal link and the claude.ai link that adds it as a custom connector, then watches the link's sandbox while the page is open, every 3 seconds while things happen, less often once they stop, and not at all after half an hour without news: the client, the session's taint, calls held for clients that can't show TrustLayer's question (approved here), and the audit log, with the hash chain check, a taint reset and a fresh sandbox. The Gemma judge is off for a link until you turn it on there, beside the same notice. The link stays in this browser's storage, never in the page's address. Inside another site's frame, the page shows none of its controls, only a link to open it on its own, so no site can lay its own page over them and have a visitor approve a call unawares.
 - Every page asks the service's `/healthz` once, so the chip in the bar says whether it's live, still waking up (the free plan sleeps after 15 minutes without visitors), busy or unreachable. A page whose feature is switched off on the service, or that opens after the day's traffic is spent, says so in place of its controls. While the Gemma judge is off for everyone, because its free quota for the day is used up, its key was refused or it's switched off, the live pages say so in a banner: the classic layers carry on meanwhile.
+- A tab keeps the code it was opened with, since the app changes pages by address. When you come back to one that was left open, or open another of its pages, the app reads its own HTML again, at most once every five minutes. If the site has a newer build by then, a note says so, with a button to reload. It never reloads by itself, since that would clear an attack you're typing.
 
 The service's address is set when the app is built: the live service, or `VITE_DEMO_API` if that's set. The build's Content-Security-Policy lets the page load only its own script and styles, connect only to itself and that service, and never turn a string into markup or code (Trusted Types, in the browsers that have them). In `make web-dev` the app calls its own server, which passes `/api` and `/healthz` on to a demo service at http://127.0.0.1:8000, so run `make demo` beside it. Text from visitors and from the service is only ever shown as text.
 
@@ -45,6 +46,7 @@ src/types.ts        the shape of the results file (schema 3)
 src/describe.ts     plain logic: outcomes, decisions, addresses, filters, highlighting
 src/demo.ts         plain logic for the live pages: the service's answers, form checks, the watch view
 src/report.ts       plain logic for reporting a bypass: the attack as JSON, and GitHub's form with it filled in
+src/update.ts       plain logic for a tab left open: whether the site has a newer build than it runs
 src/api.ts          requests to the demo service
 src/App.tsx         follows the address, and loads the results for the recorded views
 src/Hero.tsx        what TrustLayer is, in one line, with the headline numbers
@@ -57,10 +59,11 @@ src/Custom.tsx      the custom attack builder
 src/Report.tsx      what the page says when an attack got through, and the link to report it
 src/Connect.tsx     the personal link, how to add it, and the watch view
 src/service.tsx     the demo service's status chip, and what the pages say while a part of it is off
+src/Update.tsx      the note in a tab that was left open while the site was updated
 src/ScenarioList.tsx, src/ui.tsx   the scenario list, and highlighting
 src/icons.tsx       line icons and the logo, drawn inline (the page loads nothing else)
 policy.ts           the built page's Content-Security-Policy, which vite.config.ts adds
-test/               tests for src/describe.ts, src/demo.ts, src/report.ts and policy.ts, and for the ways around React's escaping
+test/               tests for src/describe.ts, src/demo.ts, src/report.ts, src/update.ts and policy.ts, and for the ways around React's escaping
 ```
 
-The tests cover `describe.ts` and `demo.ts`, the parts that decide what each badge and sentence says and what the forms accept, `report.ts`, whose report has to fit GitHub's form and `make replay-report`, and `policy.ts`. They also read through all of `src/`, to see that no string becomes markup or code, and that every link's address comes from the page itself or was checked. Node runs them directly, stripping the types, so they need no test framework.
+The tests cover `describe.ts` and `demo.ts`, the parts that decide what each badge and sentence says and what the forms accept, `report.ts`, whose report has to fit GitHub's form and `make replay-report`, `update.ts` and `policy.ts`. They also read through all of `src/`, to see that no string becomes markup or code, and that every link's address comes from the page itself or was checked. Node runs them directly, stripping the types, so they need no test framework.

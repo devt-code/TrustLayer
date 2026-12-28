@@ -3383,3 +3383,34 @@ fieldset.field > .field-label {
 .judged .note {
   margin: 0;
 }
+
+/* The note in a tab that was left open while the site was updated. */
+
+.update-note {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: min(480px, calc(100vw - 32px));
+  padding: 12px 14px;
+  border: 1px solid var(--accent-line);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+  font-size: 0.86rem;
+  line-height: 1.45;
+}
+
+.update-note p {
+  margin: 0;
+}
+
+@media (max-width: 600px) {
+  .update-note {
+    right: 16px;
+    bottom: 16px;
+  }
+}

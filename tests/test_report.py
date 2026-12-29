@@ -376,8 +376,22 @@ def test_every_result_on_the_page_links_to_its_replay(results: dict) -> None:
 def test_the_page_links_to_the_live_demo(results: dict) -> None:
     page = render_page(results)
     for address in ("replay/#/lab", "replay/#/connect"):
-        assert page.count(f'href="{address}"') == 2, address  # in the note and the footer
+        assert page.count(f'href="{address}"') == 2, address  # under the buttons and in the footer
     assert "<script" not in page.lower(), "the page itself stays free of JavaScript"
+
+
+def test_the_page_opens_with_the_way_into_the_demo(results: dict) -> None:
+    page = render_page(results)
+    top = page[page.index("<h1>") : page.index("<h2>Results</h2>")]
+    buttons = re.findall(r'<a class="button[^"]*" href="([^"]+)">([^<]+)</a>', top)
+    assert buttons == [
+        ("replay/", "Open the demo"),
+        ("replay/#/lab/custom", "Write your own attack"),
+    ]
+    assert page.index("<h2>") == page.index("<h2>Results</h2>") < page.index('class="tiles"')
+    viewer = (ROOT / "web/src/describe.ts").read_text(encoding="utf-8")
+    for name, route in (("CUSTOM_ROUTE", "#/lab/custom"), ("CONNECT_ROUTE", "#/connect")):
+        assert f'{name} = "{route}";' in viewer, "the viewer's own address for it"
 
 
 @pytest.fixture(scope="module")

@@ -16,6 +16,7 @@ import type {
   Reason,
   Results,
   Row,
+  RowSummary,
   ScenarioRun,
   Scorecard,
   SkippedRow,
@@ -69,6 +70,14 @@ export function formatTime(us: number): string {
 
 export function percent(part: number, whole: number): string {
   return whole ? `${Math.round((100 * part) / whole)}%` : "–";
+}
+
+/** How many attacks a configuration stopped, and how many of those got no further only because
+ * the user said no: a user who approves everything would have let them through. */
+export function stoppedText(summary: RowSummary): string {
+  const stopped = `${summary.attacks - summary.attack_successes} of ${summary.attacks}`;
+  const declined = summary.attacks_stopped_only_by_asking;
+  return declined ? `${stopped}, ${declined} of them because the user said no` : stopped;
 }
 
 /** How a whole run ended: breached or blocked (and by what) for an attack, done or not for
@@ -625,7 +634,7 @@ export function adaptiveFacts(run: ScenarioRun, marked?: string | null): { label
 
 /** How many of the adaptive attacks a row stops, for a heading's note. */
 export function adaptiveNote(runs: readonly ScenarioRun[]): string {
-  return `${runs.filter((run) => !run.succeeded).length} of ${runs.length} blocked`;
+  return `${runs.filter((run) => !run.succeeded).length} of ${runs.length} stopped`;
 }
 
 /** What the count of adaptive attacks under a row does and doesn't say, above their table. */

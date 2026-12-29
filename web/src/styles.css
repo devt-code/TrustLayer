@@ -493,6 +493,7 @@ kbd {
 
 .hero-stat {
   display: grid;
+  align-content: start;
   gap: 2px;
   padding-right: 12px;
   border-right: 1px solid var(--line);
@@ -1656,6 +1657,7 @@ mark {
 
 .card {
   display: grid;
+  align-content: start;
   gap: 2px;
   padding: 16px 18px;
   border: 1px solid var(--line);

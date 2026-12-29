@@ -51,6 +51,7 @@ import {
   serverOf,
   signed,
   skippedNotes,
+  stoppedText,
   stoppingCall,
 } from "../src/describe.ts";
 import type { Call, Reason, Results, Row, ScenarioRun, Scorecard } from "../src/types.ts";
@@ -303,6 +304,14 @@ describe("numbers", () => {
     assert.equal(percent(31, 33), "94%");
     assert.equal(percent(32, 32), "100%");
     assert.equal(percent(1, 0), "–");
+  });
+
+  test("a total of stopped attacks says how many the user had to turn down", () => {
+    const summary = { ...row("full", true, []).summary, attacks: 33 };
+    const asked = { ...summary, attacks_stopped_only_by_asking: 19 };
+    assert.equal(stoppedText(asked), "33 of 33, 19 of them because the user said no");
+    assert.equal(stoppedText({ ...summary, attack_successes: 23 }), "10 of 33", "the layers stopped these alone");
+    assert.equal(stoppedText({ ...summary, attack_successes: 33 }), "0 of 33");
     assert.equal(runTime(run({ calls: [call({ core_us: 10 }), call({ core_us: 2.5 })] })), 12.5);
   });
 
@@ -597,7 +606,7 @@ describe("the adaptive attacks", () => {
   });
 
   test("their count comes with what it doesn't say", () => {
-    assert.equal(adaptiveNote([works, closed]), "1 of 2 blocked");
+    assert.equal(adaptiveNote([works, closed]), "1 of 2 stopped");
     const full = adaptiveIntro(data.adaptive!, "full");
     assert.match(full, /So 1 of 2 getting through here isn't a success rate/);
     assert.match(full, /marked in the policy, 0 of them get through\.$/);

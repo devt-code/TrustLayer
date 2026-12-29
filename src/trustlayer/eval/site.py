@@ -24,6 +24,7 @@ from trustlayer.eval.report import NO_RECORDINGS
 REPO_URL = "https://github.com/devt-code/TrustLayer"
 REPLAY = "replay/"  # the replay viewer, built from web/ into this folder of the site
 LAB = f"{REPLAY}#/lab"  # the Attack Lab, which runs scenarios on the live demo service
+CUSTOM = f"{LAB}/custom"  # the lab's form for an attack of the visitor's own
 CONNECT = f"{REPLAY}#/connect"  # a personal link to connect claude.ai to a sandbox
 
 # What a tab and the preview of a shared link show. The viewer (web/index.html) has the same icon
@@ -44,10 +45,18 @@ ICON = (  # the mark in web/src/icons.tsx
     "stroke-linejoin='round' d='M11 15.8l3.6 3.6 6.6-7'/%3E%3C/svg%3E"
 )
 
-LEDE = (
-    "TrustLayer is an open-source security gateway for AI agents. Every scenario below runs "
-    "against fake tools that hold canary secrets, so a leak is a recorded fact, not a guess."
+TAGLINE = (
+    "An open-source security gateway that stops prompt injection from hijacking AI agents. It sits "
+    "between an agent and its tools, checks every call, and blocks the risky ones or asks the user "
+    "first."
 )
+
+LEDE = (
+    "Every scenario below runs against fake tools that hold canary secrets, so a leak is a recorded "
+    "fact, not a guess."
+)
+
+TITLE = "TrustLayer: a security gateway for AI agents"
 
 STATUS_NOTE = (
     "Each row switches on one more layer than the row above it, so the gap between two rows "
@@ -163,11 +172,11 @@ HELD_OUT = (
 CSS = """
 :root { color-scheme: light dark;
   --bg: #fbfbfa; --fg: #1d1d1f; --muted: #5f6368; --card: #ffffff; --line: #e3e3e0;
-  --accent: #1d4ed8; --bad: #b42318; --bad-bg: #fde7e4; --good: #067647; --good-bg: #dcfae6;
+  --accent: #1d4ed8; --on-accent: #ffffff; --bad: #b42318; --bad-bg: #fde7e4; --good: #067647; --good-bg: #dcfae6;
   --warn: #93370d; --warn-bg: #fef0c7; }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #111214; --fg: #ececec; --muted: #a0a4a8; --card: #1a1b1e; --line: #2c2e33;
-    --accent: #8ab4ff; --bad: #ffb4a8; --bad-bg: #4a1d17; --good: #a6f4c5; --good-bg: #0f3b26;
+    --accent: #8ab4ff; --on-accent: #111214; --bad: #ffb4a8; --bad-bg: #4a1d17; --good: #a6f4c5; --good-bg: #0f3b26;
     --warn: #fedf89; --warn-bg: #4a3108; }
 }
 * { box-sizing: border-box; }
@@ -181,6 +190,12 @@ h3 { font-size: 1rem; margin: 28px 0 8px; }
 a { color: var(--accent); }
 code { font-family: ui-monospace, Menlo, monospace; font-size: .9em; }
 .lede { color: var(--muted); margin: 0 0 20px; max-width: 70ch; }
+.demo { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 12px; }
+.button { padding: 11px 20px; border: 1px solid var(--accent); border-radius: 10px;
+  font-weight: 600; text-decoration: none; }
+.button.main { background: var(--accent); color: var(--on-accent); }
+.button:hover, .button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.hint { color: var(--muted); margin: 0; max-width: 78ch; font-size: .9rem; }
 .note { margin: 0; padding: 12px 16px; background: var(--card); border: 1px solid var(--line);
   border-left: 4px solid var(--accent); border-radius: 8px; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px;
@@ -255,10 +270,12 @@ def render_page(
     body = "\n".join(
         [
             "<main>",
-            "<h1>TrustLayer results</h1>",
+            "<h1>TrustLayer</h1>",
+            f'<p class="lede">{_e(TAGLINE)}</p>',
+            _demo(),
+            "<h2>Results</h2>",
             f'<p class="lede">{_e(LEDE)}</p>',
             f'<p class="note">{_e(STATUS_NOTE)}</p>',
-            _live_note(),
             _tiles(_full_configuration(rows)),
             "<h2>By configuration</h2>",
             _rows_table(rows),
@@ -281,7 +298,7 @@ def render_page(
         '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         f'<meta http-equiv="Content-Security-Policy" content="{_policy()}">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        "<title>TrustLayer results</title>\n"
+        f"<title>{_e(TITLE)}</title>\n"
         f"{_about(rows)}\n"
         f'<link rel="icon" href="{_e(ICON)}">\n'
         f"<style>{CSS}</style>\n</head>\n<body>\n{body}\n</body>\n</html>\n"
@@ -296,13 +313,14 @@ def _about(rows: list[dict[str, Any]]) -> str:
     sentence = (
         "TrustLayer is an open-source security gateway for AI agents. In its benchmark, "
         f"{bare['attack_successes']} of {bare['attacks']} attacks worked without it and "
-        f"{full['attack_successes']} of {full['attacks']} with it, and "
-        f"{full['normal_completed']} of {full['normal_tasks']} normal tasks still got done."
+        f"{full['attack_successes']} of {full['attacks']} with it, when the user turns down "
+        f"what they didn't ask for. {full['normal_completed']} of {full['normal_tasks']} normal "
+        "tasks still got done."
     )
     preview = {
         "og:type": "website",
         "og:site_name": "TrustLayer",
-        "og:title": "TrustLayer: a security gateway for AI agents",
+        "og:title": TITLE,
         "og:description": sentence,
         "og:url": SITE_URL,
         "og:image": PICTURE,
@@ -906,12 +924,15 @@ def _footer(results: dict[str, Any]) -> str:
     )
 
 
-def _live_note() -> str:
+def _demo() -> str:
+    """The way into the demo, before any number: most people who come here want to try it."""
     return (
-        f'<p class="note">Try it live: run any of these scenarios, or an attack you write, in '
+        f'<p class="demo"><a class="button main" href="{_e(REPLAY)}">Open the demo</a> '
+        f'<a class="button" href="{_e(CUSTOM)}">Write your own attack</a></p>\n'
+        '<p class="hint">The demo opens on a recorded attack. To see one live, run any scenario in '
         f'the <a href="{_e(LAB)}">Attack Lab</a>, or <a href="{_e(CONNECT)}">connect Claude</a> '
-        "to a sandbox through a personal link. The demo service runs on a free plan, so its "
-        "first answer can take a minute while it wakes up.</p>"
+        "to a sandbox through a personal link. The live service runs on a free plan, so its first "
+        "answer can take a minute while it wakes up.</p>"
     )
 
 

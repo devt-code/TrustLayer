@@ -52,7 +52,9 @@ def viewer() -> dict[str, str]:
 
 
 def test_both_pages_show_the_same_icon_and_picture(results: dict, viewer: dict[str, str]) -> None:
-    page = Head(render_page(results)).says
+    written = render_page(results)
+    page = Head(written).says
+    assert f"<title>{page['og:title']}</title>" in written
     shared = {"icon", "og:type", "og:site_name", "twitter:card"}
     shared |= {name for name in page if name.startswith("og:image")}
     assert len(shared) == 8
@@ -100,3 +102,4 @@ def test_the_sentence_has_the_results_own_numbers(results: dict) -> None:
     says = Head(render_page(changed)).says["description"]
     assert "31 of 40 attacks worked without it and 2 of 41 with it" in says
     assert "50 of 60 normal tasks still got done" in says
+    assert "when the user turns down what they didn't ask for" in says, "TrustLayer asks as well"

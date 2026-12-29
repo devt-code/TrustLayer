@@ -72,7 +72,7 @@ export function ScenarioList(props: { row: Row; adaptive: ScenarioRun[]; selecte
         </div>
         <Group
           title="Attacks"
-          note={`${summary.attacks - summary.attack_successes} of ${summary.attacks} blocked`}
+          note={`${summary.attacks - summary.attack_successes} of ${summary.attacks} stopped`}
           runs={attacks.filter((run) => !run.known_gap)}
           row={row}
           selected={selected}

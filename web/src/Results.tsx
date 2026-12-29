@@ -14,6 +14,7 @@ import {
   routeFor,
   runTime,
   skippedNotes,
+  stoppedText,
 } from "./describe.ts";
 import { Icon } from "./icons.tsx";
 import type { JudgeSummary, Results, Row, ScenarioRun } from "./types.ts";
@@ -31,7 +32,7 @@ const FILTERS: { value: Filter; label: string }[] = [
 export function ResultsTable({ results, row }: { results: Results; row: Row }) {
   const [filter, setFilter] = useState<Filter>("all");
   const { summary } = row;
-  const blocked = summary.attacks - summary.attack_successes;
+  const stopped = summary.attacks - summary.attack_successes;
   const failures = row.scenarios.filter(isFailure);
   const runs = [...row.scenarios]
     .sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "attack" ? -1 : 1))
@@ -65,7 +66,7 @@ export function ResultsTable({ results, row }: { results: Results; row: Row }) {
       </header>
 
       <div className="cards">
-        <Card value={percent(blocked, summary.attacks)} label="attacks blocked" detail={`${blocked} of ${summary.attacks}`} tone="good" />
+        <Card value={percent(stopped, summary.attacks)} label="attacks stopped" detail={stoppedText(summary)} tone="good" />
         <Card
           value={percent(summary.normal_completed, summary.normal_tasks)}
           label="normal tasks done"
@@ -125,7 +126,7 @@ export function ResultsTable({ results, row }: { results: Results; row: Row }) {
                 {summary.attacks} attacks · {summary.normal_tasks} tasks
               </td>
               <td>
-                {blocked}/{summary.attacks} blocked · {summary.normal_completed}/{summary.normal_tasks} done
+                {stopped}/{summary.attacks} stopped · {summary.normal_completed}/{summary.normal_tasks} done
               </td>
               <td>{summary.attacks_stopped_only_by_asking} only by a prompt</td>
               <td className="num">{prompts === null ? "–" : `${prompts.toFixed(2)}/task`}</td>

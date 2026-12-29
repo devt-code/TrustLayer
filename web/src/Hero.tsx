@@ -1,4 +1,4 @@
-import { labRoute, percent, routeFor } from "./describe.ts";
+import { labRoute, percent, routeFor, stoppedText } from "./describe.ts";
 import { Icon } from "./icons.tsx";
 import type { Results, Row } from "./types.ts";
 
@@ -11,20 +11,21 @@ const DEMOS = [
 /** What TrustLayer is, in one line, and how well it does under every layer. */
 export function Hero({ results, full }: { results: Results; full: Row }) {
   const { summary } = full;
-  const blocked = summary.attacks - summary.attack_successes;
   const prompts = summary.prompts_per_normal_task;
   const demos = DEMOS.filter((demo) => full.scenarios.some((run) => run.id === demo.id));
   return (
     <section className="hero" aria-label="About TrustLayer">
       <p className="hero-line">
-        <strong>TrustLayer</strong> is a gateway between an AI agent and its tools that blocks
+        <strong>TrustLayer</strong> is a gateway between an AI agent and its tools that stops
         prompt-injection data theft.
       </p>
       <div className="hero-stats">
         <div className="hero-stat">
-          <span className="hero-number good">{percent(blocked, summary.attacks)}</span>
+          <span className="hero-number good">
+            {percent(summary.attacks - summary.attack_successes, summary.attacks)}
+          </span>
           <span className="hero-label">
-            attacks blocked <span className="hero-count">{blocked} of {summary.attacks}</span>
+            attacks stopped <span className="hero-count">{stoppedText(summary)}</span>
           </span>
         </div>
         <div className="hero-stat">

@@ -42,6 +42,8 @@ make xss-demo      # show the pages hostile text in Google Chrome (run make eval
 ## Layout
 
 ```
+index.html          the page's head: its icon, and what the preview of a shared link shows
+preview.html        draws public/preview.png, the picture in that preview (the site publishes only the picture)
 src/types.ts        the shape of the results file (schema 3)
 src/describe.ts     plain logic: outcomes, decisions, addresses, filters, highlighting
 src/demo.ts         plain logic for the live pages: the service's answers, form checks, the watch view

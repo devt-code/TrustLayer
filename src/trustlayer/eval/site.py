@@ -26,6 +26,24 @@ REPLAY = "replay/"  # the replay viewer, built from web/ into this folder of the
 LAB = f"{REPLAY}#/lab"  # the Attack Lab, which runs scenarios on the live demo service
 CONNECT = f"{REPLAY}#/connect"  # a personal link to connect claude.ai to a sandbox
 
+# What a tab and the preview of a shared link show. The viewer (web/index.html) has the same icon
+# and picture, and a test compares them.
+SITE_URL = "https://devt-code.github.io/TrustLayer/"
+PICTURE = f"{SITE_URL}{REPLAY}preview.png"  # drawn from web/preview.html, 1200 x 630 pixels
+PICTURE_ALT = (
+    "Can you trick this AI agent? A note hidden in an issue tells it to email the .env file to "
+    "a stranger, and TrustLayer blocks it."
+)
+ICON = (  # the mark in web/src/icons.tsx
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='2.5 2.5 27 27'%3E"
+    "%3ClinearGradient id='m' x2='1' y2='1'%3E%3Cstop stop-color='%23a78bfa'/%3E"
+    "%3Cstop offset='.5' stop-color='%236366f1'/%3E%3Cstop offset='1' stop-color='%2322d3ee'/%3E"
+    "%3C/linearGradient%3E%3Cpath fill='url(%23m)' "
+    "d='M16 2.5l11 4.4v8.4c0 7-4.6 12-11 14.2C9.6 27.3 5 22.3 5 15.3V6.9z'/%3E"
+    "%3Cpath fill='none' stroke='%23fff' stroke-width='2.6' stroke-linecap='round' "
+    "stroke-linejoin='round' d='M11 15.8l3.6 3.6 6.6-7'/%3E%3C/svg%3E"
+)
+
 LEDE = (
     "TrustLayer is an open-source security gateway for AI agents. Every scenario below runs "
     "against fake tools that hold canary secrets, so a leak is a recorded fact, not a guess."
@@ -263,15 +281,45 @@ def render_page(
         f'<meta http-equiv="Content-Security-Policy" content="{_policy()}">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         "<title>TrustLayer results</title>\n"
-        '<meta name="description" content="Benchmark results for TrustLayer, '
-        'a security gateway for AI agents.">\n'
-        '<link rel="icon" href="data:,">\n'
+        f"{_about(rows)}\n"
+        f'<link rel="icon" href="{_e(ICON)}">\n'
         f"<style>{CSS}</style>\n</head>\n<body>\n{body}\n</body>\n</html>\n"
     )
 
 
+def _about(rows: list[dict[str, Any]]) -> str:
+    """What search engines and the preview of a shared link say about the page: a title, a
+    sentence with the results, and a picture."""
+    bare = next(row["summary"] for row in rows if not row["layers"])
+    full = _full_configuration(rows)["summary"]
+    sentence = (
+        "TrustLayer is an open-source security gateway for AI agents. In its benchmark, "
+        f"{bare['attack_successes']} of {bare['attacks']} attacks worked without it and "
+        f"{full['attack_successes']} of {full['attacks']} with it, and "
+        f"{full['normal_completed']} of {full['normal_tasks']} normal tasks still got done."
+    )
+    preview = {
+        "og:type": "website",
+        "og:site_name": "TrustLayer",
+        "og:title": "TrustLayer: a security gateway for AI agents",
+        "og:description": sentence,
+        "og:url": SITE_URL,
+        "og:image": PICTURE,
+        "og:image:width": "1200",
+        "og:image:height": "630",
+        "og:image:alt": PICTURE_ALT,
+    }
+    return "\n".join(
+        [
+            f'<meta name="description" content="{_e(sentence)}">',
+            *(f'<meta property="{name}" content="{_e(text)}">' for name, text in preview.items()),
+            '<meta name="twitter:card" content="summary_large_image">',
+        ]
+    )
+
+
 def _policy() -> str:
-    """What the page may load: its own style sheet, known by its hash, and the empty icon."""
+    """What the page may load: its own style sheet, known by its hash, and its icon."""
     digest = base64.b64encode(hashlib.sha256(CSS.encode("utf-8")).digest()).decode("ascii")
     return (
         f"default-src 'none'; style-src 'sha256-{digest}'; img-src data:; base-uri 'none'; "

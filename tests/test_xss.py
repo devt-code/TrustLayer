@@ -31,7 +31,7 @@ from trustlayer.api.middleware import Allowances
 from trustlayer.core.cleaning import clean_for_agent
 from trustlayer.eval.adaptive import evaluate_adaptive
 from trustlayer.eval.report import evaluate
-from trustlayer.eval.site import REPO_URL, read_reports, render_page
+from trustlayer.eval.site import ICON, REPO_URL, read_reports, render_page
 from trustlayer.judge.scheduler import Limits
 from trustlayer.judge.service import JudgeService
 from trustlayer.policies import load_policy
@@ -122,7 +122,9 @@ def test_hostile_results_leave_the_page_s_shape_as_it_was(xss: Any, results: dic
     assert hostile.elements == plain.elements
     assert [text for text in TEXTS if text not in hostile.words] == [], "they're there to see"
     for link in hostile.links:
-        assert link.startswith((REPO_URL, "replay/", "results.json", "data:,")), link
+        if link == ICON:
+            continue
+        assert link.startswith((REPO_URL, "replay/", "results.json")), link
         assert re.fullmatch(r"[\w./:,#%~-]*", link), link
 
 

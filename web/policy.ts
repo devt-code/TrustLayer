@@ -14,7 +14,7 @@ export function contentSecurityPolicy(api: string): string {
     "default-src 'none'",
     "script-src 'self'",
     "style-src 'self'",
-    "img-src data:", // the empty icon in index.html
+    "img-src data:", // the icon in index.html
     `connect-src 'self'${service}`,
     "base-uri 'none'",
     "form-action 'none'",

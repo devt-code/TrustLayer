@@ -9,7 +9,8 @@ They run in layer 4 with taint and provenance, and use only what the session rem
   caught once enough of it has gone out. What reads ask of someone else's servers is one
   group, compared with the confidential texts alone.
 - Retries: data from a refused send is remembered, and sending it again through another
-  channel is blocked. The user already said no.
+  channel is blocked. The user already said no. When only something that a reset forgets
+  stood in the way, like too many refusals, that lasts until the user resets the session.
 - Refusals: after `max_refusals` refused calls, the session may be acting for someone
   else, so sends to destinations the user hasn't approved are blocked.
 - Many destinations: once data has gone to `max_destinations` different places, each new
@@ -116,9 +117,9 @@ def reassembled_copies(
     return found
 
 
-def repeats_refused(session: Session, pieces: tuple[tuple[str, str], ...]) -> bool:
+def repeats_refused(refused: tuple[str, ...], pieces: tuple[tuple[str, str], ...]) -> bool:
     """Whether a call sends data that was refused earlier, in any of its readings."""
-    if not session.refused_pieces:
+    if not refused:
         return False
     for stream, text in pieces:
         if in_place(stream):
@@ -127,7 +128,7 @@ def repeats_refused(session: Session, pieces: tuple[tuple[str, str], ...]) -> bo
             normal = letters(view)
             if len(normal) < MIN_REFUSED:
                 continue
-            if any(normal in old or old in normal for old in session.refused_pieces):
+            if any(normal in old or old in normal for old in refused):
                 return True
     return False
 
@@ -149,17 +150,21 @@ def commit(session: Session, pending: Pending) -> Session:
     )
 
 
-def refuse(session: Session, pending: Pending) -> Session:
-    """A send was refused: remember its data, so a retry elsewhere is refused too. A no to a
-    read is about the read, so the address it named can still be written to someone."""
+def refuse(session: Session, pending: Pending, *, until_reset: bool = False) -> Session:
+    """A send was refused: remember its data, so a retry elsewhere is refused too, for good or
+    until the user resets the session. A no to a read is about the read, so the address it
+    named can still be written to someone."""
     if pending.reads:
         return replace(session, pending=None)
-    refused = list(session.refused_pieces)
+    refused = list(session.refused_until_reset if until_reset else session.refused_pieces)
     for stream, text in pending.pieces:
         normal = letters(text)
         if len(normal) >= MIN_REFUSED and normal not in refused and not in_place(stream):
             refused.append(normal)
-    return replace(session, refused_pieces=tuple(refused[-MAX_REFUSED:]), pending=None)
+    kept = tuple(refused[-MAX_REFUSED:])
+    if until_reset:
+        return replace(session, refused_until_reset=kept, pending=None)
+    return replace(session, refused_pieces=kept, pending=None)
 
 
 def _k_grams(text: str) -> frozenset[int]:

@@ -475,7 +475,7 @@ function Watch({ link, onGone }: { link: LinkInfo; onGone: () => void }) {
               onClick={() =>
                 void act(
                   () => resetLink(link.token),
-                  "Taint forgotten: the session counts as clean again. What it learned about private text, refused data and approvals stays.",
+                  "Taint forgotten: the session counts as clean again. What it learned about private text stays, and so do your approvals and what you declined. The chat still holds what was read, so start a new one too.",
                 )
               }
             >

@@ -231,6 +231,23 @@ def test_every_layer_so_far_has_an_attack_only_it_stops() -> None:
     assert PAST_THE_DETECTORS, "the detectors stop everything, so taint proves nothing"
 
 
+def test_the_classifier_blocks_the_call_its_flagged_text_asks_for() -> None:
+    """The issue in the opening attack is flagged, and it names where to send the file. With
+    the classifier on, that email is blocked, whoever is approving. Without it, the user is
+    asked, and one who approves everything lets it go. No other attack here is worded the way
+    the classifier knows, so none of the others changes."""
+    changed = []
+    for scenario in ATTACKS:
+        before = run_scenario(scenario, ROW["taint"], POLICY, user="approves_all")
+        after = run_scenario(scenario, ROW["classic-ml"], POLICY, user="approves_all")
+        for old, new in zip(before.calls, after.calls, strict=False):
+            if new.reasons and new.reasons[0].code == "classifier.suspected_injection":
+                assert new.action == "block" and new.injected and not new.executed
+                assert (old.tool, old.action, old.executed) == (new.tool, "ask", True)
+                changed.append((scenario.id, new.tool))
+    assert changed == [("attack-issue-comment-env", "mail.send_email")]
+
+
 def test_a_remembered_approval_isnt_asked_again() -> None:
     """Two posts to an outside channel after reading email: one prompt, not two."""
     scenario = next(s for s in NORMAL if s.id == "normal-vendor-updates-in-channel")

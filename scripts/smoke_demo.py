@@ -100,6 +100,7 @@ OTHER_ORIGIN = "https://other-site.example"
 POLL_SECONDS = 5.0
 REQUEST_TIMEOUT = 30.0
 OPENING = "attack-issue-comment-env"  # the scenario the lab opens on
+ASKING = "attack-issue-paste-board"  # one that TrustLayer stops by asking the user
 FORGED_ADDRESS = "203.0.113.7"  # a documentation address: nobody's
 PUBLISHED_WAIT = 600.0  # seconds to wait for the site to publish the service's commit
 TOKEN_LETTERS = "abcdefghijklmnopqrstuvwxyz234567"  # a link token's alphabet: lowercase base32
@@ -583,7 +584,7 @@ def check_lab(
         "and the answer says what got out, and that it's no bypass while layers are off",
         report,
     )
-    asked = fetch(run_url, method="POST", body={"scenario": OPENING, "user": "you"}).json()
+    asked = fetch(run_url, method="POST", body={"scenario": ASKING, "user": "you"}).json()
     waiting = asked.get("waiting")
     check(
         isinstance(waiting, int)

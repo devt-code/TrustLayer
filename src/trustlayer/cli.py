@@ -389,6 +389,9 @@ def _reset(session: str | None, state: str | None) -> int:
     for info in running:
         was = f"tainted by {', '.join(info.tainted_by)}" if info.tainted_by else "clean already"
         _say(visible(f"{info.session_id}: forgets its taint at its next call ({was})."))
+    if any(info.tainted_by for info in running):
+        # The agent may still carry out what it has read, and now nobody would be asked.
+        _say("The chat still holds what the agent has read, so start a new one too.")
     return 0
 
 

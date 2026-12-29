@@ -467,9 +467,9 @@ class Guard:
 
     async def reset(self) -> None:
         """Forget the session's taint and refusals now, as `trustlayer reset` does at the next
-        call: a "reset" record, then the core's reset. Fingerprints of private text, refused
-        data and approvals stay. Results still being checked reach the session first, so the
-        reset covers them too."""
+        call: a "reset" record, then the core's reset. Fingerprints of private text, approvals
+        and what the user refused stay. Results still being checked reach the session first, so
+        the reset covers them too."""
         await self.settle()
         async with self._turn:
             self._write(log_reset(self._last, self.session.session_id, self.clock()), urgent=True)

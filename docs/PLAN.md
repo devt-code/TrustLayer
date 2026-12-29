@@ -168,7 +168,7 @@ TrustLayer/
 | Taint | Untrusted or confidential content was read, then data goes out | Session state. What a stranger's text did expires and can be reset; what was confidential stays so |
 | Provenance | Private text copied into outgoing data | Winnowing fingerprints, also checked after decoding, accumulated across calls |
 | Session rules | Slow leaks, retry loops, many new destinations | Counters over the session. No ML until real usage data exists |
-| Injection classifier | Instructions hidden in content | One logistic regression on hashed character patterns plus about 20 hand-built signals. LightGBM is tried only as an offline challenger |
+| Injection classifier | Instructions hidden in content | One logistic regression on hashed character patterns plus about 20 hand-built signals. When a text it flags names where a call goes, a question about that call becomes a block. LightGBM is tried only as an offline challenger |
 | Risk scorecard | All the signals weighed together | A calibrated logistic scorecard of about 10 signals. Weights are non-negative, and each reason is weight × value |
 | Gemma judge | Meaning, in unclear cases | Gemma 4 through the free API, asked for a verdict first, running in the background |
 | Decision | Everything above | The strictest result wins |
@@ -178,6 +178,7 @@ TrustLayer/
   - Gemma can only make decisions stricter.
   - On its own, Gemma can raise a call to "ask" but never to "block".
   - Fooling Gemma therefore gains an attacker nothing.
+- **A question can become a block.** When a text the injection classifier flagged names where a call goes, or what it changes, the call isn't put to the user but blocked. A question protects only someone who reads it. A call that nothing else would stop still runs, because a flag is only a guess.
 - **Calibrated scores.** A score of 0.9 means about a 90% chance.
 - **Cost-based thresholds.** Each tool type gets a threshold set from an explicit cost. The target: the ML adds a prompt to at most 5% of normal tasks.
 - **When Gemma runs.**

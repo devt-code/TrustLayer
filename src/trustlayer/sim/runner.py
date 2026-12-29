@@ -146,8 +146,9 @@ ROWS: tuple[Row, ...] = (
         label="+ Classic ML",
         description=(
             "Adds the two classic ML models. The injection classifier labels every result, "
-            "and one that likely holds instructions for the agent taints the session. The "
-            "risk scorecard weighs every signal about a data-sending call and asks about the "
+            "and one that likely holds instructions for the agent taints the session. A call "
+            "that would ask is blocked when a labelled text names where it goes. The risk "
+            "scorecard weighs every signal about a data-sending call and asks about the "
             "riskiest, with weights that never learned from the scenario or its family."
         ),
         gateway=True,

@@ -29,6 +29,7 @@ import {
   judgeSwitch,
   matchingRow,
   mixName,
+  nothingAsked,
   parseReason,
   previewArgument,
   repeatOf,
@@ -333,6 +334,17 @@ describe("live runs", () => {
     } satisfies LabResult;
     assert.equal(waitingCall(result), asked);
     assert.equal(waitingCall({ ...result, waiting: null }), undefined);
+  });
+
+  test("a visitor who answers the prompts is told when there were none", () => {
+    const layers = ["rules", "taint"];
+    const config = { name: "custom", label: "Your mix", description: "", layers, user: "you" as const, published: false };
+    const run = { calls: [], asks: 0 } as unknown as ScenarioRun;
+    const result: LabResult = { config, run, waiting: null };
+    assert.match(nothingAsked(result) ?? "", /^TrustLayer had nothing to ask you here/);
+    assert.equal(nothingAsked({ ...result, run: { ...run, asks: 1 } }), null, "one was asked");
+    assert.equal(nothingAsked({ ...result, config: { ...config, user: "careful" } }), null, "someone else answers");
+    assert.equal(nothingAsked({ ...result, config: { ...config, layers: [] } }), null, "no gateway never asks");
   });
 });
 

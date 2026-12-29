@@ -361,6 +361,7 @@ describe("classic ML scores", () => {
     const likely = injectionVerdict(4.2, model);
     assert.deepEqual([likely.label, likely.tone], ["Likely injection", "bad"]);
     assert.match(likely.text, /Above 2\.89/);
+    for (const found of [possible, likely]) assert.match(found.text, /blocked if this text names where it goes/);
     assert.equal(injectionVerdict(0.59281, model).label, "No label", "at the threshold isn't above it");
   });
 

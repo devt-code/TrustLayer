@@ -339,6 +339,13 @@ export function userName(user: User): string {
   return USER_NAMES[user];
 }
 
+/** For a visitor who chose to answer the prompts: that there were none, when that's so. */
+export function nothingAsked(result: LabResult): string | null {
+  const { config, run } = result;
+  if (config.user !== "you" || run.asks || !config.layers.length) return null;
+  return "TrustLayer had nothing to ask you here: it allowed or blocked every call by itself.";
+}
+
 // Scenarios
 
 export interface ScenarioGroup {

@@ -342,18 +342,27 @@ def _session_rules(
             )
         )
     # Refused data stays refused, except where the policy lets private data go anyway.
-    if not all(map(policy.approves_private, destinations)) and session_rules.repeats_refused(
-        session, pieces
-    ):
-        reasons.append(
-            Reason(
-                LAYER,
-                "taint.retry",
-                "This sends data that was refused earlier in this session, through another "
-                "channel. The answer was no, so it stays no.",
-                Action.BLOCK,
+    if not all(map(policy.approves_private, destinations)):
+        if session_rules.repeats_refused(session.refused_pieces, pieces):
+            reasons.append(
+                Reason(
+                    LAYER,
+                    "taint.retry",
+                    "This sends data that was refused earlier in this session, through another "
+                    "channel. The answer was no, so it stays no.",
+                    Action.BLOCK,
+                )
             )
-        )
+        elif session_rules.repeats_refused(session.refused_until_reset, pieces):
+            reasons.append(
+                Reason(
+                    LAYER,
+                    "taint.retry_until_reset",
+                    "This sends data from a call that was blocked earlier in this session, so "
+                    "it stays blocked too, until the user resets the session.",
+                    Action.BLOCK,
+                )
+            )
     fresh = tuple(
         destination
         for destination in unapproved
@@ -491,9 +500,12 @@ def mark_unchecked(session: Session, at: float) -> Session:
     return _taint(session, UNCHECKED, at)
 
 
-def settle(session: Session, call: ToolCall, action: Action) -> Session:
+def settle(
+    session: Session, call: ToolCall, action: Action, *, until_reset: bool = False
+) -> Session:
     """Record the outcome of a call once the decision is made. Every block counts as a
-    refusal, whatever the call."""
+    refusal, whatever the call. `until_reset` says that resetting the session would lift
+    this one, so its data isn't refused for good."""
     if action == Action.BLOCK:
         session = replace(session, refusals=session.refusals + 1)
     pending = session.pending
@@ -502,7 +514,7 @@ def settle(session: Session, call: ToolCall, action: Action) -> Session:
     if action == Action.ALLOW:
         return session_rules.commit(session, pending)
     if action == Action.BLOCK:
-        return session_rules.refuse(session, pending)
+        return session_rules.refuse(session, pending, until_reset=until_reset)
     return session  # ask: wait for the user's answer
 
 
@@ -529,10 +541,14 @@ def record_answer(session: Session, call: ToolCall, *, approved: bool, remember:
 
 
 def reset(session: Session) -> Session:
-    """Forget the taint and the refusals, for when the user says the session is clean
-    again. Fingerprints, confidential reads, refused data and approvals stay: what was
-    private is still private, and what the user refused stays refused."""
-    return replace(session, tainted_by=(), tainted_at=None, refusals=0)
+    """Forget the taint, the refusals and what the classifier flagged, for when the user says
+    the session is clean again. Data that was refused only for those may go now, with the
+    checks any other data gets. Fingerprints, confidential reads, other refused data and
+    approvals stay: what was private is still private, and what the user refused stays
+    refused."""
+    return replace(
+        session, tainted_by=(), tainted_at=None, refusals=0, flagged=(), refused_until_reset=()
+    )
 
 
 def outgoing_prints(

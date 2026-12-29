@@ -1,16 +1,17 @@
 """How advice from the models joins a decision: the one-way merge (promise P6).
 
 The deterministic layers decide first. Advice from the classic ML models (the injection
-classifier and the risk scorecard, coming next stage) and from the Gemma judge (stage 5)
-can only make that decision stricter, never looser. And the judge on its own can raise a
-call to ask, never to block. So fooling a model gains an attacker nothing: the worst a
-fooled model can do is fail to add a prompt.
+classifier and the risk scorecard) and from the Gemma judge can only make that decision
+stricter, never looser. And the judge on its own can raise a call to ask, never to block.
+So fooling a model gains an attacker nothing: the worst a fooled model can do is fail to
+add a prompt, or a block where there would have been one.
 
 When advice that a data-sending or destructive call waits for never arrives, the call
 fails closed and is blocked (promise P7). Reads never wait for advice.
 
-Nothing calls these yet; the models do, once they exist. The promise tests check the
-rules now, so the models can't bend them later.
+The judge's answers join through here. The classifier and the scorecard run inside the
+engine, which adds their reasons to the others and takes the strictest, so they can't loosen
+a decision either. The promise tests check both.
 """
 
 from __future__ import annotations

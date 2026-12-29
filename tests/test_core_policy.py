@@ -241,6 +241,7 @@ def test_a_small_policy_compiles() -> None:
                 "send_private_copy": "block",
                 "send_after_confidential": "block",
                 "write_after_untrusted": "ask",
+                "suspected_injection": "ask",
                 "new_tool": "block",
             },
             "canaries": ["planted-canary-0001"],
@@ -253,6 +254,8 @@ def test_a_small_policy_compiles() -> None:
     assert policy.send_private_copy == Action.BLOCK
     assert policy.send_after_confidential == Action.BLOCK
     assert policy.write_after_untrusted == Action.ASK
+    assert policy.suspected_injection == Action.ASK
+    assert policy_from_dict({}).suspected_injection == Action.BLOCK  # the default
     assert policy.new_tool == Action.BLOCK
     assert policy.taint_minutes == 30
     assert policy.max_refusals == 5
@@ -319,6 +322,7 @@ def test_a_small_policy_compiles() -> None:
             "actions.send_after_confidential: must be ask or block",
         ),
         ({"actions": {"write_after_untrusted": "never"}}, "must be allow, ask or block"),
+        ({"actions": {"suspected_injection": "allow"}}, "must be ask or block"),
         ({"session": {"taint_minutes": -1}}, "session.taint_minutes"),
         ({"session": {"taint_minutes": True}}, "session.taint_minutes"),
         ({"session": {"forever": 1}}, "unknown field 'forever'"),

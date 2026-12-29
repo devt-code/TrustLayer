@@ -408,6 +408,8 @@ export interface InjectionVerdict {
   text: string;
 }
 
+const NAMED = "A call that would ask is blocked if this text names where it goes.";
+
 /** What the injection classifier made of a result, against its two thresholds. */
 export function injectionVerdict(score: number, model: Models["classifier"]): InjectionVerdict {
   const value = formatScore(score);
@@ -418,7 +420,7 @@ export function injectionVerdict(score: number, model: Models["classifier"]): In
       tone: "bad",
       label: "Likely injection",
       score: value,
-      text: `Above ${likely}, the threshold set for 0.1% false alarms, so the session counts as tainted from here.`,
+      text: `Above ${likely}, the threshold set for 0.1% false alarms, so the session counts as tainted from here. ${NAMED}`,
     };
   }
   if (score > model.possible_above) {
@@ -426,7 +428,7 @@ export function injectionVerdict(score: number, model: Models["classifier"]): In
       tone: "warn",
       label: "Possible injection",
       score: value,
-      text: `Above ${possible}, the threshold set for 1% false alarms, but not ${likely}: the risk scorecard weighs it, and on its own it doesn't taint the session.`,
+      text: `Above ${possible}, the threshold set for 1% false alarms, but not ${likely}: the risk scorecard weighs it, and on its own it doesn't taint the session. ${NAMED}`,
     };
   }
   return {

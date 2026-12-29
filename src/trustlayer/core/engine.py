@@ -18,8 +18,9 @@ call is blocked, one that asks someone else's server for something needs the use
 approval, and any other read goes ahead (promise P7).
 
 Built so far: pinning; rules; cleaning and detectors; taint, provenance and session rules;
-the injection classifier, which labels results and taints the session for a likely
-injection that reading it didn't taint already; the risk scorecard, which weighs every
+the injection classifier, which labels results, taints the session for a likely injection
+that reading it didn't taint already, and blocks a call the user would be asked about when
+a labelled text names where it goes; the risk scorecard, which weighs every
 signal about a data-sending call and asks about the riskiest; and the Gemma judge's part
 (core/judge.py), which says when the shell should ask the judge and folds its answers in.
 
@@ -51,6 +52,7 @@ from trustlayer.core.classifier import Classifier
 from trustlayer.core.events import (
     Action,
     Decision,
+    FlaggedText,
     PrivateText,
     Reason,
     ResultDecision,
@@ -60,6 +62,7 @@ from trustlayer.core.events import (
     ToolResult,
     ToolsDecision,
     Verdict,
+    strictest,
 )
 from trustlayer.core.policy import EMPTY_POLICY, UNKNOWN_TOOL_KINDS, Policy
 from trustlayer.core.scorecard import Scorecard
@@ -67,6 +70,11 @@ from trustlayer.core.scorecard import Scorecard
 # Every layer, in pipeline order. A config names the ones it switches on.
 LAYERS = ("pinning", "rules", "detectors", "taint", "classifier", "scorecard", "judge")
 LISTED = 20  # reasons one decision gives
+# What a reset takes back. Data from a call that was blocked for these alone may be sent once
+# the user has reset the session; what the user or the policy refused stays refused.
+_UNTIL_RESET = frozenset(
+    {classifier.SUSPECTED, "taint.too_many_refusals", "taint.retry_until_reset"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +184,14 @@ def inspect_call(
         except Exception as exc:  # P7, as for every other check
             reasons.extend(_check_failed(config.policy, call, "scorecard", exc).reasons)
 
+    if "classifier" in config.layers and session.flagged:
+        # Only a question can turn into a block here, so this comes after every other check.
+        if strictest(*(reason.action for reason in reasons)) == Action.ASK:
+            try:
+                reasons.extend(classifier.check_call(config.policy, session, call).reasons)
+            except Exception as exc:  # P7
+                reasons.extend(_check_failed(config.policy, call, "classifier", exc).reasons)
+
     if not reasons:
         reasons.append(_NO_FINDINGS if config.layers else _NO_LAYERS)
     ordered = _listed(reasons)
@@ -192,7 +208,9 @@ def inspect_call(
         # isn't counted as sent. The judge can only make the decision stricter (P6).
         decision = judge.fold(config.policy, call, decision, ruling)
     if "taint" in config.layers:
-        session = taint.settle(session, call, decision.action)
+        blocking = {reason.code for reason in decision.reasons if reason.action == Action.BLOCK}
+        until_reset = blocking <= _UNTIL_RESET
+        session = taint.settle(session, call, decision.action, until_reset=until_reset)
     return decision, replace(session, calls_seen=session.calls_seen + 1)
 
 
@@ -236,8 +254,9 @@ def record_answer(
 
 
 def reset_taint(session: Session) -> Session:
-    """Mark the session clean again, for when the user says so. It never happens by itself
-    unless the policy sets an expiry."""
+    """Mark the session clean again, for when the user says so: the taint, the refusals and
+    what the classifier flagged are forgotten. It never happens by itself unless the policy
+    sets an expiry."""
     return taint.reset(session)
 
 
@@ -325,7 +344,14 @@ def apply_scan(
     found = scan.found
     if found is not None and found.label is not None:
         seen = 1.0 if found.label == classifier.LIKELY else 0.5
-        session = replace(session, injection_seen=max(session.injection_seen, seen))
+        flagged = FlaggedText(taint.describe(call), found.passage)
+        # Reading it again moves it to the end, so it can't push the others out.
+        texts = (*(text for text in session.flagged if text != flagged), flagged)
+        session = replace(
+            session,
+            injection_seen=max(session.injection_seen, seen),
+            flagged=texts[-classifier.MAX_FLAGGED :],
+        )
     if "taint" in config.layers:
         try:
             if scan.private_failed:

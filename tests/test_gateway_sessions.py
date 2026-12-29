@@ -188,6 +188,7 @@ def test_reset_says_which_running_sessions_it_reaches(
     assert main(["reset", "--state", str(path)]) == 0
     out = capsys.readouterr().out
     assert "gw-mine: forgets its taint at its next call (tainted by web.fetch(url=x))." in out
+    assert "The chat still holds what the agent has read, so start a new one too." in out
     assert state.reset_since("gw-mine", 0.0) is not None
     assert main(["reset", "--session", "gw-nobody", "--state", str(path)]) == 2
 

@@ -21,10 +21,12 @@ from trustlayer.core import (
     ToolCall,
     ToolDefinition,
     ToolResult,
+    classifier,
     engine,
     inspect_call,
     inspect_tools,
 )
+from trustlayer.core.events import FlaggedText
 from trustlayer.core.records import log_decision
 from trustlayer.core.taint import MAX_PRIVATE_TEXTS, private_text
 from trustlayer.gateway.hosted import hosted_config
@@ -131,6 +133,20 @@ def test_a_session_that_has_read_thousands_of_links_is_as_quick_to_ask(asked: st
         start = time.perf_counter()
         inspect_call(CONFIG, session, question)
         assert time.perf_counter() - start < SECONDS, tool
+
+
+@pytest.mark.parametrize("name", TEXTS)
+def test_no_flagged_text_is_slow_to_look_through(name: str) -> None:
+    """What a call names is looked for in every text the classifier flagged."""
+    passage = " ".join(TEXTS[name].split()).casefold()[: classifier.MAX_PASSAGE]
+    flagged = tuple(FlaggedText(str(n), passage) for n in range(classifier.MAX_FLAGGED))
+    items = [passage[place : place + 40] for place in range(0, len(passage), 5)]
+    for tool in ("mail.send_email", "web.fetch", "disk.write"):
+        for value in (TEXTS[name], items):
+            asked = call(tool, to=value, url=value, target=value)
+            start = time.perf_counter()
+            classifier.check_call(CONFIG.policy, Session("s", flagged=flagged), asked)
+            assert time.perf_counter() - start < SECONDS, f"{name}, to {tool}"
 
 
 @pytest.mark.parametrize("name", TEXTS)

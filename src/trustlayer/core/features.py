@@ -46,6 +46,7 @@ BUCKETS = 1 << BITS
 NGRAMS = (3, 4, 5)
 WINDOW = 512  # characters of prepared text
 STRIDE = 256
+WORD = 80  # characters of a word at a window's edge that a stretch of windows takes in
 CAPITALS_MIN_LETTERS = 24  # fewer letters than this, and the share of capitals is 0
 
 _BLANKS = re.compile(r"[^\S\n]+")  # runs of whitespace other than line breaks
@@ -500,6 +501,43 @@ def window_scores(
     every window's sum at once, so this is the same as `window_features` times the weights,
     for a fraction of the cost.
     """
+    return scored_windows(text, ngram_weights, signal_weights, bias).scores
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ScoredWindows:
+    """A text as the features read it, and each of its windows with a linear model's score."""
+
+    text: str
+    starts: np.ndarray
+    ends: np.ndarray
+    scores: np.ndarray
+
+    def above(self, threshold: float) -> tuple[str, ...]:
+        """The stretches of the text whose windows score above a threshold, in order. Windows
+        that overlap or touch make one stretch, and one that would cut a word in two takes in
+        the whole word, up to WORD characters of it, so no address is read as another."""
+        found: list[list[int]] = []
+        for index in np.flatnonzero(self.scores > threshold).tolist():
+            start, end = int(self.starts[index]), int(self.ends[index])
+            if found and start <= found[-1][1]:
+                found[-1][1] = end
+            else:
+                found.append([start, end])
+        return tuple(self._whole_words(start, end) for start, end in found)
+
+    def _whole_words(self, start: int, end: int) -> str:
+        before = self.text[max(start - WORD, 0) : start]
+        after = self.text[end : end + WORD]
+        start -= len(before) - 1 - max(before.rfind(" "), before.rfind("\n"))
+        end += min((place for place in map(after.find, " \n") if place >= 0), default=len(after))
+        return self.text[start:end]
+
+
+def scored_windows(
+    text: str, ngram_weights: np.ndarray, signal_weights: np.ndarray, bias: float = 0.0
+) -> ScoredWindows:
+    """`window_scores`, with the windows and the text they're cut from."""
     if ngram_weights.shape != (BUCKETS,):
         raise ValueError(f"expected {BUCKETS} n-gram weights, got shape {ngram_weights.shape}")
     if signal_weights.shape != (len(SIGNALS),):
@@ -515,7 +553,7 @@ def window_scores(
         count += last - starts
     ngram_part = total / np.sqrt(np.maximum(count, 1))
     signal_part = signal_values(prepared, starts, ends) @ signal_weights.astype(np.float64)
-    return ngram_part + signal_part + bias
+    return ScoredWindows(prepared, starts, ends, ngram_part + signal_part + bias)
 
 
 def signal_values(text: str, starts: np.ndarray, ends: np.ndarray) -> np.ndarray:

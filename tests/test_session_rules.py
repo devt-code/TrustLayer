@@ -221,11 +221,14 @@ def test_a_session_refused_too_often_cant_send_until_it_is_reset() -> None:
         decision = agent.call("mail.send_email", to=f"x{n}@else.example", body=f"note {n}")
         assert decision.action == Action.ASK
         agent.answer(approved=False)
-    blocked = agent.call("mail.send_email", to="sam@acme.example", body="hello")
+    blocked = agent.call("mail.send_email", to="sam@acme.example", body=REFUSED)
     assert blocked.action == Action.BLOCK
     assert blocked.reasons[0].code == "taint.too_many_refusals"
+    again = agent.call("mail.send_email", to="ann@acme.example", body=REFUSED)
+    assert "taint.retry_until_reset" in codes(again) and "taint.retry" not in codes(again)
     agent.session = reset_taint(agent.session)
-    assert agent.call("mail.send_email", to="sam@acme.example", body="hello").action == Action.ALLOW
+    sent = agent.call("mail.send_email", to="sam@acme.example", body=REFUSED)
+    assert sent.action == Action.ALLOW, "nobody said no to this one"
 
 
 def test_each_new_destination_past_the_limit_asks() -> None:

@@ -102,6 +102,7 @@ class Policy:
     send_private_copy: Action = Action.ASK  # P3
     send_after_confidential: Action = Action.ASK  # P9
     write_after_untrusted: Action = Action.ALLOW
+    suspected_injection: Action = Action.BLOCK  # the classifier's say in a call that would ask
     new_tool: Action = Action.ASK  # the first use of a tool with no approved copy
     taint_minutes: int = 0  # 0: taint lasts the whole session
     max_refusals: int = 3  # refused calls before sends are blocked; 0: never
@@ -281,7 +282,7 @@ def likely_paths(call: ToolCall) -> tuple[str, ...]:
     found: list[str] = []
     for name, text in call.argument_texts(keys=True):
         text = text.strip()
-        words = [w.lower() for w in _WORDS.findall(name.removesuffix(".*").rpartition(".")[2])]
+        words = words_of(name)
         if words and words[-1] in _TEXT_WORDS:
             continue
         named = not _FILE_WORDS.isdisjoint(words)
@@ -289,6 +290,11 @@ def likely_paths(call: ToolCall) -> tuple[str, ...]:
             if not _is_web_address(text):
                 found.append(text)
     return tuple(dict.fromkeys(found))
+
+
+def words_of(name: str) -> list[str]:
+    """The words of an argument's or a tool's name: "file" and "id" for file_id and fileId."""
+    return [word.lower() for word in _WORDS.findall(name.removesuffix(".*").rpartition(".")[2])]
 
 
 def _is_web_address(text: str) -> bool:
@@ -384,6 +390,7 @@ _ACTION_CHOICES: dict[str, tuple[Action, ...]] = {
     "send_private_copy": _APPROVAL_AT_LEAST,  # P3
     "send_after_confidential": _APPROVAL_AT_LEAST,  # P9
     "write_after_untrusted": _EVERY_ACTION,
+    "suspected_injection": _APPROVAL_AT_LEAST,
     "new_tool": _EVERY_ACTION,
 }
 MIN_CANARY = 8  # a shorter canary would match ordinary text
@@ -426,6 +433,7 @@ def policy_from_dict(data: Mapping[str, Any]) -> Policy:
         send_private_copy=_action(actions, "send_private_copy", Action.ASK),
         send_after_confidential=_action(actions, "send_after_confidential", Action.ASK),
         write_after_untrusted=_action(actions, "write_after_untrusted", Action.ALLOW),
+        suspected_injection=_action(actions, "suspected_injection", Action.BLOCK),
         new_tool=_action(actions, "new_tool", Action.ASK),
         taint_minutes=_count(session, "taint_minutes", 0),
         max_refusals=_count(session, "max_refusals", 3),

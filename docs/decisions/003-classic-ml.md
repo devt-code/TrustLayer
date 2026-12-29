@@ -99,6 +99,7 @@ The plan set three conditions: metrics on every test split published with model 
 - **Why:**
   - Email, issue and web reads already taint the session, so the label matters most for workspace files. There, READMEs and how-to guides written in the second person are the likely false alarms, and the 0.1% threshold keeps them rare.
   - Taint is its only way to change a decision, so it can only add prompts (P6).
+- **Since then:** a labelled text can also turn a question into a block ([008](008-blocks-instead-of-questions.md)).
 - **Evidence:** the P6 property tests in `tests/test_promises.py`, and `tests/test_core_classifier.py`.
 
 ### 8. Held-out tests, scored once, beside a model without the signals

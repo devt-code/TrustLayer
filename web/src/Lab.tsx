@@ -11,6 +11,7 @@ import {
   judgeLine,
   judgeSwitch,
   matchingRow,
+  nothingAsked,
   scenarioGroups,
   toggled,
   userName,
@@ -276,6 +277,7 @@ export function useLiveRun() {
 export function LiveStrip(props: { result: LabResult; description?: string; children?: ReactNode }) {
   const { result, description, children } = props;
   const { config, run } = result;
+  const unasked = nothingAsked(result);
   return (
     <div className="live-strip" aria-label="What this run used">
       <p className="live-strip-head">
@@ -293,6 +295,7 @@ export function LiveStrip(props: { result: LabResult; description?: string; chil
         )}
       </div>
       <p className="configs-note">{description ?? config.description}</p>
+      {unasked && <p className="configs-note">{unasked}</p>}
       {config.judge && <p className="configs-note judge-line">{judgeLine(config.judge)}</p>}
       {children}
     </div>

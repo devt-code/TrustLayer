@@ -130,7 +130,8 @@ CLASSIC: tuple[Choice, ...] = (
     Choice(
         "classifier",
         "Injection classifier",
-        "Labels each result; one that likely holds orders for the agent taints the session.",
+        "Labels each result; one that likely holds orders for the agent taints the session. A "
+        "call that would ask is blocked when a labelled text names where it goes.",
     ),
     Choice(
         "scorecard",

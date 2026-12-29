@@ -104,7 +104,8 @@ LAYER_LABELS = {
 CLASSIC_ML_NOTE = (
     "Two small logistic models, trained with scikit-learn and run with NumPy inside the "
     "gateway. Both can only make a decision stricter (P6). The injection classifier labels "
-    "what tools send back, and the risk scorecard weighs every data-sending call."
+    "what tools send back, and a call the user would be asked about is blocked instead when a "
+    "labelled text names where it goes. The risk scorecard weighs every data-sending call."
 )
 
 GEMMA_NOTE = (

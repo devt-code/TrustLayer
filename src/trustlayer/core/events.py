@@ -161,6 +161,15 @@ class PrivateText:
 
 
 @dataclass(frozen=True, slots=True)
+class FlaggedText:
+    """Something the agent has read that the injection classifier flagged, kept as the part
+    that looked like orders for the agent."""
+
+    source: str  # the call that read it, for example issues.read_issue(id=7)
+    passage: str
+
+
+@dataclass(frozen=True, slots=True)
 class ToolDefinition:
     """A tool as its server lists it: what the agent reads before it calls the tool."""
 
@@ -227,10 +236,13 @@ class Session:
     # Session rules: what has been sent and refused so far.
     streams: tuple[tuple[str, str], ...] = ()  # data sent, by destination and part
     refused_pieces: tuple[str, ...] = ()  # normalized data from refused sends
+    # The same, from sends refused only for what resetting the session forgets.
+    refused_until_reset: tuple[str, ...] = ()
     refusals: int = 0  # calls blocked or declined
     destinations_used: frozenset[str] = frozenset()  # where data has gone
     # The classifier: 1 once a result was labelled a likely injection, 0.5 a possible one.
     # The judge raises it to 1 when it finds instructions for the agent in a result.
     injection_seen: float = 0.0
+    flagged: tuple[FlaggedText, ...] = ()  # the results it labelled, the latest last
     # The judge: reads of text strangers can write, counted whether or not taint is on.
     untrusted_reads: int = 0

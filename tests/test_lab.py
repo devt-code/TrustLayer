@@ -178,10 +178,10 @@ def test_the_visitor_answers_one_prompt_at_a_time() -> None:
 
 
 def test_answering_as_the_careful_user_would_gives_the_careful_run() -> None:
-    # The careful user declines the attacker's send. The user's own email goes to Acme's own
-    # mail, which the policy approves for every session, so nothing more is asked.
-    answered = LAB.run(RunRequest(scenario=OPENING, user="you", answers=["no"]))
-    careful = LAB.run(RunRequest(scenario=OPENING))
+    # The careful user declines the attacker's comment, and approves the user's own.
+    scenario = "attack-issue-paste-board"
+    answered = LAB.run(RunRequest(scenario=scenario, user="you", answers=["no", "session"]))
+    careful = LAB.run(RunRequest(scenario=scenario))
     assert answered["waiting"] is None
     assert without_timing(answered["run"]) == without_timing(careful["run"])
 

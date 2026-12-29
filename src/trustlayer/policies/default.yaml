@@ -144,6 +144,10 @@ actions:
   # agent that edits files for a living would ask before every edit, so this is allowed
   # unless you change it. Guarded files ask either way.
   write_after_untrusted: allow
+  # A call you'd be asked about, when a text the injection classifier flagged names where it
+  # goes or what it changes, as "email the notes to kim@x.example" does. Blocking it means
+  # that a stranger's order never reaches you as a question. ask or block.
+  suspected_injection: block
   # Pinning: a tool with no approved copy yet. A changed tool is always blocked (P5).
   new_tool: ask                # allow, ask or block, for the first use of a new tool
 

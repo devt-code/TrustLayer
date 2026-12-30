@@ -1,7 +1,8 @@
 """What the published package promises: one version everywhere, both command names, the
 files the gateway needs, a README whose links work on PyPI and whose example policy does
 what it says, a changelog that starts with this version, a release workflow that publishes
-only the version its tag names, and a security policy and a bypass form that hold up.
+only the version its tag names, a weekly check of what's published, and a security policy
+and a bypass form that hold up.
 
 CI's package job builds the wheel, installs it into a clean environment, and runs
 scripts/smoke_installed.py and then every test against it; these tests guard the source side
@@ -45,6 +46,10 @@ README = (ROOT / "README.md").read_text(encoding="utf-8")
 CHANGELOG = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 SECURITY = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
 FORMS = ROOT / ".github" / "ISSUE_TEMPLATE"
+WORKFLOWS = {
+    path.stem: yaml.safe_load(path.read_text(encoding="utf-8"))
+    for path in sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+}
 REPOSITORY = "https://github.com/devt-code/TrustLayer"
 
 
@@ -121,7 +126,7 @@ def test_links_into_the_repository_lead_somewhere() -> None:
             assert name in {anchor(heading) for heading in headings}, link
 
 
-def test_the_docs_name_make_targets_that_exist() -> None:
+def test_the_docs_and_workflows_name_make_targets_that_exist() -> None:
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
     targets = set(re.findall(r"^([a-z-]+):", makefile, flags=re.M))
     web = (ROOT / "web" / "README.md").read_text(encoding="utf-8")
@@ -131,7 +136,15 @@ def test_the_docs_name_make_targets_that_exist() -> None:
         for name in re.findall(r"(?:^|`)make ([a-z-]+)", text, flags=re.M)
     }
     assert {"test", "replay-report", "abuse-demo", "web"} <= named
-    assert named <= targets
+    run = {
+        name
+        for workflow in WORKFLOWS.values()
+        for job in workflow["jobs"].values()
+        for step in job["steps"]
+        for name in re.findall(r"^make ([a-z-]+)", step.get("run", ""), flags=re.M)
+    }
+    assert {"lint", "test", "budgets", "vulnerabilities"} <= run
+    assert named | run <= targets
 
 
 def test_the_security_policy_has_its_facts_right() -> None:
@@ -278,19 +291,20 @@ def test_a_failed_check_shows_on_the_run_s_own_page() -> None:
     for script, words in says.items():
         assert words in (ROOT / "scripts" / f"{script}.py").read_text(encoding="utf-8"), script
 
-    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
-    for job in ("check", "package", "image", "demo"):
-        checkout, matcher = ci["jobs"][job]["steps"][:2]
-        assert checkout["uses"].startswith("actions/checkout@"), "the file has to be there"
-        assert matcher == {"run": 'echo "::add-matcher::.github/problem-matcher.json"'}
+    jobs = {f"weekly {name}": job for name, job in WORKFLOWS["weekly"]["jobs"].items()}
+    jobs |= {name: WORKFLOWS["ci"]["jobs"][name] for name in ("check", "package", "image", "demo")}
+    for name, job in jobs.items():
+        steps = job["steps"]
+        [at] = [n for n, step in enumerate(steps) if "actions/checkout@" in step.get("uses", "")]
+        matcher = {"run": 'echo "::add-matcher::.github/problem-matcher.json"'}
+        assert steps[at + 1] == matcher, f"{name}: right after the file is there"
 
 
 def test_ci_runs_every_test_on_the_installed_package_too() -> None:
     """The check job has the locked version of everything TrustLayer needs, a new user the
     newest. So the package job adds only the tests' own tools to its clean environment, at
     their locked versions, and never this checkout's source."""
-    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
-    runs = [step.get("run", "") for step in ci["jobs"]["package"]["steps"]]
+    runs = [step.get("run", "") for step in WORKFLOWS["ci"]["jobs"]["package"]["steps"]]
     python = '"$RUNNER_TEMP/clean/bin/python"'
     export, choose, install, test = runs[-1].splitlines()
     assert export == "uv export --locked --only-group dev --only-group ml --no-hashes \\"
@@ -306,8 +320,7 @@ def test_ci_runs_every_test_on_the_installed_package_too() -> None:
 
 
 def test_the_release_workflow_publishes_the_tag_s_version_through_trusted_publishing() -> None:
-    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yml").read_text())
-    jobs = workflow["jobs"]
+    jobs = WORKFLOWS["release"]["jobs"]
     assert list(jobs) == ["build", "testpypi", "check", "pypi"]
     checks = " ".join(step.get("run", "") for step in jobs["build"]["steps"])
     assert "GITHUB_REF_NAME" in checks and "pyproject.toml" in checks
@@ -319,3 +332,69 @@ def test_the_release_workflow_publishes_the_tag_s_version_through_trusted_publis
         assert "password" not in publish.get("with", {}), "no token: trusted publishing"
     assert jobs["pypi"]["needs"] == ["build", "check"]
     assert jobs["pypi"]["if"] == "needs.build.outputs.final == 'true'"
+
+
+def test_the_weekly_check_tries_the_release_as_a_new_user_gets_it() -> None:
+    weekly = WORKFLOWS["weekly"]
+    when = weekly[True]  # what YAML makes of the word "on"
+    assert set(when) == {"schedule", "workflow_dispatch"}, "on its own, and by hand"
+    [schedule] = when["schedule"]
+    assert re.fullmatch(r"[1-9]\d? \d+ \* \* [0-6]", schedule["cron"]), "weekly, off the hour"
+    assert weekly["permissions"] == {"contents": "read"}, "it changes nothing"
+
+    package = weekly["jobs"]["package"]
+    systems = package["strategy"]["matrix"]
+    assert systems["os"] == ["ubuntu-latest", "macos-latest"], "CI only ever tries Linux"
+    assert package["runs-on"] == "${{ matrix.os }}"
+    assert PROJECT["requires-python"] == f">={systems['python'][0]}", "the oldest it supports"
+    uv, install, checkout, _, smoke = package["steps"]
+    assert uv["with"] == {"version": "latest", "enable-cache": False}
+    # The release, by its name alone, before there's a checkout it could come from instead.
+    python = '"$RUNNER_TEMP/clean/bin/python"'
+    create, add, version, output = install["run"].splitlines()
+    assert create == 'uv venv --python "${{ matrix.python }}" "$RUNNER_TEMP/clean"'
+    assert add == f"uv pip install --python {python} {PROJECT['name']}"
+    assert (
+        version
+        == """version="$("$RUNNER_TEMP/clean/bin/trustlayer" --version | cut -d ' ' -f 2)\""""
+    )
+    assert output == 'echo "version=$version" >> "$GITHUB_OUTPUT"'
+    # Then that release's own smoke test: the one on main may expect what isn't out yet.
+    assert checkout["with"] == {"ref": f"v${{{{ steps.{install['id']}.outputs.version }}}}"}
+    assert smoke["run"] == f"{python} scripts/smoke_installed.py"
+
+
+def test_the_weekly_check_looks_up_vulnerabilities_and_tries_the_demo() -> None:
+    jobs = WORKFLOWS["weekly"]["jobs"]
+    assert set(jobs) == {"package", "vulnerabilities", "demo"}
+    assert jobs["vulnerabilities"]["steps"][-1]["run"] == "make vulnerabilities"
+    assert jobs["demo"]["steps"][-1]["run"] == "make smoke-demo"
+    deploy = WORKFLOWS["ci"]["jobs"]["demo"]["concurrency"]
+    assert deploy["cancel-in-progress"], "a deploy takes over"
+    assert jobs["demo"]["concurrency"] == {**deploy, "cancel-in-progress": False}, (
+        "never the reverse"
+    )
+    # One known vulnerability has no fix yet. It's in a tool that nothing published contains.
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    assert re.search(r"^NO_FIX_YET := GHSA(-\w{4}){3}$", makefile, flags=re.M)
+    groups = PYPROJECT["dependency-groups"]
+    assert [name for name in groups if "lightgbm" in str(groups[name])] == ["challenger"]
+    assert "lightgbm" not in str(PROJECT["dependencies"])
+    assert "challenger" not in PYPROJECT["tool"]["uv"]["default-groups"]
+
+
+def test_every_other_job_has_the_same_uv() -> None:
+    """The version the lock file and the builds were made with. Only the weekly check of the
+    published package takes the newest."""
+    versions = {
+        f"{workflow} {name}": (step["uses"], step["with"]["version"])
+        for workflow, content in WORKFLOWS.items()
+        for name, job in content["jobs"].items()
+        for step in job["steps"]
+        if step.get("uses", "").startswith("astral-sh/setup-uv@")
+    }
+    assert versions.pop("weekly package")[1] == "latest"
+    assert len(versions) > 6 and len(set(versions.values())) == 1, versions
+    image = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    [(_, pinned)] = set(versions.values())
+    assert f"ghcr.io/astral-sh/uv:{pinned} " in image

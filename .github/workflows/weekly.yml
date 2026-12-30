@@ -1,0 +1,95 @@
+name: Weekly check
+
+# CI tests every commit. But things also break in a week without one, so once a week:
+# - the newest release is installed from PyPI as a new user gets it that day, with the newest
+#   version of everything it needs, and tried;
+# - every locked package is looked up in the public lists of known vulnerabilities;
+# - the live demo is smoke-tested.
+#
+# GitHub stops a schedule after 60 days without activity here. Its Actions page starts it again.
+
+on:
+  schedule:
+    - cron: "23 13 * * 1"  # Mondays at 13:23 UTC. On the hour, GitHub is busiest and may skip it
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Try the published package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.12", "3.15"]  # the oldest and the newest it should run on
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      # The newest uv too. The one CI is pinned to only knows test builds of Python 3.15.
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "latest"
+          enable-cache: false  # everything from PyPI, as on a new computer
+
+      # There's no checkout yet, so this can only be the release.
+      - name: Install the newest release from PyPI into a clean environment
+        id: release
+        run: |
+          uv venv --python "${{ matrix.python }}" "$RUNNER_TEMP/clean"
+          uv pip install --python "$RUNNER_TEMP/clean/bin/python" mcp-trustlayer
+          version="$("$RUNNER_TEMP/clean/bin/trustlayer" --version | cut -d ' ' -f 2)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # The release's own smoke test. The one on main may expect what isn't released yet.
+      - uses: actions/checkout@v7
+        with:
+          ref: v${{ steps.release.outputs.version }}
+
+      - run: echo "::add-matcher::.github/problem-matcher.json"
+
+      - name: Smoke-test it
+        run: '"$RUNNER_TEMP/clean/bin/python" scripts/smoke_installed.py'
+
+  vulnerabilities:
+    name: Look up known vulnerabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - run: echo "::add-matcher::.github/problem-matcher.json"
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "0.11.7"
+          enable-cache: true
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Look up every locked package
+        run: make vulnerabilities
+
+  demo:
+    name: Smoke-test the live demo
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # CI's own deploy takes over, and then tests the new version itself.
+    concurrency:
+      group: demo
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+
+      - run: echo "::add-matcher::.github/problem-matcher.json"
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: "0.11.7"
+          enable-cache: true
+
+      - name: Smoke-test it
+        run: make smoke-demo

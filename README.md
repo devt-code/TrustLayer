@@ -108,6 +108,8 @@ make demo      # run the demo service locally, on http://127.0.0.1:8000
 
 make abuse-demo     # attack a demo service of its own on this machine, to see that its limits hold
 make replay-report  # run the attack from a bypass report again: REPORT=file, or paste it in
+
+make vulnerabilities  # look up every locked package in the public lists of known vulnerabilities
 ```
 
 On macOS, if the project folder is inside an iCloud-synced Documents folder, run `make install` instead of `uv sync`. iCloud marks dot-folders such as `.venv` as hidden, and Python 3.12 ignores hidden `.pth` files, which breaks the editable install. In that case the Makefile keeps the environment in `~/.venvs/trustlayer`.

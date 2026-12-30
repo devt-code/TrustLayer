@@ -73,3 +73,5 @@ The demo is there to be attacked, and everything in it is made up. Within these 
 ## Checking what you installed
 
 A [GitHub workflow](https://github.com/devt-code/TrustLayer/blob/main/.github/workflows/release.yml) in this repository builds and publishes every release, with no stored password or token. [PyPI](https://pypi.org/project/mcp-trustlayer/#files) shows which workflow and commit each file came from. The build gives the same bytes every time, so you can also check out the release's tag, run `uv build`, and compare the SHA-256 of both files with PyPI's. For 0.2.0, that takes hatchling 1.33.0. Later versions name it themselves.
+
+Every Monday, [another workflow](https://github.com/devt-code/TrustLayer/blob/main/.github/workflows/weekly.yml) installs the newest release from PyPI on Linux and on a Mac, and tries it. It also looks up every package this project is built and tested with in the public lists of known vulnerabilities, and tests the live demo.

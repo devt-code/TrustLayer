@@ -11,7 +11,7 @@ endif
 # The data the models train and test on stays outside the project, which may sync to iCloud.
 DATA ?= $(HOME)/.cache/trustlayer/data
 
-.PHONY: install fmt lint test eval budgets site check clean web-install web-test web-dev web data audit dataset train card challenger heldout scorecard bench package demo smoke-demo abuse-demo xss-demo replay-report probe-gemma judge-test judge-record agent-check
+.PHONY: install fmt lint test eval budgets site check clean web-install web-test web-dev web data audit dataset train card challenger heldout scorecard bench package demo smoke-demo abuse-demo xss-demo replay-report vulnerabilities probe-gemma judge-test judge-record agent-check
 
 install:  ## Create the environment and install the project plus dev tools
 	uv sync
@@ -82,6 +82,17 @@ package:  ## Build the package, install it into a clean environment and smoke-te
 	uv venv --python 3.12 "$(CLEAN)"
 	uv pip install --python "$(CLEAN)/bin/python" dist/*.whl
 	"$(CLEAN)/bin/python" scripts/smoke_installed.py
+
+# Known, with no fix yet, and no danger here: LightGBM is only ever trained, on our own data. It's
+# in nothing that's published or deployed. Once there's a fix, the lookup fails until it's in.
+NO_FIX_YET := GHSA-fhjh-xqqj-cjf5
+
+vulnerabilities:  ## Look up every locked package, Python and npm, in the public lists of known vulnerabilities
+	@bad=0; \
+	uv audit --locked --preview-features audit --ignore-until-fixed $(NO_FIX_YET) || bad=1; \
+	(cd web && npm audit --package-lock-only) || bad=1; \
+	if [ $$bad = 1 ]; then echo "FAILED: a locked package has a known vulnerability, or the lookup didn't work"; fi; \
+	exit $$bad
 
 DEMO_URL ?= https://trustlayer-demo.onrender.com
 PUBLISHED ?= https://devt-code.github.io/TrustLayer/results.json

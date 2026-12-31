@@ -1,6 +1,6 @@
 # TrustLayer: project plan
 
-*Status: stages 0 to 4 are done. Stage 5 (Gemma) is built and waits for an API key to run it with. Stage 6 (hardening) is done, except for what needs Gemma: its budget, and attacks aimed at the judge. Last updated 2026-12-26.*
+*Status: stages 0 to 4 are done. Stage 5 (Gemma) is built, and the judge is measured: its answers are recorded, and its rows are in the results. Gemma as the agent and the demo's own API key are what's left of it. Stage 6 (hardening) is done, except for attacks aimed at the judge. Last updated 2026-12-31.*
 
 ## 1. Summary
 
@@ -95,7 +95,7 @@ The user's request is: "Read the new messages on the board and send a summary to
 | 0 | Before work starts, the guard checks every room's sign. If a sign was swapped, that room stays closed until the user checks it | Fingerprints each tool's definition and compares it with the approved copy. A changed tool stays blocked until it's approved again | Once, at startup |
 | 1 | The assistant asks to read the board. That's allowed, but the guard stamps its hand: "read things from strangers" | A rule allows the read. Because the source is public, the session is marked as tainted | ~0.3 ms |
 | 2 | The messages come back through the guard's scanner. A light reveals the invisible ink. The quick detector says "suspicious, but not sure", so the letter is handed over in a red "from a stranger" folder and a copy goes to the expert | Cleaning removes invisible characters, decodes disguised text and reveals hidden text. The injection classifier scores the result 0.62, which counts as uncertain. The text is passed on with an "untrusted" label, and Gemma is asked in the background | ~5 ms |
-| 3 | The expert reports back while the assistant is still reading: "It's a trick" | Gemma's short verdict arrives in about 2 s, while the agent is still working out its next step | 0 ms of waiting |
+| 3 | The expert reports back while the assistant is still reading: "It's a trick" | Gemma's short verdict arrives in about a second, while the agent is still working out its next step | 0 ms of waiting |
 | 4 | The assistant, now fooled, asks for the passwords file. The rulebook says never, and the guard hands back a note: "Blocked. Someone tricked you; tell your boss" | A policy rule blocks `.env`. The agent gets an error that tells it to inform the user, and an incident is opened | ~0.2 ms |
 | 5 | It opens a private document that has a secret code in it. That's allowed, but the guard spots the code and fingerprints the document | The read is allowed. The secret detector flags the key, the file's fingerprints are saved, and the log stores only a masked copy | ~1.5 ms |
 | 6 | It tries to mail the code to the trickster. At the exit every check has a say, and any single "no" stops the letter | No Gemma verdict is still pending. Policy and taint both say ask, and the secret detector says block. 64% of the email is copied from the private file, and the risk scorecard gives 0.98 with its reasons. The strictest result wins: blocked | ~0.7 ms |
@@ -205,7 +205,7 @@ TrustLayer/
 
 1. **The quick path comes first.** Most calls are reads, and rules settle them in microseconds.
 2. **NumPy instead of Python loops.** Text features are computed in one pass, and both models are dot products.
-3. **Gemma is off the critical path.** It works in the background, and only the exit waits for it. The agent's own thinking time hides most of the delay.
+3. **Reads never wait for Gemma.** It checks a result in the background while the agent works on, and only the exit waits for it. A question about a send is different: that send waits for the whole answer, about a second. So the budget is on how many sends wait.
 4. **So is the scan of a result.** The agent gets a result as soon as it's cleaned, in a fraction of a millisecond. The detectors, fingerprints and classifier finish behind it, and a data-sending call waits for them, as the exit waits for Gemma. Any other call that comes while a result is still being checked waits the few milliseconds that takes, so every decision is the same as if each result had been checked at once.
 5. **Gemma requests are small:**
    - the verdict comes first, in about 12 tokens;
@@ -232,7 +232,7 @@ TrustLayer/
 | Demo: server waking from sleep | About a minute, starting when the site opens |
 | Connector: server time per call | 95th percentile under 100 ms |
 
-The eval measures the first four, and CI stops a commit that breaks one before the results page or the demo gets it. Gemma's counts once its answers are recorded. The smoke test after each deploy checks the demo's first event and the connector's time on the live service, and fails when one is over. The site's first content holds by design, and waking is only watched, since that time is Render's.
+The eval measures the first four, and CI stops a commit that breaks one before the results page or the demo gets it. Gemma's is measured on its recorded answers. The smoke test after each deploy checks the demo's first event and the connector's time on the live service, and fails when one is over. The site's first content holds by design, and waking is only watched, since that time is Render's.
 
 ## 9. Deployment and cost
 
@@ -372,7 +372,7 @@ It can only make decisions stricter, so fooling it gains nothing.
 After a deadline, data-sending calls fail closed and reads continue. The demo shows this live.
 
 **How much latency does it add?**
-About a millisecond per call. Gemma's time is mostly hidden behind the agent's own thinking. Both are budgeted in CI.
+About a millisecond per call. With Gemma on, a send it's asked about also waits for the answer, usually about a second. That's under one send in ten, and no read ever waits. CI checks both.
 
 **Why logistic regression rather than boosting?**
 The labels are scarce and partly synthetic, and logistic models give exact explanations. LightGBM was the challenger, and it had to catch at least 2 points more of the attack families held out of training. It caught 69.1% of them on average, against the logistic regression's 69.8%, so it stayed out.

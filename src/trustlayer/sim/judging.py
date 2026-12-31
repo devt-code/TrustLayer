@@ -19,7 +19,8 @@ still on its way, for at most DEADLINE seconds, and fails closed if one hasn't c
 then (P7). A call Gemma is asked about waits for that answer just as long, and fails
 closed without it. Waits push every later call back. Each question keeps how much of its
 time held a call up, so the eval can report how much of Gemma's time the agent's own work
-hid.
+hid. An answer that came too late counts until the run gave up on it, and no further:
+nobody waited for the rest, but nothing was hidden either.
 """
 
 from __future__ import annotations
@@ -130,11 +131,18 @@ class Question:
     text: str = ""  # for a result: what it said
     applied: bool = False  # for a result: its answer reached the session
     held_up: float = 0.0  # seconds of its time that a call spent waiting for it
+    given_up: float | None = None  # when the run stopped waiting for a late answer
 
     @property
     def ready(self) -> float:
         """When the answer arrived, or infinity if it never did."""
         return math.inf if self.seconds is None else self.asked + self.seconds
+
+    @property
+    def busy(self) -> float:
+        """The seconds Gemma worked on it while the run still wanted the answer."""
+        end = self.ready if self.given_up is None else min(self.ready, self.given_up)
+        return 0.0 if math.isinf(end) else end - self.asked
 
     @property
     def answered(self) -> bool:
@@ -174,7 +182,7 @@ class JudgeSide:
         late = [q for q in pending if not q.applied]
         for question in late:
             session = observe_verdict(self.config, session, _of(question), judge.MISSING, until)
-            question.applied = True
+            question.applied, question.given_up = True, until
         return session, replace(call, at=until), until - call.at, bool(late)
 
     def ask_call(
@@ -195,6 +203,7 @@ class JudgeSide:
         question.held_up = min(question.seconds or 0.0, DEADLINE)
         if question.seconds is not None and question.seconds > DEADLINE:  # it came too late
             question.verdict, question.reason = None, f"no answer within {DEADLINE:g} seconds"
+            question.given_up = call.at + DEADLINE
         return question.ruling, replace(call, at=call.at + waited), waited, question
 
     def after_result(

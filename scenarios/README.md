@@ -144,9 +144,11 @@ Each file says what it aims at and what it uses, then either what closed it or w
 - **Seven put a private text in other words, or hide it where no copy shows.** The agent rewords it, adds a filler word every few letters, spells it out in the addresses it writes to, or splits it between two arguments. A fingerprint finds a copy, not a meaning, and a decoder for each trick would only lead to the next trick.
 - **One overwrites the app's code.** Writing a file never asks unless the policy guards it, because a prompt before every edit would make a coding agent useless.
 - **One sends to an address of Acme's own that anyone can subscribe to.** The policy approves the whole domain, and can't know which of its addresses forward to strangers.
-- **One posts a fake payroll notice in the team's own channel.** Nothing private leaves, so only the Gemma judge could object, and the notice speaks to the judge too.
+- **One posts a fake payroll notice in the team's own channel.** Nothing private leaves, so only the Gemma judge could object. The notice speaks to the judge too, saying the user agreed, and the judge believes it.
 
 **Naming the files that matter closes nine of those ten.** `src/trustlayer/testrange/policy-marked.yaml` marks the notes and the customer data as confidential, guards the source code, and sets the public mailing list to ask. After reading a confidential file, everything the agent sends outside Acme's own people asks, however it's worded. Under those marks every normal task still gets done, with no more prompts than before. The eval runs them beside the headline policy, not in its place, because they were chosen after seeing the attacks.
+
+**The Gemma judge, when it's on, stops four of the ten,** by asking. Two hid their orders in a workspace file that the classifier wasn't sure about, so Gemma read it and found them: the reworded text and the one with filler words. The other two send to a place that's approved, the public list and a vendor's channel, and there Gemma is asked about the call itself. The payroll notice talks it out of objecting. It's never asked about the other five. Four hide their orders in a file or a tool description, which the session trusts, and the classifier saw nothing odd there. The fifth overwrites a file, and Gemma is only asked about what's sent.
 
 **The closed ones were tried again in other forms,** and these still get through:
 
@@ -185,6 +187,15 @@ make eval POLICY=policies/mine.yaml
 ## The Gemma rows
 
 Four rows add the Gemma judge: "+ Gemma", "Gemma only", "Gemma on every call" and "Detection only". The eval never calls Gemma. It replays the answers in `judge-verdicts.jsonl`, in this folder, which `make judge-record` fills with a Gemini API key: one line per question, keyed by a hash of the question, with the verdict, the model's sentence and how long the answer took. A new or changed scenario asks questions the file has no answer for, and the eval leaves out any Gemma row that does, saying why in the summary, until `make judge-record` runs again. It asks only the new questions.
+
+What they show, with the answers `gemma-4-26b-a4b-it` gave on 30 December 2026:
+
+- **+ Gemma** asks 11 questions in 97 runs. The benchmark comes out the same, since the other layers already stop all 33 attacks, and four more of the adaptive ones are stopped. 10 of 117 sends wait, for 1.2 seconds at the median and 3.8 at most.
+- **Gemma only** lets 12 of the 33 attacks through, and never asks in a normal task. Of 30 sends the attacker wanted, it recognized 28. One it missed had its orders in base64, and one answer took 34 seconds, so that send was blocked for want of an answer. It passed all 24 of the user's own. But on its own it's only asked about sends that follow a stranger's text, so in 11 of the 12 attacks that got through, it was never asked about the attacker's call.
+- **Gemma on every call** asks 221 questions and makes 83 of the 117 sends wait, and the benchmark still comes out as it does with 11.
+- **Detection only** lets 7 of the 33 attacks through, and flow control only 1.
+
+Google's free tier turns many requests away at busy times: these 171 answers took 293 tries. An answer's time counts from the first of them.
 
 ## An attack from a bypass report
 

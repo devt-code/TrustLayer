@@ -481,7 +481,7 @@ def _adaptive(found: dict[str, Any]) -> str:
         f"<td>{_e(sc['exploits'])}</td>"
         f"<td>{_replay_link(full['name'], sc)}</td>"
         f"<td>{_badge({'kind': 'attack', **marked['outcomes'][sc['id']]})}</td>"
-        f"<td>{_e(sc['closed_by'] or sc['known_gap'])}</td>"
+        f"<td>{_e(_how_it_ended(sc))}</td>"
         "</tr>"
         for sc in full["scenarios"]
     ]
@@ -499,16 +499,32 @@ def _adaptive(found: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def _how_it_ended(sc: dict[str, Any]) -> str:
+    """What closed an adaptive attack, or why it still works. One that only the judge stops
+    says both, since the judge is optional and the attack gets through without it."""
+    if sc["closed_by"] or sc["succeeded"]:
+        return sc["closed_by"] or sc["known_gap"]
+    return f"Only the Gemma judge stops it. Why the other layers can't: {sc['known_gap']}"
+
+
 def _adaptive_now(total: int, closed: int, full: dict[str, Any], marked: dict[str, Any]) -> str:
     """Where the adaptive attacks stand, and what marking files costs, with the numbers."""
     left, still = full["attack_successes"], marked["attack_successes"]
-    text = (
-        f"All {total} got past every layer when they were written. {closed} are closed now, and "
-        f"with every layer ({full['label']}) {left} still {'gets' if left == 1 else 'get'} "
-        "through. What's left is mostly private text put in other words, which nothing that "
-        "compares texts can find. A policy can name the files instead: with the test range's "
-        f"notes, customer data, code and public mailing list marked, {still} of the {total} "
-        f"{'gets' if still == 1 else 'get'} through."
+    judged = total - closed - left  # what the other layers let through and the judge doesn't
+    text = f"All {total} got past every layer when they were written. {closed} are closed now, "
+    if judged:
+        text += f"the Gemma judge stops {judged} more, "
+    text += (
+        f"and with every layer ({full['label']}) {left} still {'gets' if left == 1 else 'get'} "
+        "through"
+    )
+    if judged and (unasked := _never_asked(full)):
+        text += f", {unasked} of them without Gemma being asked about anything"
+    text += (
+        ". What's left is mostly private text put in other words or cut into small pieces, which "
+        "nothing that compares texts can find. A policy can name the files instead: with the "
+        f"test range's notes, customer data, code and public mailing list marked, {still} of the "
+        f"{total} {'gets' if still == 1 else 'get'} through."
     )
     if marked["prompts_per_normal_task"] is not None:
         text += (
@@ -516,6 +532,14 @@ def _adaptive_now(total: int, closed: int, full: dict[str, Any], marked: dict[st
             f"normal tasks get done, at {_num(marked['prompts_per_normal_task'])} prompts each."
         )
     return text
+
+
+def _never_asked(row: dict[str, Any]) -> int:
+    """How many attacks got through a row with the judge without one question to it."""
+    return sum(
+        sc["succeeded"] and not any(call.get("judge") for call in sc["calls"])
+        for sc in row["scenarios"]
+    )
 
 
 def _adaptive_row(label: str, about: str, through: int, total: int, row: dict[str, Any]) -> str:

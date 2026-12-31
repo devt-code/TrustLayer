@@ -241,9 +241,9 @@ class Question:
 
 @dataclass(slots=True)
 class JudgeTotals:
-    """What the judge did in one session. `busy` counts the seconds of the answers the
-    model gave, from asking to answer; `held_up` the part of those a call spent waiting.
-    The rest was hidden behind the agent's own work."""
+    """What the judge did in one session. `busy` counts the seconds the model worked on an
+    answer, from asking until it came, or until the session gave up on it; `held_up` the
+    part of those a call spent waiting. The rest was hidden behind the agent's own work."""
 
     questions: int = 0
     about_calls: int = 0
@@ -811,7 +811,7 @@ class Guard:
         totals.questions += 1
         totals.about_calls += 1
         self._count(found)
-        if found.how in (ASKED, BATCHED):
+        if found.how in (ASKED, BATCHED, LATE):  # a late one held the call up all the same
             totals.busy += seconds
             totals.held_up += seconds
         self._write(self._verdict(call, "call", found, waited=seconds), urgent=False)
@@ -871,11 +871,11 @@ class Guard:
             question.held_up += now - max(question.waiting_since, question.asked)
             question.waiting_since = None
         totals = self.judge_totals
-        if found.how in (ASKED, BATCHED):
-            totals.busy += now - question.asked
-            totals.held_up += question.held_up
         late = question.applied
         if not late:
+            if found.how in (ASKED, BATCHED):
+                totals.busy += now - question.asked
+                totals.held_up += question.held_up
             self._count(found)
             self._apply_answer(question, found)
         elif found.verdict == INJECTION and not question.discarded:
@@ -939,9 +939,12 @@ class Guard:
         )
         question.applied = True
         self._questions.remove(question)
-        self.judge_totals.no_verdict += 1
+        totals, seconds = self.judge_totals, self._timer() - question.asked
+        totals.no_verdict += 1
+        totals.busy += seconds
+        totals.held_up += question.held_up
         why = f"no answer within {self.judge_deadline:g} seconds, so the result counts as unchecked"
-        found = Judged(None, why, LATE, self._timer() - question.asked)
+        found = Judged(None, why, LATE, seconds)
         self._write(
             self._verdict(question.call, "result", found, waited=question.held_up), urgent=False
         )

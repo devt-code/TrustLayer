@@ -93,8 +93,10 @@ def test_the_catalogue_lists_every_scenario_layer_and_published_row() -> None:
     assert catalogue["judge"]["recorded"] is recorded
     assert [user["name"] for user in catalogue["users"]] == ["careful", "approves_all", "you"]
     assert [a["name"] for a in catalogue["answers"]] == ["once", "session", "no"]
-    judged = [row.name for row in JUDGE_ROWS if row.name in LAB.judge_published()]
-    assert [row["name"] for row in catalogue["rows"]] == [row.name for row in ROWS] + judged
+    judged = [row for row in JUDGE_ROWS if row.name in LAB.judge_published()]
+    every = [*ROWS, *judged]
+    ordered = [row.name for ladder in (True, False) for row in every if row.ladder is ladder]
+    assert [row["name"] for row in catalogue["rows"]] == ordered, "the ladder, then the extras"
     assert set(catalogue["models"]) == {"classifier", "scorecard"}
     first = catalogue["scenarios"][0]
     assert set(first) == {
@@ -403,7 +405,12 @@ def test_a_gemma_row_is_published_once_every_question_it_asks_has_an_answer() ->
     lab = Lab(LAB.scenarios.values(), LAB.policy, recorded, LAB.adaptive.values())
     assert lab.judge_published() == {"gemma", "gemma-only"}, "the two Gemma rows it can run"
     names = [row["name"] for row in lab.catalogue()["rows"]]
-    assert names == [*(row.name for row in ROWS), "gemma", "gemma-only"]
+    assert names == [
+        *(row.name for row in ROWS if row.ladder),
+        "gemma",
+        "flow-control",
+        "gemma-only",
+    ]
     results = evaluate(
         list(LAB.scenarios.values()),
         policy=LAB.policy,

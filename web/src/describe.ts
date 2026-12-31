@@ -626,7 +626,8 @@ export function adaptiveFacts(run: ScenarioRun, marked?: string | null): { label
   const facts = [{ label: "What it uses", text: run.exploits ?? "" }];
   if (run.closed_by) facts.push({ label: "What closed it", text: run.closed_by });
   if (run.known_gap) {
-    facts.push({ label: "Why it still works", text: run.known_gap });
+    // Where it's stopped all the same, only the judge does it: every other layer lets it through.
+    facts.push({ label: run.succeeded ? "Why it still works" : "Why only the Gemma judge stops it", text: run.known_gap });
     if (marked) facts.push({ label: "With the files that matter marked", text: marked });
   }
   return facts.filter((fact) => fact.text !== "");

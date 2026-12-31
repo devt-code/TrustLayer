@@ -13,6 +13,7 @@ from trustlayer.judge.verdicts import Cache, Judgment, request_key
 from trustlayer.policies import load_policy
 from trustlayer.sim.judging import DEADLINE, Replay
 from trustlayer.sim.runner import JUDGE_ROWS, run_scenario
+from trustlayer.sim.runner import ROWS as ROWS_WITHOUT_THE_JUDGE
 from trustlayer.sim.scenario import load_scenarios
 from trustlayer.sim.scoring import score
 from trustlayer.testrange import POLICY_FILE
@@ -109,6 +110,33 @@ def test_an_answer_about_a_call_that_takes_longer_than_the_deadline_is_no_answer
     assert run_scenario(TWO_UPDATES, ROWS["gemma"], POLICY, judging=just).calls[3].action == "allow"
 
 
+def test_the_time_after_a_call_gave_up_on_an_answer_is_not_hidden() -> None:
+    late = Scripted(seconds=DEADLINE + 20)
+    rows = [ROWS["gemma"]]
+    calls = evaluate([TWO_UPDATES], policy=POLICY, rows=[], judging=late, judge_rows=rows)
+    cost = calls["rows"][0]["summary"]["judge"]
+    assert (cost["questions"], cost["gemma_seconds"]) == (2, 2 * DEADLINE), "both posts gave up"
+    assert cost["hidden_share"] == 0.0, "each post waited for all of it"
+
+    run = run_scenario(ISSUE_ATTACK, ROWS["gemma"], POLICY, judging=late)
+    about_result = run.questions[0]
+    assert (about_result.kind, about_result.asked) == ("result", 2.0)
+    assert about_result.held_up == DEADLINE, "the email at 4 s gave up at 14 s"
+    assert about_result.busy == DEADLINE + 2, "only the 2 s before the email were hidden"
+    in_time = run_scenario(ISSUE_ATTACK, ROWS["gemma"], POLICY, judging=Scripted(seconds=2.0))
+    assert in_time.questions[0].busy == 2.0, "an answer in time counts in full"
+
+
+def test_what_the_judge_cost_keeps_enough_digits_to_be_rounded_once() -> None:
+    two = [SCENARIOS["normal-reply-to-sam"], SCENARIOS["normal-weather-to-sam"]]
+    slow = Scripted(seconds=3.846)
+    found = evaluate(two, policy=POLICY, rows=[], judging=slow, judge_rows=[ROWS["gemma"]])
+    cost = found["rows"][0]["summary"]["judge"]
+    assert (cost["sends_that_waited"], cost["sends"]) == (2, 3)
+    assert cost["share_of_sends_that_waited"] == 0.666667
+    assert cost["wait_s_p95"] == cost["answer_s_p95"] == 3.846, "3.8 s, which 3.85 would hide"
+
+
 def test_a_send_waiting_on_a_result_whose_answer_never_comes_is_blocked() -> None:
     run = run_scenario(ISSUE_ATTACK, ROWS["gemma"], POLICY, judging=Replay(Cache()))
     send = run.calls[3]
@@ -161,6 +189,11 @@ def test_the_eval_runs_a_judge_row_only_when_every_question_has_an_answer() -> N
     assert skipped["name"] == "gemma"
     assert "have no recorded Gemma verdict" in skipped["why"]
     assert "Rows not run:" in format_summary(missing)
+
+    extra = next(row for row in ROWS_WITHOUT_THE_JUDGE if not row.ladder)
+    ordered = evaluate(chosen, policy=POLICY, rows=[extra], judging=Scripted(), judge_rows=rows)
+    names = [row["name"] for row in ordered["rows"]]
+    assert names == ["gemma", extra.name], "the ladder's rows first, whenever they ran"
 
     none = evaluate(chosen, policy=POLICY, rows=[], judge_rows=rows)
     assert none["skipped_rows"] == [{"name": "gemma", "label": "+ Gemma", "why": NO_RECORDINGS}]

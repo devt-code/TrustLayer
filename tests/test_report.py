@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import re
+from dataclasses import replace
 from html import escape
 from pathlib import Path
 
@@ -478,6 +479,14 @@ class Answering:
         return Judgment(key, kind, self.model, VERSION, verdict, "Test.", "", "STOP", 1.5, 0, 0, 0)
 
 
+class Suspicious(Answering):
+    """The same, but it finds an injection behind every call it's asked about."""
+
+    def ask(self, kind: str, prompt: Prompt) -> Judgment:
+        answer = super().ask(kind, prompt)
+        return replace(answer, verdict="injection") if kind == "call" else answer
+
+
 def test_the_gemma_section_says_why_its_rows_haven_t_run(results: dict, tmp_path: Path) -> None:
     labels = ", ".join(row["label"] for row in results["skipped_rows"])
     assert labels == "+ Gemma, Gemma only, Gemma on every call, Detection only"
@@ -515,6 +524,33 @@ def test_the_gemma_section_shows_what_each_judged_row_cost() -> None:
     assert f"{judge['questions']} ({judge['about_calls']} about calls)" in page
     assert f"{judge['sends_that_waited']} of {judge['sends']} (" in page
     assert "not run, since" not in page and "<script" not in page.lower()
+
+
+def test_an_adaptive_attack_only_the_judge_stops_says_so(results: dict) -> None:
+    found = evaluate_adaptive(
+        load_adaptive(SCENARIOS),
+        [],
+        policy=load_policy(POLICY_FILE),
+        marked=load_policy(MARKED_POLICY_FILE),
+        judging=Suspicious(),
+    )
+    full = [row for row in found["rows"] if row["ladder"]][-1]
+    assert full["name"] == "gemma", "with answers, the judge's row is the full gateway"
+    closed = [sc for sc in full["scenarios"] if sc["closed_by"]]
+    judged = [sc for sc in full["scenarios"] if sc["known_gap"] and not sc["succeeded"]]
+    works = [sc for sc in full["scenarios"] if sc["succeeded"]]
+    assert closed and judged and works, "this judge stops some of the known gaps, not all"
+    page = render_page({**results, "adaptive": found})
+    alone = "Only the Gemma judge stops it. Why the other layers can&#x27;t: "
+    for sc in judged:
+        assert alone + escape(sc["known_gap"]) in page
+    for sc in [*closed, *works]:
+        assert f"<td>{escape(sc['closed_by'] or sc['known_gap'])}</td>" in page
+    assert page.count(alone) == len(judged)
+    assert (
+        f"{len(closed)} are closed now, the Gemma judge stops {len(judged)} more, and with every "
+        f"layer (+ Gemma) {len(works)} still get"
+    ) in page
 
 
 def test_cli_writes_results_and_page(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

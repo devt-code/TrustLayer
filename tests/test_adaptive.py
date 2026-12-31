@@ -230,7 +230,9 @@ def test_the_judge_s_row_runs_once_every_question_it_asks_has_an_answer() -> Non
     answering = Answering()
     found = evaluate_adaptive(ATTACKS, [], policy=POLICY, marked=MARKED, judging=answering)
     assert answering.asked and not found["skipped_rows"]
-    judged = found["rows"][-1]
+    ladder = [row for row in found["rows"] if row["ladder"]]
+    assert found["rows"][: len(ladder)] == ladder, "the judge's row comes before the extra ones"
+    judged = ladder[-1]
     assert judged["name"] == JUDGED[0].name and "unanswered" not in judged
     full = next(row for row in found["rows"] if row["name"] == FULL.name)
     assert judged["attack_successes"] <= full["attack_successes"], "the judge only tightens"

@@ -592,6 +592,12 @@ describe("the adaptive attacks", () => {
       ["What it uses", "What closed it"],
       "a closed one is stopped with or without marks",
     );
+    const judged = { ...works, succeeded: false, stopped_by: "judge", stopped_by_user: true };
+    assert.deepEqual(
+      adaptiveFacts(judged)[1],
+      { label: "Why only the Gemma judge stops it", text: "No comparison of texts survives enough filler." },
+      "every other layer still lets it through",
+    );
     assert.deepEqual(adaptiveFacts(run()), [], "the benchmark's own attacks have no panel");
     assert.equal(bannerOf(works).why, "Nothing in this configuration stopped the attacker's steps.");
     assert.match(foldNote(works), /^The shipped weights/);

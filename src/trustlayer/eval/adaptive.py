@@ -61,6 +61,7 @@ def evaluate_adaptive(
         )
     for report in reports:
         report.pop("unanswered", None)
+    reports.sort(key=lambda report: not report["ladder"])  # the ladder first, then the extras
     return {
         "attacks": len(attacks),
         "rows": reports,

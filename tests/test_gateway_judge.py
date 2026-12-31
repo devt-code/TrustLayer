@@ -193,9 +193,12 @@ def test_an_answer_that_misses_the_deadline_blocks_the_send_and_a_late_find_stil
             await agent.call_tool("files_read_file", {"path": FILE})
             result = await agent.call_tool("mail_send_email", SEND, raise_on_error=False)
             tainted = guard.session.tainted_by
+            gave_up = (guard.judge_totals.busy, guard.judge_totals.held_up)
+            await asyncio.sleep(0.2)
             assert model.gate is not None
             model.gate.set()
             await wait_until(lambda: len(verdicts(guard)) == 2)
+            assert (guard.judge_totals.busy, guard.judge_totals.held_up) == gave_up
         return result, tainted, guard
 
     result, tainted, guard = asyncio.run(go())
@@ -210,7 +213,9 @@ def test_an_answer_that_misses_the_deadline_blocks_the_send_and_a_late_find_stil
         ("end", "closed"),
     ]
     assert FOUND in guard.session.tainted_by, "a late find still makes the session stricter"
-    assert guard.judge_totals.no_verdict == 1
+    totals = guard.judge_totals
+    assert totals.no_verdict == 1
+    assert totals.busy >= totals.held_up >= 0.25, "an answer in vain cost the send its wait"
 
 
 def remembering_approver() -> Callable[..., Any]:
@@ -284,6 +289,9 @@ def test_a_call_question_that_isn_t_answered_in_time_blocks_the_send() -> None:
     )
     assert sent(world) == ["mail:alex@contractor.example"]
     assert ("verdict", "late") in kinds(guard)
+    totals = guard.judge_totals
+    assert totals.busy == totals.held_up >= 0.2, "the call waited for all of it, in vain"
+    assert totals.hidden_share == 0.0
 
 
 class Person:

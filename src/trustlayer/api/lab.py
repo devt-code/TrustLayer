@@ -378,7 +378,9 @@ class Lab:
             "answers": [_choice(answer) for answer in ANSWERS],
             "rows": [
                 {"name": row.name, "label": row.label, "layers": _ordered(row.layers)}
-                for row in (*ROWS, *self._published_judge_rows())
+                for row in sorted(
+                    (*ROWS, *self._published_judge_rows()), key=lambda row: not row.ladder
+                )
             ],
             "categories": CATEGORIES,
             "carriers": [

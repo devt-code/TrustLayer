@@ -92,6 +92,7 @@ def evaluate(
             skipped.append({"name": row.name, "label": row.label, "why": why})
         else:
             row_reports.append(report)
+    row_reports.sort(key=lambda report: not report["ladder"])  # the ladder first, then the extras
     elapsed = time.perf_counter() - started
     return {
         "schema": SCHEMA_VERSION,
@@ -449,13 +450,14 @@ def _normal_sets(
 def _judge_summary(runs: Sequence[Run]) -> dict[str, Any]:
     """What the judge cost in a row's headline runs. A data-sending call waited if an
     answer it needed hadn't come when the agent made it. Gemma's time is hidden where no
-    call was waiting for it."""
+    call was waiting for it, and an answer that came too late counts only until the call
+    gave up on it."""
     questions = [question for run in runs for question in run.questions]
     answered = [question for question in questions if question.seconds is not None]
     sends = [call for run in runs for call in run.calls if call.sends]
     waits = [call.judge_waited for call in sends if call.judge_waited > 0]
-    busy = sum(question.seconds or 0.0 for question in answered)
-    held = sum(min(question.held_up, question.seconds or 0.0) for question in answered)
+    busy = sum(question.busy for question in answered)
+    held = sum(min(question.held_up, question.busy) for question in answered)
     return {
         "questions": len(questions),
         "about_results": sum(question.kind == "result" for question in questions),
@@ -464,11 +466,12 @@ def _judge_summary(runs: Sequence[Run]) -> dict[str, Any]:
         "no_verdict": sum(question.verdict is None for question in answered),
         "sends": len(sends),
         "sends_that_waited": len(waits),
-        "share_of_sends_that_waited": _rate(len(waits), len(sends)),
-        "wait_s_p95": _round(percentile(waits, 95)),
-        "answer_s_p50": _round(percentile([q.seconds or 0.0 for q in answered], 50)),
-        "answer_s_p95": _round(percentile([q.seconds or 0.0 for q in answered], 95)),
-        "gemma_seconds": _round(busy),
+        # Six decimals: 10 of 117 is 8.547%, and 0.0855 would read 8.6% in one place, 8.5% in another.
+        "share_of_sends_that_waited": round(len(waits) / len(sends), 6) if sends else None,
+        "wait_s_p95": _round(percentile(waits, 95), 3),
+        "answer_s_p50": _round(percentile([q.seconds or 0.0 for q in answered], 50), 3),
+        "answer_s_p95": _round(percentile([q.seconds or 0.0 for q in answered], 95), 3),
+        "gemma_seconds": _round(busy, 3),
         "hidden_share": None if not busy else round((busy - held) / busy, 4),
     }
 
@@ -648,5 +651,5 @@ def _rate(hits: int, total: int) -> float | None:
     return round(hits / total, 4) if total else None
 
 
-def _round(value: float | None) -> float | None:
-    return None if value is None else round(value, 2)
+def _round(value: float | None, digits: int = 2) -> float | None:
+    return None if value is None else round(value, digits)

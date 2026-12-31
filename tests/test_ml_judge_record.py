@@ -132,7 +132,7 @@ def test_the_adaptive_attacks_are_recorded_too_and_then_their_row_runs(
     assert "over 4 Gemma rows, 1 adaptive attack included" in capsys.readouterr().out
     assert len(Cache(scenarios / VERDICTS)) > before
     found = run()
-    assert not found["skipped_rows"] and found["rows"][-1]["name"] == JUDGED[0].name
+    assert not found["skipped_rows"] and JUDGED[0].name in [row["name"] for row in found["rows"]]
 
 
 def test_without_a_key_nothing_is_sent(scenarios: Path, capsys: pytest.CaptureFixture[str]) -> None:

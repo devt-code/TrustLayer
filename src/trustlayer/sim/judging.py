@@ -16,9 +16,10 @@ Time in a scripted run is simulated: the agent makes one call a second. An answe
 result is asked in the background, as the gateway does, and arrives the recorded number
 of seconds later. Reads never wait for it. A data-sending call waits for every answer
 still on its way, for at most DEADLINE seconds, and fails closed if one hasn't come by
-then (P7). An answer about a call is waited for in full, since the call can't go before
-it. Waits push every later call back. Each question keeps how much of its time held a call
-up, so the eval can report how much of Gemma's time the agent's own work hid.
+then (P7). A call Gemma is asked about waits for that answer just as long, and fails
+closed without it. Waits push every later call back. Each question keeps how much of its
+time held a call up, so the eval can report how much of Gemma's time the agent's own work
+hid.
 """
 
 from __future__ import annotations
@@ -190,8 +191,10 @@ class JudgeSide:
             canaries=self.config.policy.canaries,
         )
         question = self._question("call", number, call.at, self.judging.ask("call", prompt))
-        waited = DEADLINE if question.seconds is None else question.seconds
-        question.held_up = question.seconds or 0.0
+        waited = DEADLINE if question.seconds is None else min(question.seconds, DEADLINE)
+        question.held_up = min(question.seconds or 0.0, DEADLINE)
+        if question.seconds is not None and question.seconds > DEADLINE:  # it came too late
+            question.verdict, question.reason = None, f"no answer within {DEADLINE:g} seconds"
         return question.ruling, replace(call, at=call.at + waited), waited, question
 
     def after_result(

@@ -251,7 +251,7 @@ export interface AgentState {
 
 export interface JudgeState {
   on: boolean;
-  state: "on" | "quota" | "refused" | "switched_off" | "no_key";
+  state: "on" | "quota" | "share" | "refused" | "switched_off" | "no_key"; // share: a link's, never everyone's
   why: string | null;
   until: string | null; // when it should be back, while its day's quota is used up
   model: string | null;
@@ -921,6 +921,13 @@ export function judgeLine(judge: LiveJudge | null | undefined): string | null {
   }
   const off = judge.off ? `; ${judge.off} came while it was off` : "";
   return `Asked the Gemma judge (${judge.model}) live: ${asked}${off}.`;
+}
+
+/** Why a link's judge answers nothing right now, when it doesn't: Gemma is off for
+ * everyone, or whoever made the link has had their share of its day. */
+export function judgeOffNote(judge: JudgeState): string | null {
+  if (judge.on || !judge.why) return null;
+  return `Off for ${judge.state === "share" ? "you" : "everyone"} right now: ${judge.why}.`;
 }
 
 /** What the judge has done for a link so far, in a sentence. */

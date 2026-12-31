@@ -15,11 +15,17 @@ reads it from `.env`, which git ignores). It travels in the `x-goog-api-key` hea
 in a URL, so it can't end up in a log line. Error messages are scrubbed of it, and `repr`
 only says whether it's set.
 
-Retries follow Google's guidance. A 408, a 429, a 5xx, a timeout or a network failure is
-tried again after a wait that doubles each time, with jitter, or after the wait the API
-asks for. A 400, 401, 402, 403 or 404 isn't, since trying again can't fix it, and neither
-is a 429 for a daily quota, which only clears at midnight Pacific time. A deadline caps the
-whole call, retries included, so a caller that can only wait so long hears back in time.
+A 408, a 429, a 5xx, a timeout or a network failure is tried again after a wait that
+doubles each time, with jitter, or after the wait the API asks for. The free tier turns
+tries away often, an estimated half of them on the evening of 2026-12-30, and the next one
+often gets through. So after a failure on Google's side the first waits are short, and
+there are several tries before giving up. A 400, 401, 402, 403 or 404 isn't tried again,
+since that can't fix it, and neither is a 429 for a daily quota, which only clears at
+midnight Pacific time. A deadline caps the whole call, retries included, so a caller that
+can only wait so long hears back in time.
+
+A caller waits for every try, not only for the one that worked. So an answer's `seconds`
+run from the first try to the answer, and `attempts` says how many it took.
 """
 
 from __future__ import annotations
@@ -30,6 +36,7 @@ import os
 import random
 import re
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, Self
@@ -46,9 +53,10 @@ GEMMA_MODELS = ("gemma-4-26b-a4b-it", "gemma-4-31b-it")
 DEFAULT_MODEL = GEMMA_MODELS[0]  # a mixture of experts with 4B parameters active
 
 TIMEOUT = 30.0  # seconds one attempt may take
-RETRIES = 3  # attempts after the first
-BACKOFF = 1.0  # seconds before the first retry; the wait doubles each time
-MAX_BACKOFF = 30.0
+RETRIES = 7  # attempts after the first
+# Seconds before the first retry, and the most between two; the wait doubles each time.
+BACKOFF = (0.25, 1.0)  # after a failure on Google's side, or none at all from it
+LIMITED_BACKOFF = (1.0, 30.0)  # after a rate limit that doesn't say how long to wait
 RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 THINKING = {"minimal": "MINIMAL", "low": "LOW", "medium": "MEDIUM", "high": "HIGH"}
 
@@ -58,7 +66,10 @@ Random = Callable[[], float]
 
 
 class ModelError(Exception):
-    """A model couldn't answer. The message never holds the API key."""
+    """A model couldn't answer. The message never holds the API key. `attempts` is how many
+    tries were made."""
+
+    attempts = 1
 
 
 class NoKey(ModelError):
@@ -112,7 +123,7 @@ class Reply:
     input_tokens: int
     output_tokens: int
     thought_tokens: int
-    seconds: float  # how long the answering attempt took
+    seconds: float  # from the first attempt to the answer, retries and their waits included
     attempts: int  # 1, plus any retries
 
 
@@ -192,6 +203,7 @@ class _Http:
         self.sleep = sleep
         self.clock = clock
         self.rng = rng
+        self.failures: Counter[str] = Counter()  # attempts that failed, by what went wrong
 
     def client(self) -> httpx2.AsyncClient:
         if self._http is None:
@@ -219,9 +231,10 @@ class _Http:
         deadline: float | None = None,
         secret: str = "",
     ) -> tuple[Any, int, float]:
-        """The JSON answer, the number of attempts it took, and the last attempt's time.
-        `deadline` is a time on `clock` by which everything, waits included, must end."""
+        """The JSON answer, the number of attempts it took, and the seconds since the first
+        one. `deadline` is a time on `clock` by which everything, waits included, must end."""
         attempt = 0
+        started = self.clock()
         while True:
             attempt += 1
             limit = self.timeout
@@ -229,7 +242,6 @@ class _Http:
                 limit = min(limit, deadline - self.clock())
                 if limit <= 0:
                     raise Unavailable(f"{what} ran out of time before attempt {attempt}.")
-            start = self.clock()
             wait: float | None = None
             try:
                 async with asyncio.timeout(limit):  # the whole attempt, not each read
@@ -238,19 +250,23 @@ class _Http:
                     )
             except (TimeoutError, httpx2.TimeoutException):
                 failure: ModelError = Unavailable(f"{what} got no answer within {limit:.0f} s.")
+                self.failures["no answer in time"] += 1
             except httpx2.TransportError as error:
                 failure = Unavailable(f"{what} couldn't reach {self.base}: {type(error).__name__}.")
+                self.failures[type(error).__name__] += 1
             else:
-                seconds = self.clock() - start
                 if response.status_code < 300:
-                    return _json(response, what), attempt, seconds
+                    return _json(response, what), attempt, self.clock() - started
                 failure, wait = _failure(response, what, secret)
+                self.failures[str(response.status_code)] += 1
+            failure.attempts = attempt
             if isinstance(failure, Refused) or attempt > self.retries:
                 raise failure
             if isinstance(failure, RateLimited) and failure.daily:
                 raise failure
             if wait is None:
-                wait = min(MAX_BACKOFF, BACKOFF * 2 ** (attempt - 1)) * (0.5 + self.rng())
+                first, most = LIMITED_BACKOFF if isinstance(failure, RateLimited) else BACKOFF
+                wait = min(most, first * 2 ** (attempt - 1)) * (0.5 + self.rng())
             if deadline is not None and self.clock() + wait >= deadline:
                 raise failure
             await self.sleep(wait)
@@ -577,6 +593,19 @@ def _texts(data: Mapping[str, Any]) -> list[str]:
     return [
         str(part.get("text", "")) for part in parts if part.get("text") and not part.get("thought")
     ]
+
+
+def failed_attempts(*backends: Backend) -> str:
+    """What went wrong with the attempts that failed, for the end of a command's run: "31
+    attempts failed on the way (503: 29, 500: 2).", or "" when none did."""
+    failures: Counter[str] = Counter()
+    for found in backends:
+        failures.update(getattr(found, "failures", {}))  # a stand-in has none
+    if not failures:
+        return ""
+    kinds = ", ".join(f"{kind}: {count}" for kind, count in failures.most_common())
+    count = sum(failures.values())
+    return f"{count} attempt{'s' * (count > 1)} failed on the way ({kinds})."
 
 
 def _json(response: httpx2.Response, what: str) -> Any:

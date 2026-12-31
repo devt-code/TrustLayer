@@ -878,7 +878,7 @@ def test_healthz_says_whether_the_judge_is_on_and_if_not_why() -> None:
         "until": None,
         "model": "fake-gemma",
         "requests_today": 0,
-        "requests_limit": 1_000,
+        "requests_limit": 14_000,
     }
     off = judge_health(replace(keyed, judge=False), JudgeService(FakeModel()))
     assert (off["on"], off["state"], off["model"]) == (False, "switched_off", None)

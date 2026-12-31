@@ -154,6 +154,7 @@ from trustlayer.judge.service import (
     Judged,
     JudgeService,
     Pending,
+    Share,
 )
 
 # Every layer the gateway runs without the judge, which a config adds when it has a key.
@@ -310,6 +311,7 @@ class Guard:
         judge: JudgeService | None = None,
         judge_deadline: float = JUDGE_DEADLINE,
         judge_on: bool = True,
+        judge_share: Share | None = None,
         work: Work | None = None,
     ) -> None:
         if ("judge" in config.layers) != (judge is not None):
@@ -344,6 +346,7 @@ class Guard:
         self.judge = judge
         self.judge_deadline = judge_deadline
         self.judge_on = judge_on and judge is not None  # whether it's asked in this session
+        self.judge_share = judge_share  # whose requests its questions are, on a shared service
         self.judge_totals = JudgeTotals()
         self._questions: list[Question] = []  # about results, while their answers are on the way
         self._reads: list[Read] = []  # the latest texts strangers wrote, for call questions
@@ -802,7 +805,7 @@ class Guard:
         )
         assert self.judge is not None
         start = self._timer()
-        found = await self.judge.ask_call(prompt, self.judge_deadline)
+        found = await self.judge.ask_call(prompt, self.judge_deadline, share=self.judge_share)
         seconds = 0.0 if found.how == CACHED else self._timer() - start
         totals = self.judge_totals
         totals.questions += 1
@@ -847,7 +850,9 @@ class Guard:
                     canaries=self._canaries,
                 )
             )
-            question.pending = self.judge.ask_result(source, shown, urgent=question.urgent)
+            question.pending = self.judge.ask_result(
+                source, shown, urgent=question.urgent, share=self.judge_share
+            )
             found = await question.pending.future
         except asyncio.CancelledError:
             raise

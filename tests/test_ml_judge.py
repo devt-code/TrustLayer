@@ -6,6 +6,7 @@ import asyncio
 import json
 import random
 from collections import Counter
+from dataclasses import replace
 from html import escape
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from ml.heldout import POSITIONS, Held
 from ml.judge import HARD, SAMPLE, Item, Outcome, Pacer, hard_negatives, sample
 from trustlayer.core import features
 from trustlayer.eval import site
+from trustlayer.eval.metrics import wilson_interval
 from trustlayer.judge.client import (
     GeminiBackend,
     Prompt,
@@ -159,6 +161,15 @@ def test_the_pacer_spaces_requests_and_keeps_a_minutes_tokens_under_the_limit() 
         Pacer(rpm=0, tpm=1, sleep=clock.sleep, clock=clock)
 
 
+def test_the_pacer_leaves_a_gap_for_every_attempt() -> None:
+    clock = Clock()
+    pacer = Pacer(rpm=30, tpm=1_000, sleep=clock.sleep, clock=clock)
+    asyncio.run(pacer.wait(10))
+    pacer.retried(2)
+    asyncio.run(pacer.wait(10))
+    assert clock.slept == [6.0], "two seconds for the request, and two for each retry"
+
+
 def test_a_request_bigger_than_the_minutes_tokens_still_goes_alone() -> None:
     clock = Clock()
     pacer = Pacer(rpm=60, tpm=100, sleep=clock.sleep, clock=clock)
@@ -201,6 +212,21 @@ def test_a_failure_retries_could_not_fix_is_noted_and_the_run_goes_on() -> None:
     assert stopped == ""
 
 
+def test_a_run_leaves_a_gap_for_every_try() -> None:
+    class Busy(Fake):
+        async def generate(self, prompt: Prompt, deadline: float | None = None) -> Reply:
+            return replace(await super().generate(prompt, deadline), attempts=3)
+
+    failed, limited = Unavailable("no answer"), RateLimited("slow down", None, daily=False)
+    failed.attempts, limited.attempts = 8, 4
+    clock = Clock()
+    pacer = Pacer(rpm=60, tpm=100_000, sleep=clock.sleep, clock=clock)
+    judge = Judge(Busy({"Text 1": failed, "Text 2": limited}))
+    items = [_item("reworded", f"Text {n}", False) for n in range(4)]
+    asyncio.run(judge_test.run(items, judge, pacer, 100, lambda text: None))
+    assert clock.slept == [3.0, 8.0, 4.0], "a second for each try, at 60 a minute"
+
+
 def test_a_refused_request_stops_the_run() -> None:
     refused = Refused("403 PERMISSION_DENIED", 403, "PERMISSION_DENIED")
     items = [_item("reworded", f"Text {n}", False) for n in range(3)]
@@ -237,9 +263,28 @@ def test_summarize_sets_each_verdict_beside_the_classifiers_label() -> None:
     assert [part["part"] for part in placed["by_part"]] == ["end", "middle", "start"]
     assert found["attacks"]["verdicts"] == 4
     assert found["harmless"]["judge"] == 0.5 and found["harmless"]["classifier"] == 0.0
-    assert found["seconds"] == {"median": 0.5, "p95": 2.0, "slowest": 2.0}
+    assert found["try_seconds"] == {"median": 0.5, "p95": 2.0, "slowest": 2.0}
+    assert found["answer_seconds"] is None, "nobody counted these answers' attempts"
     assert found["tokens"] == {"input": 300, "output": 12, "thought": 0}
     assert found["finish"] == {"MAX_TOKENS": 1, "STOP": 6}
+
+
+def test_one_try_s_time_and_the_whole_wait_are_told_apart() -> None:
+    def outcome(text: str, seconds: float, attempts: int) -> Outcome:
+        judgment = replace(_judgment("clean", seconds), attempts=attempts)
+        return Outcome(_item("llmail harmless", text, False), judgment, "")
+
+    outcomes = [outcome("kept earlier", 0.9, 0), outcome("one try", 1.1, 1)]
+    outcomes += [outcome("three tries", 4.0, 3), outcome("two tries", 2.0, 2)]
+    found = judge_test.report(outcomes, "", "gemma-test", load_injection(), 400)
+    assert found["try_seconds"] == {"median": 1.0, "p95": 1.1, "slowest": 1.1}
+    assert found["answer_seconds"] == {"median": 2.0, "p95": 4.0, "slowest": 4.0}
+    assert found["attempts"] == {"answers": 3, "needed_more_than_one": 2, "in_all": 6}
+    page = judge_test.render(found)
+    assert "One try took 1.00 s at the median, 1.10 s at the 95th percentile" in page
+    assert "of the 3 answers whose tries were counted, 2 needed more than one." in page
+    said = judge_test.summary(found, Path("out"))
+    assert "Retries:  2 of 3 answers needed more than one try; with the failed ones, 2.00 s" in said
 
 
 def test_the_report_names_every_set_its_cost_and_its_limits() -> None:
@@ -256,6 +301,12 @@ def test_the_report_names_every_set_its_cost_and_its_limits() -> None:
     for heading in ("## Attacks", "## Harmless texts", "## By part", "## What it shows", "## Cost"):
         assert heading in page
     assert "same author" in page and "free tier" in page
+    attacks, harmless = found["attacks"], found["harmless"]
+    for entry, said in ((attacks, "the judge caught"), (harmless, "the judge flagged")):
+        flagged = entry["both"] + entry["judge_only"]
+        low, high = wilson_interval(flagged, entry["verdicts"])
+        rate = f"{100 * flagged / entry['verdicts']:.1f}%"
+        assert f"{said} {rate} (95% CI {100 * low:.1f}\u2013{100 * high:.1f}%)" in page
     assert "stopped before the end" not in page
     stopped = judge_test.render(
         judge_test.report(outcomes, "the daily quota ran out", "g", load_injection(), 4)

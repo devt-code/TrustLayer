@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -13,11 +14,13 @@ from trustlayer.api.limits import (
     Bill,
     DailyBudget,
     Limiter,
+    VisitorShare,
     cloudflare_address,
     network,
     visitor,
 )
 from trustlayer.api.links import MARK, Links, maker_of
+from trustlayer.judge.scheduler import next_reset
 
 
 class Clock:
@@ -343,3 +346,21 @@ def test_a_crowded_day_forgets_whoever_was_seen_longest_ago_and_never_the_total(
     assert budget.share_used("a") and budget.share_used("c") and budget.used == 301
     assert not budget.share_used("b"), "a flood of addresses can't use up the late ones' share"
     assert len(budget._visitors) == len(budget._networks) == 2
+
+
+# Gemma's day
+
+
+def test_gemma_s_day_ends_at_midnight_in_california_and_a_visitor_has_a_tenth_of_it() -> None:
+    clock = Clock(datetime(2026, 12, 30, 23, 59, tzinfo=UTC).timestamp())
+    budget = DailyBudget(100, clock=clock, ends=next_reset)
+    mine, theirs = (VisitorShare(budget, visitors(f"network {n}", 1)[0]) for n in range(2))
+    for _ in range(10):
+        assert not mine.over()
+        mine.spend()
+    assert mine.over() and not theirs.over()
+    clock.now += 120  # the next day in UTC, still the same one in California
+    assert mine.over() and budget.used == 10
+    assert budget.seconds_left_today() == 8 * 3_600 - 60
+    clock.now += 8 * 3_600
+    assert not mine.over() and budget.used == 0

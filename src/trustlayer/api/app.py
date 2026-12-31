@@ -40,8 +40,11 @@ The Gemma judge runs when the service has a key (GEMINI_API_KEY) and TRUSTLAYER_
 doesn't switch it off: one judge for the whole service, within the project's free-tier
 limits (TRUSTLAYER_JUDGE_RPM, _TPM and _RPD). Custom attacks ask it live when the visitor
 switches it on, a few runs a minute at most, and a link's sandbox asks it once its visitor
-turns it on. When its day's quota is used up, it's off until midnight Pacific time:
+turns it on. A run that would ask it on a minute that's already full gets a 503 that says
+when there's room. When its day's quota is used up, it's off until midnight Pacific time:
 everything runs on the classic layers, and /healthz says why, so the pages can show it.
+One visitor can use a tenth of that quota, their runs and their links together: past it,
+Gemma is off for them alone.
 The Lab's real-agent mode asks the same model, within the share of its limits that the
 judge's questions don't keep for themselves: a couple of runs at once at most, and a few
 an hour.
@@ -61,6 +64,7 @@ import contextlib
 import gzip
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -90,7 +94,14 @@ from trustlayer.api.lab import (
     RunRequest,
     UnknownScenario,
 )
-from trustlayer.api.limits import DailyBudget, Limiter, Verdict, network, visitor
+from trustlayer.api.limits import (
+    DailyBudget,
+    Limiter,
+    Verdict,
+    VisitorShare,
+    network,
+    visitor,
+)
 from trustlayer.api.links import NAME as CONNECTOR_NAME
 from trustlayer.api.links import Link, Links, address, install_link, maker_of
 from trustlayer.api.middleware import (
@@ -121,7 +132,7 @@ from trustlayer.judge.client import (
     Turn,
     Unavailable,
 )
-from trustlayer.judge.scheduler import BACKGROUND, DEFAULT_LIMITS, Limits
+from trustlayer.judge.scheduler import BACKGROUND, DEFAULT_LIMITS, Limits, next_reset
 from trustlayer.judge.service import JudgeService
 from trustlayer.judge.settings import AGENT_SWITCH, switched_off
 from trustlayer.sim.model_agent import ModelAgent
@@ -149,11 +160,20 @@ ACTIONS_FOR_EVERYONE = (120, 10.0)
 # Custom attacks that ask the Gemma judge, whose free quota every visitor shares.
 GEMMA_RUNS_PER_VISITOR = (10, 1 / 30)  # a burst of 10, then one every 30 seconds
 GEMMA_RUNS_FOR_EVERYONE = (10, 0.25)  # a burst of 10, then 15 a minute
+# What a run asks Gemma, as (questions, input tokens). It starts only when the minute has
+# room for that, or will within SOON seconds. On a full minute the answers would come too
+# late, and its sends be blocked for that alone. The example attack asks 2 questions of 450
+# tokens, and the most a run can ask is 6.
+JUDGED_ROOM = (3, 1_500)
+AGENT_ROOM = (2, 2_000)  # the agent's first two turns; most runs take three
+SOON = 5.0
 STREAM_CHECKS_PER_VISITOR = (5, 0.1)  # a burst of 5 stream checks, then one every 10 seconds
 STREAM_CHECKS_FOR_EVERYONE = (30, 1.0)
 AGENT_RUNS_PER_VISITOR = (2, 1 / 1_800)  # a burst of 2 runs with Gemma, then one every half hour
 AGENT_RUNS_FOR_EVERYONE = (10, 10 / 3_600)  # a burst of 10, then 10 an hour
-TURN_SECONDS = 30.0  # the longest one of the agent's turns may take, rate-limit waits included
+# The longest one of the agent's turns may take: a minute for the rate limits, which the
+# longest runs need once, and the answer.
+TURN_SECONDS = 75.0
 PAGE_EVENTS = 200  # audit records in one answer, at most...
 PAGE_CHARACTERS = 64_000  # ...and about how much text
 HELD_CHARACTERS = 1_000  # characters of one argument of a held call, as a page shows it
@@ -280,6 +300,10 @@ def create_app(
         sandboxes = Sandboxes(clock=clock, judge=judge)
     sandboxes.work = lambda link: partial(workers.run, maker_of(link))
     sandboxes.network = network
+    # Gemma's requests today, by whoever's runs and links they were for.
+    requests = judge.scheduler.limits.rpd if judge is not None else 0
+    gemma_day = DailyBudget(requests, clock=clock, ends=next_reset)
+    sandboxes.share = lambda link: VisitorShare(gemma_day, maker_of(link))
     connector = hosted_app(build_hosted_gateway(sandboxes))
     if call_limiter is None:
         call_limiter = Limiter(*CALLS_PER_VISITOR, everyone=CALLS_FOR_EVERYONE)
@@ -328,14 +352,15 @@ def create_app(
             "model": judge.model,
         }
 
-    def judge_state() -> dict[str, Any]:
-        """The Gemma judge: on, or off and why. While its day's quota is used up, the service
-        runs on the classic layers until midnight Pacific time."""
+    def judge_state(share: VisitorShare | None = None) -> dict[str, Any]:
+        """The Gemma judge: on, or off and why, for everyone or for whoever `share` is. While
+        its day's quota is used up, the service runs on the classic layers until midnight
+        Pacific time."""
         if judge is None:
             state, why = absent
             found: dict[str, Any] = {"on": False, "state": state, "why": why, "until": None}
             return {**found, "model": None, "requests_today": None, "requests_limit": None}
-        available = judge.availability()
+        available = judge.availability(share=share)
         return {
             "on": available.on,
             "state": available.state,
@@ -500,7 +525,7 @@ def create_app(
             "link": link.id,
             "expires": _iso(link.expires),
             "sandbox": facts,
-            "judge": judge_state(),
+            "judge": judge_state(VisitorShare(gemma_day, link.maker)),
         }
 
     @app.get("/api/links/{token}")
@@ -620,8 +645,12 @@ def create_app(
         """One run of the visitor's own attack, under the layers and the user it names."""
         current = _the_lab(app)
         headers = allow_a_run(request)
-        judged = "judge" in body.layers and judge is not None and judge.availability().on
+        share = VisitorShare(gemma_day, request.state.visitor)
+        wanted = "judge" in body.layers and judge is not None
+        judged = wanted and judge.availability(share=share).on
         if judged:
+            if (wait := judge.scheduler.room(*JUDGED_ROOM)) > SOON:
+                raise _gemma_busy(wait, ", or run it without the judge", headers)
             verdict = gemma_limiter.take(request.state.visitor)
             if not verdict.allowed:
                 why = (
@@ -631,7 +660,9 @@ def create_app(
                 raise _refused(verdict, why, headers)
         try:
             lane = WAITING if judged else LONG
-            result = await workers.run(request.state.visitor, current.run_custom, body, lane=lane)
+            result = await workers.run(
+                request.state.visitor, current.run_custom, body, share, lane=lane
+            )
         except ScenarioError as exc:  # the form's checks catch nearly everything first
             raise HTTPException(422, shorten(str(exc), 300), headers) from None
         return JSONResponse(result, headers=headers)
@@ -645,6 +676,15 @@ def create_app(
         state = agent_state()
         if not state["on"]:
             raise HTTPException(409, f"Gemma can't be the agent right now: {state['why']}.")
+        assert judge is not None  # the agent is on, so there's a model to ask
+        share = VisitorShare(gemma_day, request.state.visitor)
+        mine = judge.availability(BACKGROUND, share)
+        if not mine.on:
+            raise HTTPException(
+                429,
+                f"Gemma can't be the agent right now: {mine.why}.",
+                {"Retry-After": str(gemma_day.seconds_left_today())},
+            )
         if agent_runs.full:
             raise HTTPException(
                 429,
@@ -652,6 +692,8 @@ def create_app(
                 "Try again in a minute.",
                 {"Retry-After": "60"},
             )
+        if (wait := judge.scheduler.room(*AGENT_ROOM)) > SOON:
+            raise _gemma_busy(wait)
         verdict = agent_limiter.take(request.state.visitor)
         if not verdict.allowed:
             why = (
@@ -659,7 +701,6 @@ def create_app(
                 "shares."
             )
             raise _refused(verdict, why)
-        assert judge is not None  # the agent is on, so there's a model to ask
         service, loop, scenario = judge, asyncio.get_running_loop(), body.scenario
 
         def work(emit: Emit) -> None:
@@ -680,7 +721,9 @@ def create_app(
                 nonlocal turns
                 turns += 1
                 emit({"event": "turn", "turn": turns})
-                asking = service.converse(system, contents, functions, timeout=TURN_SECONDS)
+                asking = service.converse(
+                    system, contents, functions, timeout=TURN_SECONDS, share=share
+                )
                 try:
                     return asyncio.run_coroutine_threadsafe(asking, loop).result(TURN_SECONDS + 5)
                 except TimeoutError:
@@ -691,7 +734,7 @@ def create_app(
                 emit({"event": "call", "index": index, "call": call_report(record, run.scorecard)})
 
             agent = ModelAgent(current.find(scenario), ask)
-            answer = current.run_agent(body, agent, on_call)
+            answer = current.run_agent(body, agent, on_call, share)
             answer["config"]["agent"] = {
                 "model": service.model,
                 "turns": agent.turns,
@@ -908,6 +951,20 @@ def _refused(verdict: Verdict, why: str, headers: Mapping[str, str] | None = Non
         status,
         f"{said} Try again in {wait} s.",
         {**(headers or {}), "Retry-After": str(wait)},
+    )
+
+
+def _gemma_busy(
+    wait: float, instead: str = "", headers: Mapping[str, str] | None = None
+) -> HTTPException:
+    """The answer for a run that asks Gemma on a minute with no room for it: a 503, since
+    everyone shares the minute, and when to try again."""
+    seconds = math.ceil(wait)
+    return HTTPException(
+        503,
+        "Gemma is busy: its free quota covers a few runs a minute, for everyone together. "
+        f"Try again in {seconds} s{instead}.",
+        {**(headers or {}), "Retry-After": str(seconds)},
     )
 
 

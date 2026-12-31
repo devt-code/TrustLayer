@@ -28,8 +28,10 @@ while the judge is on still fails closed.
 When the judge is asked depends on the config's `judge_scope`:
     uncertain  a result the classifier labelled a possible injection (a likely one needs
                no second opinion), and a data-sending call the other layers would allow
-               in a session that has read a stranger's text: in the benchmark, a send to
-               a destination the user approved earlier;
+               in a session that has read a stranger's text: a send to the user's own
+               people, say, or to a destination the user approved earlier. A page from a
+               site the policy approves is left out: only that site sees what was asked
+               for, so there's nobody an attacker could be sending it to;
     every      every result of a read, and every data-sending call in a session that has
                read a stranger's text, whatever the other layers said. Eval rows use it,
                to show what asking about everything costs.
@@ -52,7 +54,7 @@ from trustlayer.core.events import (
     ToolResult,
     Verdict,
 )
-from trustlayer.core.policy import Policy
+from trustlayer.core.policy import Policy, destinations_of
 
 LAYER = "judge"
 SCOPES = ("uncertain", "every")
@@ -112,7 +114,17 @@ def wants_call(
     """Whether to ask the judge about a call, given the decision the other layers made."""
     if "sends" not in policy.kinds_of(call.name) or not exposed(session):
         return False
-    return scope == "every" or decision.action == Action.ALLOW
+    if scope == "every":
+        return True
+    return decision.action == Action.ALLOW and not _reads_approved_site(policy, call)
+
+
+def _reads_approved_site(policy: Policy, call: ToolCall) -> bool:
+    """Whether a call fetches something, and only from sites the policy approves."""
+    if "reads_untrusted" not in policy.kinds_of(call.name):
+        return False
+    sites = destinations_of(policy, call)
+    return bool(sites) and all(policy.is_approved(site) for site in sites)
 
 
 def fold(policy: Policy, call: ToolCall, decision: Decision, ruling: Ruling) -> Decision:

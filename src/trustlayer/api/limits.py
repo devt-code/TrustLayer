@@ -18,6 +18,10 @@ can send it anything. Each of those can run out, so each has a limit:
   it, or past a visitor's tenth of it, the service hangs up instead of saying why. So a
   flood of requests can't spend what the answers need, and the two together stay under
   Render's 5 GB whatever anyone sends.
+- Gemma: Google's free tier answers so many requests a day, for everyone together. They
+  have a `DailyBudget` too, whose day ends when Google's does, at midnight Pacific time,
+  and what a visitor's runs and links ask counts for that visitor (`VisitorShare`). Once
+  they've had a tenth of the day, Gemma is off for them, and the other layers decide.
 
 A limit for everyone is itself a way to shut everyone out: a few visitors who each take
 all they may would use it up. So the last quarter of each (KEPT) is for visitors whose
@@ -231,17 +235,28 @@ class AtOnce:
                 del counts[name]
 
 
+def utc_midnight(now: float) -> float:
+    """When the UTC day that `now` is in ends."""
+    return (now // DAY + 1) * DAY
+
+
 class DailyBudget:
-    """Bytes sent today, against a limit: by everyone, by each visitor, and by each network.
-    A new UTC day starts from zero."""
+    """What was spent today, against a limit: by everyone, by each visitor, and by each
+    network. It counts bytes sent, or requests to Gemma. A new day starts from zero, and
+    `ends` says when the day of a moment ends: the UTC day, unless it's given."""
 
     def __init__(
-        self, limit: int, clock: Callable[[], float] = time.time, max_keys: int = MAX_KEYS
+        self,
+        limit: int,
+        clock: Callable[[], float] = time.time,
+        max_keys: int = MAX_KEYS,
+        ends: Callable[[float], float] = utc_midnight,
     ) -> None:
         self.limit = limit
         self.clock = clock
         self.max_keys = max_keys
-        self._day = self._today()
+        self.ends = ends
+        self._day_ends = ends(clock())
         self.used = 0
         self._visitors: OrderedDict[str, int] = OrderedDict()  # last seen last
         self._networks: OrderedDict[str, int] = OrderedDict()
@@ -274,21 +289,32 @@ class DailyBudget:
         return self.exhausted() or self.share_used(key)
 
     def seconds_left_today(self) -> int:
-        return int((self._day + 1) * DAY - self.clock())
+        return int(self._day_ends - self.clock())
 
     def snapshot(self) -> dict[str, int]:
         self._roll()
         return {"used": self.used, "limit": self.limit}
 
-    def _today(self) -> int:
-        return int(self.clock() // DAY)
-
     def _roll(self) -> None:
-        today = self._today()
-        if today != self._day:
-            self._day, self.used = today, 0
+        ends = self.ends(self.clock())
+        if ends != self._day_ends:
+            self._day_ends, self.used = ends, 0
             self._visitors.clear()
             self._networks.clear()
+
+
+@dataclass(frozen=True, slots=True)
+class VisitorShare:
+    """A visitor's part of a day's budget, for whatever spends it on their behalf."""
+
+    budget: DailyBudget
+    key: str
+
+    def over(self) -> bool:
+        return self.budget.share_used(self.key)
+
+    def spend(self) -> None:
+        self.budget.spend(1, self.key)
 
 
 def visitor(scope: Scope, links: Links, behind_cloudflare: bool) -> str:

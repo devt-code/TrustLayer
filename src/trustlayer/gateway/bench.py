@@ -60,7 +60,13 @@ from trustlayer.gateway.config import ServerSpec
 from trustlayer.gateway.guard import LAYERS, Guard
 from trustlayer.gateway.server import build_gateway, upstream_client
 from trustlayer.gateway.testrange import DEMO, range_servers
-from trustlayer.judge.client import DEFAULT_MODEL, KEY_VARIABLE, Backend, GeminiBackend
+from trustlayer.judge.client import (
+    DEFAULT_MODEL,
+    KEY_VARIABLE,
+    Backend,
+    GeminiBackend,
+    failed_attempts,
+)
 from trustlayer.judge.fake import FakeModel
 from trustlayer.judge.prompts import shown_result
 from trustlayer.judge.service import BATCHED, Judged, JudgeService
@@ -405,10 +411,18 @@ def _live() -> int:
             file=sys.stderr,
         )
         return 2
-    found = asyncio.run(measure_judge(LIVE_RUNS, think=LIVE_THINK, model=GeminiBackend, warmup=0))
+    made: list[GeminiBackend] = []
+
+    def make() -> GeminiBackend:
+        made.append(GeminiBackend())
+        return made[-1]
+
+    found = asyncio.run(measure_judge(LIVE_RUNS, think=LIVE_THINK, model=make, warmup=0))
     print(judge_summary(found, f"{DEFAULT_MODEL} through the Gemini API", LIVE_THINK))
     print()
-    print(batch_summary(asyncio.run(batch_check(GeminiBackend()))))
+    print(batch_summary(asyncio.run(batch_check(make()))))
+    if failed := failed_attempts(*made):
+        print(failed)
     return 0
 
 

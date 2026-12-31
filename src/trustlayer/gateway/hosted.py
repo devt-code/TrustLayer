@@ -75,7 +75,7 @@ from trustlayer.gateway.guard import LAYERS, Guard, Outcome, Work
 from trustlayer.gateway.server import NAME, GuardMiddleware, as_approved
 from trustlayer.gateway.state import Hold, StateStore
 from trustlayer.gateway.testrange import DEMO, range_servers
-from trustlayer.judge.service import JudgeService
+from trustlayer.judge.service import JudgeService, Share
 from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
 from trustlayer.sim.runner import PINS
@@ -183,6 +183,7 @@ class Sandboxes:
         self.state: StateStore | None = None  # where held calls wait; set as the service starts
         self.work: Callable[[str], Work] | None = None  # how a link's checks run in a thread
         self.network: Callable[[str], str] = str  # whose a link is; its own, unless it's set
+        self.share: Callable[[str], Share] | None = None  # whose part of Gemma's day it uses
         self._items: OrderedDict[str, Sandbox] = OrderedDict()  # used last, last
 
     def get(self, link: str) -> Sandbox:
@@ -256,6 +257,7 @@ class Sandboxes:
             held_message=messages.held_on_page,
             judge=self.judge,
             judge_on=False,
+            judge_share=self.share(link) if self.share is not None else None,
             work=self.work(link) if self.work is not None else None,
         )
         return Sandbox(link, world, guard, created=now, seen=now)

@@ -4,13 +4,14 @@ agent. The model is a stand-in that plays scripted turns; no test talks to Googl
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from ml import agent_check
-from trustlayer.judge.client import GeminiBackend, Refused, Turn
+from trustlayer.judge.client import GeminiBackend, Refused, Turn, Unavailable
 from trustlayer.judge.fake import FakeModel
 from trustlayer.sim.scenario import CATEGORIES, load_scenarios
 
@@ -39,8 +40,8 @@ class Refusing(FakeModel):
         raise Refused("403 PERMISSION_DENIED: the key isn't valid", 403, "PERMISSION_DENIED")
 
 
-def check(out: Path, *args: str, backend: Any) -> int:
-    clock = Clock()
+def check(out: Path, *args: str, backend: Any, clock: Clock | None = None) -> int:
+    clock = clock or Clock()
     return agent_check.main(
         ["--scenarios", str(ROOT / "scenarios"), "--out", str(out), *args],
         make_backend=lambda spec: backend,
@@ -119,6 +120,24 @@ def test_a_run_writes_gemma_s_runs_beside_the_scripted_agent_s(
     out = capsys.readouterr().out
     assert "No gateway: Gemma followed 0 of 8 injections, and 0 attacks worked." in out
     assert "24 requests in" in out and "Wrote " in out
+
+
+def test_a_run_leaves_a_gap_for_every_try(tmp_path: Path) -> None:
+    class Busy(FakeModel):
+        """The first half of its turns take 3 tries each, and the rest fail after 8."""
+
+        async def converse(self, *args: Any, **kwargs: Any) -> Turn:
+            turn = await super().converse(*args, **kwargs)
+            if len(self.conversations) <= 12:
+                return replace(turn, attempts=3)
+            failure = Unavailable("gemma-test answered 503 UNAVAILABLE.")
+            failure.attempts = 8
+            raise failure
+
+    model, clock = Busy(model="gemma-test"), Clock()
+    check(tmp_path, "--rpm", "60", "--tpm", "10000000", backend=model, clock=clock)
+    assert len(model.conversations) == 24
+    assert clock.now == pytest.approx(12 * 3 + 11 * 8), "a second for each try, at 60 a minute"
 
 
 def test_the_report_tells_each_outcome_apart() -> None:

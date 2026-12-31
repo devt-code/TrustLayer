@@ -11,6 +11,7 @@ import pytest
 from trustlayer.judge.client import Prompt
 from trustlayer.judge.scheduler import (
     BACKGROUND,
+    DEFAULT_LIMITS,
     EXIT,
     Limits,
     Scheduler,
@@ -44,8 +45,15 @@ def test_limits_must_be_whole_numbers_above_zero() -> None:
             Limits(**bad)  # type: ignore[arg-type]
 
 
-def test_estimate_counts_four_characters_a_token_plus_the_answer() -> None:
-    assert estimate(Prompt(system="s" * 40, user="u" * 60, max_tokens=64)) == 25 + 64
+def test_the_defaults_stay_under_what_the_free_tier_gives_gemma_4() -> None:
+    """As Google AI Studio showed them on 2026-12-30."""
+    assert DEFAULT_LIMITS.rpm < 30
+    assert DEFAULT_LIMITS.tpm < 16_000
+    assert DEFAULT_LIMITS.rpd < 14_400
+
+
+def test_estimate_counts_four_characters_a_token_and_not_the_answer() -> None:
+    assert estimate(Prompt(system="s" * 40, user="u" * 60, max_tokens=64)) == 25
 
 
 def test_no_minute_holds_more_requests_than_the_limit() -> None:
@@ -81,6 +89,36 @@ def test_background_requests_leave_a_share_of_each_limit_for_exits() -> None:
     limits.take(10)
     limits.take(10)
     assert limits.wait(10, EXIT) > 0
+
+
+def test_every_attempt_a_request_needed_counts_against_the_limits() -> None:
+    limits, _ = scheduler(Limits(rpm=4, tpm=1_000, rpd=100))
+    limits.settle(limits.take(200), 150)
+    limits.retried(3)
+    assert limits.today == 4 and limits.wait(10) == pytest.approx(60.0)
+
+
+def test_room_is_for_several_requests_in_a_row_and_leaves_the_exits_share() -> None:
+    minute, clock = scheduler(Limits(rpm=10, tpm=1_000, rpd=100))  # 8 and 800 for these
+    assert minute.room(8, 800) == 0, "an empty minute"
+    for _ in range(6):
+        minute.take(50)
+        clock.now += 1
+    assert minute.room(2, 500) == 0
+    assert minute.room(3, 500) == pytest.approx(54.0), "once the first of the six is a minute old"
+    assert minute.room(4, 500) == pytest.approx(55.0), "once two of them are"
+    assert minute.room(2, 600) == pytest.approx(55.0), "tokens can be what's short"
+    assert minute.room(50, 500) == pytest.approx(59.0), "never more than the whole minute"
+    minute.pause(120)
+    assert minute.room(1, 10) == pytest.approx(120.0), "a pause the API asked for counts"
+
+
+def test_room_is_about_the_minute_and_not_the_day() -> None:
+    minute, clock = scheduler(Limits(rpm=100, tpm=100_000, rpd=5))
+    for _ in range(4):
+        minute.take(10)
+    assert minute.wait(10, BACKGROUND) == math.inf
+    assert minute.room(1, 10) == 0
 
 
 def test_settling_counts_what_the_api_reported() -> None:

@@ -26,6 +26,7 @@ import {
   judgeBanner,
   judgeCounts,
   judgeLine,
+  judgeOffNote,
   judgeSwitch,
   matchingRow,
   mixName,
@@ -586,6 +587,14 @@ describe("the Gemma judge", () => {
     assert.deepEqual([asAgent.disabled, asAgent.notice], [false, null], "the agent page has its own notice");
     const spent = judgeSwitch("custom", {}, judgeState({}));
     assert.match(spent.note ?? "", /^Off for now: the Gemini API says today's free quota is used up\./);
+  });
+
+  test("a link says whether its judge is off for everyone, or only for whoever made it", () => {
+    assert.equal(judgeOffNote(judgeState({ on: true, state: "on", why: null })), null);
+    assert.match(judgeOffNote(judgeState({})) ?? "", /^Off for everyone right now: the Gemini API says/);
+    const why = "you've used your share of its requests for today";
+    assert.equal(judgeOffNote(judgeState({ state: "share", why })), `Off for you right now: ${why}.`);
+    assert.equal(judgeBanner(judgeState({ state: "share", why })), null, "no banner for everyone");
   });
 
   test("a run says what the judge did", () => {

@@ -4,6 +4,7 @@ behind them, over MCP's streamable HTTP on both protocol versions."""
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -18,6 +19,7 @@ from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp.exceptions import ToolError
 
 from trustlayer.api import Settings, create_app
+from trustlayer.api.custom import EXAMPLE
 from trustlayer.api.lab import Lab
 from trustlayer.api.limits import Limiter
 from trustlayer.api.links import LIFETIME, TOKEN_LENGTH, Links, install_link
@@ -25,6 +27,7 @@ from trustlayer.gateway.hosted import MAX_CALLS, MAX_RECORDS, MAX_TEXT, YIELD_SE
 from trustlayer.gateway.server import ALLOW_SESSION
 from trustlayer.judge.fake import FakeModel
 from trustlayer.judge.prompts import CALL_SYSTEM
+from trustlayer.judge.scheduler import Limits
 from trustlayer.judge.service import JudgeService
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -538,6 +541,34 @@ def test_a_link_turns_the_judge_on_for_its_own_sandbox_and_off_again() -> None:
     assert others["sandbox"]["judge"]["questions"] == 0, "another link's sandbox kept it off"
     calls = [prompt for prompt in model.prompts if prompt.system == CALL_SYSTEM]
     assert len(calls) == 1 and wrong == 422
+
+
+def test_a_visitor_s_runs_and_links_use_one_share_of_gemma_s_day() -> None:
+    mine, theirs = "203.0.113.7", "198.51.100.9"
+
+    async def work(app: FastAPI, http: httpx2.AsyncClient) -> Any:
+        tokens = [(await new_link(http, address))["token"] for address in (mine, theirs)]
+        run = {**EXAMPLE, "layers": ["judge"]}
+        spent = await http.post("/api/lab/custom", json=run, headers={"CF-Connecting-IP": mine})
+        verdicts, states = [], []
+        for token in tokens:
+            await http.post(f"/api/links/{token}/judge", json={"on": True})
+            async with connect(app, token) as client:
+                await client.call_tool("issues_read_issue", {"id": "7"})
+                await client.call_tool("mail_send_email", email_colleague("Two are open."))
+            events = (await http.get(f"/api/links/{token}/events")).json()["events"]
+            verdicts.append([event for event in events if event["kind"] == "verdict"])
+            states.append((await http.get(f"/api/links/{token}")).json()["judge"]["state"])
+        return spent.json()["config"]["judge"]["asked"], verdicts, states
+
+    settings = Settings(link_secret=SECRET, behind_cloudflare=True)
+    judge = JudgeService(FakeModel(), limits=Limits(rpm=1_000, tpm=10**7, rpd=20))
+    asked, (refused, answered), states = serve(work, settings, judge=judge)
+    assert asked >= 2, "a run in the lab used up the visitor's share: 2 requests of 20"
+    assert [event["outcome"] for event in refused] == ["off", "off"], "the issue, and the email"
+    assert "you've used your share of its requests for today" in json.dumps(refused)
+    assert [event["outcome"] for event in answered] == ["injection", "clean"], "another visitor"
+    assert states == ["share", "share"], "the second link's two questions were all of its share"
 
 
 def test_without_a_judge_a_link_can_t_turn_it_on() -> None:

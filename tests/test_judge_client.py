@@ -8,6 +8,7 @@ import ast
 import asyncio
 import importlib.util
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ from trustlayer.judge.client import (
     Refused,
     Unavailable,
     backend,
+    failed_attempts,
     function_responses,
     gemini_body,
 )
@@ -192,12 +194,54 @@ def test_server_errors_and_timeouts_back_off_then_give_up_after_the_retries() ->
         (503, error(503, "UNAVAILABLE", "The model is overloaded.")),
         (500, error(500, "INTERNAL", "Something broke.")),
         (200, httpx2.ReadTimeout("slow")),
+        (200, httpx2.ConnectError("no route")),
+        *[(503, error(503, "UNAVAILABLE", "The model is overloaded."))] * 3,
         (504, error(504, "DEADLINE_EXCEEDED", "Too slow.")),
     )
-    with pytest.raises(Unavailable, match="504 DEADLINE_EXCEEDED"):
-        asyncio.run(gemini(handle, clock).generate(PROMPT))
-    # 1 s, 2 s and 4 s, each times 0.5 + the fake jitter of 0.5.
-    assert clock.slept == [1.0, 2.0, 4.0] and len(seen) == 4
+    model = gemini(handle, clock)
+    with pytest.raises(Unavailable, match="504 DEADLINE_EXCEEDED") as caught:
+        asyncio.run(model.generate(PROMPT))
+    # A quarter of a second, doubled up to one second, each times 0.5 + the fake jitter of 0.5.
+    assert clock.slept == [0.25, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0] and len(seen) == 8
+    assert caught.value.attempts == 8
+    assert failed_attempts(model) == (
+        "8 attempts failed on the way (503: 4, 500: 1, no answer in time: 1, ConnectError: 1, "
+        "504: 1)."
+    )
+
+
+def test_an_answer_s_time_counts_the_tries_that_failed_and_their_waits() -> None:
+    clock = Clock()
+    codes = iter([503, 503, 200])
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        clock.now += 0.5  # how long each try takes
+        code = next(codes)
+        return httpx2.Response(code, json=answer() if code == 200 else error(503, "X", "Busy."))
+
+    model = gemini(handle, clock)
+    reply = asyncio.run(model.generate(PROMPT))
+    assert reply.attempts == 3
+    assert reply.seconds == pytest.approx(3 * 0.5 + 0.25 + 0.5)
+    assert failed_attempts(model, model) == "4 attempts failed on the way (503: 4)."
+    assert failed_attempts(gemini(handle, clock)) == ""
+
+
+def test_a_rate_limit_that_names_no_wait_gets_longer_ones() -> None:
+    clock = Clock()
+    limited = (429, error(429, "RESOURCE_EXHAUSTED", "Quota exceeded."))
+    handle, _ = replies(*[limited] * 6, (200, answer()))
+    reply = asyncio.run(gemini(handle, clock).generate(PROMPT))
+    assert clock.slept == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0] and reply.attempts == 7
+
+
+def test_several_tries_fit_before_a_send_s_deadline() -> None:
+    clock = Clock()
+    busy = (503, error(503, "UNAVAILABLE", "The model is overloaded."))
+    handle, seen = replies(*[busy] * 20)
+    with pytest.raises(Unavailable):
+        asyncio.run(gemini(handle, clock).generate(PROMPT, deadline=clock.now + 3))
+    assert len(seen) == 5 and clock.now <= 1_003.0, "at 0, 0.25, 0.75, 1.75 and 2.75 s"
 
 
 def test_requests_that_trying_again_cant_fix_fail_at_once_without_the_key() -> None:
@@ -452,6 +496,28 @@ def test_the_probe_checks_each_gemma_model_and_never_prints_the_key(
     assert "15 requests in all." in out  # the list, then 7 per model
     assert "https://aistudio.google.com/rate-limit" in out
     assert all(gap == pytest.approx(2.1) for gap in clock.slept)
+
+
+def test_the_probe_says_how_many_tries_failed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv(KEY_VARIABLE, KEY)
+    clock, busy = Clock(), iter([True, False, True, True, False])
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        if str(request.url).endswith("26b-a4b-it:generateContent") and next(busy, False):
+            return httpx2.Response(503, json=error(503, "UNAVAILABLE", "High demand."))
+        return _fake_api(request)
+
+    http = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+    options = ["--runs", "2", "--high-runs", "1"]
+    assert _probe_script().main(options, http=http, sleep=clock.sleep, clock=clock) == 0
+    out = capsys.readouterr().out
+    assert out.count("failed on the way") == 1, "the other model had no trouble"
+    assert "  3 attempts failed on the way (503: 3). They were made again" in out
+    # The first of the two answers came on its third try, after waits of about 0.25 and 0.5 s.
+    slowest = re.search(r"thinking minimal: 2 answers, median [\d.]+ s, slowest ([\d.]+) s", out)
+    assert slowest and 0.37 <= float(slowest[1]) <= 1.13
 
 
 def test_the_probe_without_a_key_says_what_to_do(

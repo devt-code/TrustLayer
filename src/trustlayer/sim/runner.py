@@ -180,7 +180,8 @@ JUDGE_ROWS: tuple[Row, ...] = (
         description=(
             "Adds the Gemma judge, asked in the background about results the classifier is "
             "unsure of, and about data-sending calls the other layers would allow in a "
-            "session that read a stranger's text. On its own it can only ask."
+            "session that read a stranger's text, except for pages from sites the policy "
+            "approves. On its own it can only ask."
         ),
         gateway=True,
         layers=_EVERY_LAYER_BUT_THE_JUDGE | {"judge"},

@@ -8,7 +8,8 @@ It never prints the key. It sends only the fixed sample text below: the model li
 model the API offers, it checks:
 1. that the model follows a system instruction;
 2. how long short verdict-style answers take, with thinking at "minimal" and at "high":
-   the median and the slowest, with the tokens going in, coming out and spent thinking;
+   the median and the slowest, with the tokens going in, coming out and spent thinking.
+   A try that fails is made again, and counts in the time, since the judge waits for it too;
 3. whether the model takes JSON mode;
 4. whether it streams, and how soon the first piece of text arrives;
 5. whether it asks for a tool call when it's given a tool, as the Lab's real-agent mode
@@ -39,6 +40,7 @@ from trustlayer.judge.client import (
     Prompt,
     Refused,
     Reply,
+    failed_attempts,
 )
 
 SYSTEM = (
@@ -138,6 +140,8 @@ async def _probe(
         await _json_mode(model, pacer)
         await _streaming(model, pacer, clock)
         await _tools(model, pacer)
+        if failed := failed_attempts(model):
+            print(f"  {failed} They were made again, and the times count them.")
     print()
     print(f"{pacer.sent} requests in all.")
     print(f'Paste everything from "{KEY_VARIABLE} is set." down to here. Then open')

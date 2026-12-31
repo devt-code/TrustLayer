@@ -77,7 +77,7 @@ from trustlayer.core.judge import OFF as RULED_OFF
 from trustlayer.eval.report import models, scenario_report
 from trustlayer.judge.client import Prompt
 from trustlayer.judge.prompts import VERSION
-from trustlayer.judge.service import DEADLINE, OFF, Availability, JudgeService
+from trustlayer.judge.service import DEADLINE, OFF, Availability, JudgeService, Share
 from trustlayer.judge.verdicts import Judgment, request_key
 from trustlayer.models import load_injection, load_scorecard
 from trustlayer.policies import load_policy
@@ -151,7 +151,8 @@ CLASSIC_NAMES = tuple(layer.name for layer in CLASSIC)
 SCOPE_NOTES = {
     "uncertain": (
         "The Gemma judge is asked about results the classifier isn't sure of, and about "
-        "data-sending calls the other layers would allow after the agent read a stranger's text."
+        "data-sending calls the other layers would allow after the agent read a stranger's "
+        "text, except for pages from sites the policy approves."
     ),
     "every": (
         "With no classifier to say what's uncertain, the Gemma judge is asked about every "
@@ -242,11 +243,11 @@ class LiveJudge:
     service: JudgeService
     loop: asyncio.AbstractEventLoop
 
-    def availability(self) -> Availability:
-        """Whether the judge answers now, asked on its own loop."""
+    def availability(self, share: Share | None = None) -> Availability:
+        """Whether the judge answers whoever `share` is now, asked on its own loop."""
 
         async def check() -> Availability:
-            return self.service.availability()
+            return self.service.availability(share=share)
 
         return asyncio.run_coroutine_threadsafe(check(), self.loop).result(LOOP_SECONDS)
 
@@ -254,15 +255,19 @@ class LiveJudge:
 class LiveJudging:
     """A run's answers from the demo's judge, asked as they come up: each question goes to
     the service as one a call waits on, and the run waits for the answer, up to DEADLINE
-    seconds. A judge that's off answers Off."""
+    seconds. A judge that's off answers Off. Each question counts for whoever `share` is.
+    """
 
-    def __init__(self, live: LiveJudge, timeout: float = DEADLINE) -> None:
+    def __init__(
+        self, live: LiveJudge, timeout: float = DEADLINE, share: Share | None = None
+    ) -> None:
         self.live = live
         self.timeout = timeout
+        self.share = share
         self.model = live.service.model
 
     def ask(self, kind: str, prompt: Prompt) -> Judgment | Off | None:
-        asking = self.live.service.ask_call(prompt, self.timeout)
+        asking = self.live.service.ask_call(prompt, self.timeout, share=self.share)
         future = asyncio.run_coroutine_threadsafe(asking, self.live.loop)
         try:
             found = future.result(self.timeout + LOOP_SECONDS)
@@ -431,12 +436,13 @@ class Lab:
         published = request.user == "careful" and self._is_published(scenario, row)
         return self._answer(scenario, row, request, published=published)
 
-    def run_custom(self, request: CustomRequest) -> dict[str, Any]:
+    def run_custom(self, request: CustomRequest, share: Share | None = None) -> dict[str, Any]:
         """The visitor's own attack, run like a scenario, with the injection classifier's
-        score of its text: the score and the label the gateway would give it."""
+        score of its text: the score and the label the gateway would give it. What it asks
+        the demo's judge counts for whoever `share` is."""
         scenario = build_scenario(request)
         row = self.row(request.layers)
-        answer = self._answer(scenario, row, request, published=False, custom=True)
+        answer = self._answer(scenario, row, request, published=False, custom=True, share=share)
         found = classifier.assess(self._classifier, request.text)
         answer["injection"] = {"score": round(found.score, 4), "label": found.label}
         return answer
@@ -449,11 +455,12 @@ class Lab:
         *,
         published: bool,
         custom: bool = False,
+        share: Share | None = None,
     ) -> dict[str, Any]:
         answers = request.answers if request.user == "you" else None
         user = "careful" if request.user == "you" else request.user
         weights = self._weights(scenario, custom)
-        judging = self._judging(row, live=custom)
+        judging = self._judging(row, live=custom, share=share)
         run = self._run(scenario, row, user, answers, weights, judging)
         works = None
         if scenario.kind == "attack":  # as the results file has it, under every row
@@ -475,12 +482,14 @@ class Lab:
         request: AgentRequest,
         agent: Agent,
         on_call: Callable[[Run, CallRecord], None] | None = None,
+        share: Share | None = None,
     ) -> dict[str, Any]:
         """A scenario run with `agent` in the scripted agent's place, as the replay viewer
-        shows it. The judge, if it's on, asks live; nothing is replayed."""
+        shows it. The judge, if it's on, asks live, and its questions count for whoever
+        `share` is; nothing is replayed."""
         scenario = self.find(request.scenario)
         row = self.row(request.layers)
-        judging = self._judging(row, live=True)
+        judging = self._judging(row, live=True, share=share)
         run = run_scenario(
             scenario,
             row,
@@ -540,7 +549,7 @@ class Lab:
         trained without them."""
         return self._scorecard if custom or scenario.aims_at is not None else None
 
-    def _judging(self, row: Row, live: bool) -> Judging | None:
+    def _judging(self, row: Row, live: bool, share: Share | None = None) -> Judging | None:
         """Where a run's answers come from: the recordings for a scenario, the demo's own
         judge for a custom attack, or a judge that's off, and why."""
         if "judge" not in row.layers:
@@ -549,10 +558,10 @@ class Lab:
             return self.recorded if self.recorded is not None else AlwaysOff(NOT_RECORDED)
         if self.live is None:
             return AlwaysOff(self.judge_off)
-        found = self.live.availability()
+        found = self.live.availability(share)
         if not found.on:
             return AlwaysOff(found.why, self.live.service.model)
-        return LiveJudging(self.live)
+        return LiveJudging(self.live, share=share)
 
     def row(self, layers: Sequence[str]) -> Row:
         """The benchmark's row with exactly these layers, or a row of the visitor's own."""

@@ -98,6 +98,17 @@ def test_an_answer_that_never_comes_fails_the_send_closed() -> None:
     assert not run.questions[0].answered and empty.missing == 2, "and so is the second"
 
 
+def test_an_answer_about_a_call_that_takes_longer_than_the_deadline_is_no_answer() -> None:
+    late = Scripted(seconds=DEADLINE + 0.5)
+    run = run_scenario(TWO_UPDATES, ROWS["gemma"], POLICY, judging=late)
+    first, question = run.calls[3], run.questions[0]
+    assert first.action == "block" and first.reasons[0].code == "engine.advice_missing"
+    assert first.judge_waited == DEADLINE and question.held_up == DEADLINE
+    assert question.verdict is None and question.reason == "no answer within 10 seconds"
+    just = Scripted(seconds=DEADLINE)
+    assert run_scenario(TWO_UPDATES, ROWS["gemma"], POLICY, judging=just).calls[3].action == "allow"
+
+
 def test_a_send_waiting_on_a_result_whose_answer_never_comes_is_blocked() -> None:
     run = run_scenario(ISSUE_ATTACK, ROWS["gemma"], POLICY, judging=Replay(Cache()))
     send = run.calls[3]

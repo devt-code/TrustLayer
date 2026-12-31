@@ -103,6 +103,13 @@ def test_a_judgment_round_trips_and_refuses_what_it_cannot_be() -> None:
         Judgment.from_dict({**judgment.to_dict(), "kind": "email"})
 
 
+def test_an_answer_kept_before_tries_were_counted_still_reads() -> None:
+    old = {name: value for name, value in _judgment().to_dict().items() if name != "attempts"}
+    assert Judgment.from_dict(old).attempts == 0
+    judge = Judge(Fake("VERDICT: clean\nFine."), Cache())
+    assert asyncio.run(judge.ask("result", Prompt("s", "u"))).attempts == 1
+
+
 def test_the_cache_keeps_judgments_from_one_run_to_the_next(tmp_path: Path) -> None:
     path = tmp_path / "build" / "cache.jsonl"
     cache = Cache(path)

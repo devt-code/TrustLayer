@@ -22,6 +22,7 @@ import {
   eventView,
   eventsAfter,
   judgeCounts,
+  judgeOffNote,
   parseReason,
   previewArgument,
   repeatOf,
@@ -520,6 +521,7 @@ function JudgePanel(props: { state: LinkState; busy: boolean; onSwitch: (on: boo
   const mine = state.sandbox?.judge ?? null;
   const on = mine?.on ?? false;
   const missing = !service || service.state === "no_key" || service.state === "switched_off";
+  const offNow = service ? judgeOffNote(service) : null;
   return (
     <div className="judge-panel">
       <div className="judge-panel-head">
@@ -545,7 +547,7 @@ function JudgePanel(props: { state: LinkState; busy: boolean; onSwitch: (on: boo
               <span>{JUDGE_NOTICE_LINK}</span>
             </p>
           )}
-          {!service.on && service.why && <p className="field-note">Off for everyone right now: {service.why}.</p>}
+          {offNow && <p className="field-note">{offNow}</p>}
           <button type="button" className="btn-secondary" disabled={busy} onClick={() => onSwitch(!on)}>
             {on ? "Turn it off" : "Turn it on"}
           </button>

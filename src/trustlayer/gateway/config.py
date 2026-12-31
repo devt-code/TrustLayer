@@ -26,7 +26,7 @@ GEMINI_API_KEY environment variable. `true` takes the defaults; an object can se
 model, the project's rate limits (`rpm`, `tpm`, `rpd`) and the seconds a data-sending call
 waits for the judge (`deadline`):
 
-    "judge": {"model": "gemma-4-26b-a4b-it", "rpm": 15, "tpm": 15000, "rpd": 1000}
+    "judge": {"model": "gemma-4-26b-a4b-it", "rpm": 28, "tpm": 15000, "rpd": 14000}
 
 This module reads files, so it's shell code.
 """

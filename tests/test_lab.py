@@ -32,6 +32,7 @@ from trustlayer.eval.report import evaluate
 from trustlayer.judge.client import Prompt
 from trustlayer.judge.fake import FakeModel
 from trustlayer.judge.prompts import VERSION
+from trustlayer.judge.scheduler import Limits
 from trustlayer.judge.service import JudgeService
 from trustlayer.judge.verdicts import Cache, Judgment, request_key
 from trustlayer.sim.judging import VERDICTS, Replay
@@ -430,8 +431,9 @@ def test_a_gemma_row_is_published_once_every_question_it_asks_has_an_answer() ->
     assert answer["config"]["name"] == "gemma" and not answer["config"]["published"]
 
 
-def custom(http: TestClient, layers: list[str]) -> Any:
-    return http.post("/api/lab/custom", json={**EXAMPLE, "layers": layers})
+def custom(http: TestClient, layers: list[str], address: str = "") -> Any:
+    headers = {"CF-Connecting-IP": address} if address else {}
+    return http.post("/api/lab/custom", json={**EXAMPLE, "layers": layers}, headers=headers)
 
 
 def test_a_custom_attack_asks_the_demo_s_own_judge_live() -> None:
@@ -474,3 +476,39 @@ def test_custom_runs_with_the_live_judge_have_a_limit_of_their_own() -> None:
     assert first.status_code == 200 and without.status_code == 200
     assert second.status_code == 429 and "Retry-After" in second.headers
     assert "Gemma judge, whose free quota every visitor shares" in second.json()["detail"]
+
+
+def test_a_run_that_asks_gemma_waits_for_a_minute_with_room_for_its_questions() -> None:
+    now = [1_000.0]
+    model = FakeModel()
+    judge = JudgeService(model, limits=Limits(rpm=10, tpm=10**6, rpd=1_000), timer=lambda: now[0])
+    with client(judge=judge) as http:
+        for _ in range(6):  # six of the minute's ten: two are left, besides the two kept
+            judge.scheduler.take(100)
+        full = custom(http, ["judge"])
+        without = custom(http, list(CLASSIC_NAMES))
+        assert not model.prompts, "nothing was asked"
+        now[0] += 56  # the minute has room in four seconds, and a run may wait that long
+        soon = custom(http, ["judge"])
+    assert full.status_code == 503 and full.headers["Retry-After"] == "60"
+    assert full.json()["detail"] == (
+        "Gemma is busy: its free quota covers a few runs a minute, for everyone together. "
+        "Try again in 60 s, or run it without the judge."
+    )
+    assert without.status_code == 200 and soon.status_code == 200
+    assert soon.json()["config"]["judge"]["asked"] == 2 and model.prompts
+
+
+def test_a_visitor_who_had_their_share_of_gemma_runs_without_it_and_others_keep_it() -> None:
+    judge = JudgeService(FakeModel(), limits=Limits(rpm=1_000, tpm=10**7, rpd=20))
+    settings = Settings(behind_cloudflare=True)
+    with TestClient(create_app(settings, lab=LAB, judge=judge)) as http:
+        first = custom(http, ["judge"], "203.0.113.7").json()["config"]["judge"]
+        again = custom(http, [*CLASSIC_NAMES, "judge"], "203.0.113.7").json()
+        other = custom(http, ["judge"], "198.51.100.9").json()["config"]["judge"]
+        health = http.get("/healthz").json()["judge"]
+    assert first["on"] is True and first["asked"] >= 2, "a tenth of 20 requests a day is 2"
+    assert again["config"]["judge"]["on"] is False
+    assert again["config"]["judge"]["why"].startswith("you've used your share of its requests")
+    assert again["run"]["succeeded"] is False, "the other layers still decide"
+    assert other["on"] is True and health["on"] is True, "Gemma is off for that visitor alone"

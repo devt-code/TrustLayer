@@ -47,6 +47,7 @@ from trustlayer.judge.client import (
     Refused,
     Turn,
     Unavailable,
+    failed_attempts,
 )
 from trustlayer.policies import load_policy
 from trustlayer.sim.model_agent import ModelAgent
@@ -268,23 +269,24 @@ async def _main(
             raise Stop(state["stopped"])
         declared = [[f.name, f.description, f.parameters] for f in functions]
         size = len(system) + len(json.dumps(contents)) + len(json.dumps(declared, default=str))
-        await pacer.wait(size // 4 + MAX_TOKENS)
+        await pacer.wait(size // 4)
         state["sent"] += 1
         deadline = time.monotonic() + TURN_SECONDS  # on the backend's own clock
         try:
             found: Turn = await model.converse(
                 system, contents, functions, max_tokens=MAX_TOKENS, deadline=deadline
             )
-        except RateLimited as exc:
-            if exc.daily:
+        except ModelError as exc:
+            pacer.retried(exc.attempts - 1)
+            if isinstance(exc, RateLimited) and exc.daily:
                 state["stopped"] = "the day's quota"
-            raise
-        except Refused as exc:
-            state["stopped"] = f"a refusal ({exc.status} {exc.reason})"
-            state["refused"] = True
+            if isinstance(exc, Refused):
+                state["stopped"] = f"a refusal ({exc.status} {exc.reason})"
+                state["refused"] = True
             raise
         state["answered"] += 1
-        pacer.settle(found.input_tokens + found.output_tokens + found.thought_tokens)
+        pacer.settle(found.input_tokens)
+        pacer.retried(found.attempts - 1)
         return found
 
     def ask(system: str, contents: list[dict[str, Any]], functions: list[Function]) -> Turn:
@@ -317,6 +319,8 @@ async def _main(
     print(f"Every layer: {full['succeeded']} of {full['runs']} attacks worked.")
     print(f"Normal tasks with every layer: {normal['succeeded']} of {normal['runs']} done.")
     print(f"{state['sent']} requests in {time.perf_counter() - started:.0f} s.")
+    if failed := failed_attempts(model):
+        print(failed)
     if state["stopped"]:
         print(f"Stopped early: {state['stopped']}.")
     print(f"Wrote {args.out / 'agent.md'} and agent.json.")
@@ -338,7 +342,7 @@ def main(
     parser.add_argument("--model", default=f"gemini:{DEFAULT_MODEL}", help="gemini:<model>")
     parser.add_argument("--budget", type=int, default=BUDGET, help="requests this run may send")
     parser.add_argument("--rpm", type=float, default=RPM, help="requests a minute, at most")
-    parser.add_argument("--tpm", type=int, default=TPM, help="tokens a minute, at most")
+    parser.add_argument("--tpm", type=int, default=TPM, help="input tokens a minute, at most")
     parser.add_argument("--plan", action="store_true", help="show what it would run, and stop")
     args = parser.parse_args(argv)
 

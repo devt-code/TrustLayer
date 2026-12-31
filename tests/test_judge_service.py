@@ -7,12 +7,13 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import pytest
 
 from trustlayer.core.events import ToolCall
-from trustlayer.judge.client import Prompt, RateLimited, Refused, Reply
+from trustlayer.judge.client import Prompt, RateLimited, Refused, Reply, Unavailable
 from trustlayer.judge.prompts import CALL_SYSTEM, Read, call_prompt, shown_result
 from trustlayer.judge.scheduler import BACKGROUND, Limits
 from trustlayer.judge.service import (
@@ -324,6 +325,32 @@ def test_a_refusal_about_one_request_fails_it_and_the_judge_stays_on() -> None:
     assert (found.verdict, found.how) == (None, FAILED) and on and "400" in problem
 
 
+def test_every_try_counts_toward_the_day_whether_it_ends_in_an_answer_or_not() -> None:
+    class Busy(Model):
+        async def generate(self, prompt: Prompt, deadline: float | None = None) -> Reply:
+            return replace(await super().generate(prompt, deadline), attempts=3)
+
+    async def go() -> tuple[list[int], list[Judged]]:
+        model = Busy()
+        service = JudgeService(model)
+        found = [await ask(service, "One.").future]
+        today = [service.scheduler.today]
+        for text, error, attempts in (
+            ("Two.", Unavailable("test-gemma answered 503 UNAVAILABLE."), 8),
+            ("Three.", RateLimited("test-gemma hit a rate limit.", 5.0, daily=False), 4),
+        ):
+            model.error = error
+            model.error.attempts = attempts
+            found.append(await ask(service, text).future)
+            today.append(service.scheduler.today)
+        await service.aclose()
+        return today, found
+
+    today, found = run(go)
+    assert today == [3, 3 + 8, 3 + 8 + 4]
+    assert [judged.how for judged in found] == [ASKED, FAILED, FAILED]
+
+
 def test_a_call_question_not_answered_in_time_is_late_and_its_answer_kept() -> None:
     async def go() -> tuple[Judged, Judged]:
         model = Model(hold_calls=True)
@@ -408,7 +435,116 @@ def test_background_questions_stop_short_of_the_day_s_limit_and_exits_still_go()
     assert call.verdict == "injection", "the last of the day's requests is kept for a call"
 
 
+def test_what_the_model_writes_does_not_count_against_the_minute() -> None:
+    class Talkative(Model):
+        async def generate(self, prompt: Prompt, deadline: float | None = None) -> Reply:
+            reply = await super().generate(prompt, deadline)
+            return replace(reply, input_tokens=300, output_tokens=50_000)
+
+    async def go() -> tuple[float, float, int]:
+        service = JudgeService(Talkative(), limits=Limits(rpm=100, tpm=1_000, rpd=100))
+        await ask(service, "One text.").future
+        fits, too_much = service.scheduler.wait(700), service.scheduler.wait(701)
+        await service.aclose()
+        return fits, too_much, service.counts["tokens"]
+
+    fits, too_much, tokens = run(go)
+    assert fits == 0 and too_much > 0, "Google's limit is on what goes in: 300 of 1,000 so far"
+    assert tokens == 50_300, "the count of what was used still has everything"
+
+
+# A visitor's share
+
+
+class Part:
+    """Someone's part of the day: `most` requests."""
+
+    def __init__(self, most: int) -> None:
+        self.most = most
+        self.spent = 0
+
+    def over(self) -> bool:
+        return self.spent >= self.most
+
+    def spend(self) -> None:
+        self.spent += 1
+
+
+def test_a_share_counts_what_goes_out_and_ends_for_that_visitor_alone(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from trustlayer.judge.fake import FakeModel
+
+    prompt = call_prompt(SEND, [Read("issues.read_issue(id=7)", ATTACK)])
+    page = ("a page", "Opening hours: 9 to 5.")
+
+    async def go() -> dict[str, Any]:
+        service = JudgeService(FakeModel(turns=["Done."]))
+        mine, theirs = Part(3), Part(3)
+        found: dict[str, Any] = {}
+        await service.ask_call(prompt, 1.0, share=mine)
+        await service.ask_call(prompt, 1.0, share=mine)  # answered from what's kept
+        await service.ask_result("a page", "Closed on Mondays.", share=mine).future
+        await service.converse("Be helpful.", [], [], timeout=5, share=mine)
+        found["spent"] = mine.spent
+        found["result"] = await service.ask_result(*page, share=mine).future
+        found["kept"] = await service.ask_call(prompt, 1.0, share=mine)
+        other = call_prompt(SEND, [Read("web.fetch(url=...)", ATTACK)])
+        found["call"] = await service.ask_call(other, 1.0, share=mine)
+        with pytest.raises(JudgeOff) as refused:
+            await service.converse("Be helpful.", [], [], timeout=5, share=mine)
+        found["turn"] = str(refused.value)
+        found["theirs"] = await service.ask_result(*page, share=theirs).future
+        found["states"] = [
+            service.availability(share=share).state for share in (mine, theirs, None)
+        ]
+        found["after"] = (mine.spent, theirs.spent)
+        await service.aclose()
+        return found
+
+    with caplog.at_level(logging.WARNING, logger="trustlayer.judge"):
+        found = run(go)
+    said = [record.getMessage() for record in caplog.records if record.name == "trustlayer.judge"]
+    why = "you've used your share of its requests for today; they start again at midnight"
+    assert found["spent"] == 3, "a call, a result and the agent's turn; a kept answer is free"
+    for refused in (found["result"], found["call"]):
+        assert refused.how == OFF and refused.reason.startswith(why)
+    assert found["turn"].startswith(why)
+    assert found["kept"].how == CACHED, "what's kept still answers"
+    assert found["theirs"].verdict == "clean"
+    assert found["states"] == ["share", "on", "on"] and found["after"] == (3, 1)
+    assert said == [], "the log says nothing: the judge is on, for everyone else"
+
+
 # The agent's turns
+
+
+def test_a_turn_counts_every_try_it_took_and_only_what_went_in() -> None:
+    from trustlayer.judge.fake import FakeModel
+
+    class Busy(FakeModel):
+        async def converse(self, *args: Any, **kwargs: Any) -> Any:
+            turn = await super().converse(*args, **kwargs)
+            if turn.text == "Broken.":
+                failure = Unavailable("fake-gemma answered 503 UNAVAILABLE.")
+                failure.attempts = 8
+                raise failure
+            return replace(turn, attempts=3, input_tokens=300, output_tokens=50_000)
+
+    async def go() -> tuple[int, float, float, int]:
+        limits = Limits(rpm=100, tpm=1_000, rpd=100)
+        service = JudgeService(Busy(turns=["Done.", "Broken."]), limits=limits)
+        await service.converse("Be helpful.", [], [], timeout=5)
+        answered = service.scheduler.today
+        fits, too_much = service.scheduler.wait(700), service.scheduler.wait(701)
+        with pytest.raises(Unavailable):
+            await service.converse("Be helpful.", [], [], timeout=5)
+        await service.aclose()
+        return answered, fits, too_much, service.scheduler.today
+
+    answered, fits, too_much, after = run(go)
+    assert answered == 3 and after == 3 + 8
+    assert fits == 0 and too_much > 0, "300 of the minute's 1,000 tokens went in"
 
 
 def test_the_agent_s_turns_share_the_judge_s_limits_as_background_requests() -> None:

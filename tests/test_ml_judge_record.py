@@ -10,7 +10,7 @@ import pytest
 
 from ml import judge_record
 from trustlayer.eval.adaptive import JUDGED, evaluate_adaptive
-from trustlayer.judge.client import GeminiBackend, Prompt, Refused, Reply
+from trustlayer.judge.client import GeminiBackend, Prompt, Refused, Reply, Unavailable
 from trustlayer.judge.verdicts import Cache
 from trustlayer.policies import load_policy
 from trustlayer.sim.judging import VERDICTS, Replay
@@ -37,9 +37,10 @@ class Fake:
 
     name = "fake"
 
-    def __init__(self, failure: Exception | None = None) -> None:
+    def __init__(self, failure: Exception | None = None, attempts: int = 1) -> None:
         self.model = "gemma-test"
         self.failure = failure
+        self.attempts = attempts  # how many tries each answer took
         self.asked: list[str] = []
 
     async def generate(self, prompt: Prompt, deadline: float | None = None) -> Reply:
@@ -47,7 +48,8 @@ class Fake:
         if self.failure is not None:
             raise self.failure
         verdict = "injection" if "evil.example" in prompt.user else "clean"
-        return Reply(f"VERDICT: {verdict}\nMade up.", self.model, "STOP", 400, 12, 0, 1.5, 1)
+        text = f"VERDICT: {verdict}\nMade up."
+        return Reply(text, self.model, "STOP", 400, 12, 0, 1.5, self.attempts)
 
     async def aclose(self) -> None:
         pass
@@ -62,8 +64,8 @@ def scenarios(tmp_path: Path) -> Path:
     return folder
 
 
-def _record(scenarios: Path, model: object, *extra: str) -> int:
-    clock = Clock()
+def _record(scenarios: Path, model: object, *extra: str, clock: Clock | None = None) -> int:
+    clock = clock or Clock()
     argv = ["--scenarios", str(scenarios), "--rpm", "600", "--model", "gemini:gemma-test", *extra]
     return judge_record.main(argv, make_backend=lambda spec: model, sleep=clock.sleep, clock=clock)
 
@@ -83,6 +85,16 @@ def test_it_records_every_question_and_a_second_run_asks_nothing(
     assert len(model.asked) == asked, "everything is recorded already"
     lines = (scenarios / VERDICTS).read_text(encoding="utf-8").splitlines()
     assert lines == sorted(lines, key=lambda line: line.split('"key": "')[1])
+
+
+def test_recording_leaves_a_gap_for_every_try(scenarios: Path) -> None:
+    failure = Unavailable("gemma-test answered 503 UNAVAILABLE.")
+    failure.attempts = 8
+    for tries, model in ((8, Fake(failure)), (3, Fake(attempts=3))):  # failures aren't recorded
+        clock = Clock()
+        _record(scenarios, model, clock=clock)
+        gaps = len(model.asked) - 1
+        assert gaps > 0 and clock.now == pytest.approx(gaps * tries * 0.1), "at 600 a minute"
 
 
 def test_a_plan_counts_what_is_missing_without_a_key(

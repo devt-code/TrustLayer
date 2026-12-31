@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from trustlayer.api import Settings, create_app
@@ -17,6 +18,7 @@ from trustlayer.api.agent import AgentRun, AgentRuns
 from trustlayer.api.lab import Lab
 from trustlayer.api.limits import Limiter
 from trustlayer.judge.fake import FakeModel
+from trustlayer.judge.scheduler import Limits, next_reset
 from trustlayer.judge.service import JudgeService
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -169,6 +171,18 @@ def test_a_run_is_refused_when_too_many_are_going_or_the_visitor_has_had_theirs(
     assert full.status_code == 429 and "the most at once" in full.json()["detail"]
 
 
+def test_a_run_waits_for_a_minute_with_room_for_its_first_turns() -> None:
+    model = FakeModel(turns=TASK)
+    judge = JudgeService(model)
+    with TestClient(create_app(Settings(gemini_key="k"), lab=LAB, judge=judge)) as http:
+        judge.scheduler.take(11_000)  # of the 12,000 tokens a minute has for the agent
+        full = http.post("/api/lab/agent", json={"scenario": OPENING})
+    assert full.status_code == 503 and 0 < int(full.headers["Retry-After"]) <= 60
+    assert full.json()["detail"].startswith("Gemma is busy: its free quota covers a few runs")
+    assert "without the judge" not in full.json()["detail"], "the agent is Gemma itself"
+    assert model.conversations == [], "nothing went to the model"
+
+
 def test_a_bad_request_or_an_unknown_scenario_is_refused_before_anything_starts() -> None:
     model = FakeModel(turns=TASK)
     with client(model) as http:
@@ -196,3 +210,24 @@ def test_a_run_that_breaks_ends_as_failed_without_what_it_held() -> None:
     last = page["events"][-1]
     assert last["event"] == "failed" and last["why"] == "the run broke (RuntimeError)"
     assert "TLCANARY" not in json.dumps(page)
+
+
+def test_the_agent_s_turns_use_the_visitor_s_share_of_gemma_s_day() -> None:
+    settings = Settings(link_secret="a test secret that is long enough", behind_cloudflare=True)
+    judge = JudgeService(FakeModel(turns=TASK * 2), limits=Limits(rpm=1_000, tpm=10**7, rpd=40))
+    mine, theirs = {"CF-Connecting-IP": "203.0.113.7"}, {"CF-Connecting-IP": "198.51.100.9"}
+    with TestClient(create_app(settings, lab=LAB, judge=judge)) as http:
+        first = http.post("/api/lab/agent", json={"scenario": OPENING}, headers=mine)
+        done = until_done(http, first.json()["id"])["events"][-1]
+        second = http.post("/api/lab/agent", json={"scenario": OPENING}, headers=mine)
+        other = http.post("/api/lab/agent", json={"scenario": OPENING}, headers=theirs)
+        until_done(http, other.json()["id"])
+    assert done["config"]["agent"]["turns"] == 4, "a tenth of 40 requests a day"
+    now = time.time()
+    assert second.status_code == 429
+    left = next_reset(now) - now  # Google's day ends at midnight Pacific time, not UTC
+    assert int(second.headers["Retry-After"]) == pytest.approx(left, abs=30)
+    assert second.json()["detail"].startswith(
+        "Gemma can't be the agent right now: you've used your share of its requests for today;"
+    )
+    assert other.status_code == 202

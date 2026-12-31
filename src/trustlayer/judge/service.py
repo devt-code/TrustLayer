@@ -34,6 +34,10 @@ off, comes back at once marked OFF: the guard lets the other layers decide alone
 step-down), rather than fail closed. The service logs when the judge goes off and when
 it's back.
 
+A service that many people share, like the demo, asks on someone's behalf (`Share`).
+Each question that goes to the model counts for them, and once they've had their part
+of the day, the judge is off for them alone. So one visitor can't use up everyone's day.
+
 Nothing here decides anything: the core does, with the answers (core/judge.py).
 """
 
@@ -51,7 +55,7 @@ from collections import Counter, OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol
 
 from trustlayer.judge.client import (
     Backend,
@@ -118,12 +122,22 @@ class JudgeOff(ModelError):
     """The model is off for this request, and nothing was sent. The message says why."""
 
 
+class Share(Protocol):
+    """Someone's part of the day's requests, on a service that many people share."""
+
+    def over(self) -> bool:
+        """Whether they've had their part of today."""
+
+    def spend(self) -> None:
+        """Count one more request that goes out for them."""
+
+
 @dataclass(frozen=True, slots=True)
 class Availability:
     """Whether the judge answers questions now. When it's off, `state` says why in a
-    word, "quota" (the day's requests are used up) or "refused" (the API refused its
-    key); `why` says it in words fit to show anyone; `until` is when it should be back,
-    on the wall clock."""
+    word: "quota" (the day's requests are used up), "share" (whoever asks has had their
+    part of them) or "refused" (the API refused its key). `why` says it in words fit to
+    show anyone, and `until` is when it should be back, on the wall clock."""
 
     on: bool
     state: str = "on"
@@ -207,15 +221,26 @@ class JudgeService:
     def call_key(self, prompt: Prompt) -> str:
         return request_key(self.model, prompt)
 
-    def availability(self, priority: str = EXIT) -> Availability:
-        """Whether a question of `priority` would be asked now, and if not, why."""
+    def availability(self, priority: str = EXIT, share: Share | None = None) -> Availability:
+        """Whether a question of `priority`, for whoever `share` is, would be asked now,
+        and if not, why."""
         found = self._off(priority)
         self._announce(found if priority == EXIT else self._off(EXIT))
+        if found.on and share is not None and share.over():
+            ends = self.scheduler.day_ends
+            why = (
+                "you've used your share of its requests for today; they start again at "
+                f"midnight Pacific time, {_utc(ends)}"
+            )
+            return Availability(False, "share", why, ends)
         return found
 
-    def ask_result(self, source: str, shown: str, *, urgent: bool = False) -> Pending:
+    def ask_result(
+        self, source: str, shown: str, *, urgent: bool = False, share: Share | None = None
+    ) -> Pending:
         """Ask about a result in the background. `source` is what returned it, masked, and
-        `shown` its text as prompts.shown_result gives it. `urgent`: a send waits on it."""
+        `shown` its text as prompts.shown_result gives it. `urgent`: a send waits on it.
+        `share`: whose request it is, on a shared service."""
         loop = asyncio.get_running_loop()
         key = self.result_key(shown)
         known = self._remembered(key)
@@ -229,7 +254,7 @@ class JudgeService:
             return Pending(key, item.future)
         if self._closed:
             return Pending(key, _done(loop, Judged(None, "the gateway is stopping", DROPPED)))
-        off = self.availability(EXIT if urgent else BACKGROUND)
+        off = self.availability(EXIT if urgent else BACKGROUND, share)
         if not off.on:
             self.counts[OFF] += 1
             return Pending(key, _done(loop, Judged(None, off.why, OFF)))
@@ -249,7 +274,7 @@ class JudgeService:
             source=source,
             shown=shown,
         )
-        self._enqueue(item)
+        self._enqueue(item, share)
         return Pending(key, item.future)
 
     def promote(self, pending: Pending) -> None:
@@ -258,9 +283,12 @@ class JudgeService:
         if item is not None:
             self._promote(item)
 
-    async def ask_call(self, prompt: Prompt, timeout: float) -> Judged:
+    async def ask_call(
+        self, prompt: Prompt, timeout: float, *, share: Share | None = None
+    ) -> Judged:
         """The answer about a call, waited for at most `timeout` seconds. An answer that
-        comes later is still kept, for when the same call comes back."""
+        comes later is still kept, for when the same call comes back. `share`: whose
+        request it is, on a shared service."""
         key = self.call_key(prompt)
         known = self._remembered(key)
         if known is not None:
@@ -271,7 +299,7 @@ class JudgeService:
             self._promote(item)
         elif self._closed:
             return Judged(None, "the gateway is stopping", DROPPED)
-        elif not (off := self.availability(EXIT)).on:
+        elif not (off := self.availability(EXIT, share)).on:
             self.counts[OFF] += 1
             return Judged(None, off.why, OFF)
         else:
@@ -286,7 +314,7 @@ class JudgeService:
                 priority=EXIT,
                 prompt=prompt,
             )
-            self._enqueue(item)
+            self._enqueue(item, share)
         try:
             async with asyncio.timeout(timeout):
                 return await asyncio.shield(item.future)
@@ -301,12 +329,14 @@ class JudgeService:
         *,
         timeout: float,
         max_tokens: int = AGENT_TOKENS,
+        share: Share | None = None,
     ) -> Turn:
         """One turn of a conversation with tools, for the Lab's real-agent mode, within the
         judge's limits as a background request, waited for at most `timeout` seconds,
-        rate-limit waits included. Raises JudgeOff while background requests are off, and
-        a ModelError when the turn fails."""
-        off = self.availability(BACKGROUND)
+        rate-limit waits included. `share`: whose request it is, on a shared service.
+        Raises JudgeOff while background requests are off, and a ModelError when the turn
+        fails."""
+        off = self.availability(BACKGROUND, share)
         if not off.on:
             raise JudgeOff(off.why)
         converse = getattr(self.backend, "converse", None)
@@ -317,7 +347,7 @@ class JudgeService:
             [function.name, function.description, function.parameters] for function in functions
         ]
         text = system + json.dumps([contents, declared], default=str)
-        tokens = len(text) // 4 + max_tokens
+        tokens = len(text) // 4
         while (wait := self.scheduler.wait(tokens, BACKGROUND)) > 0:
             if wait == math.inf:
                 raise JudgeOff(self.availability(BACKGROUND).why)
@@ -325,17 +355,21 @@ class JudgeService:
                 raise Unavailable(f"the rate limits would hold the agent's turn for {wait:.0f} s")
             await asyncio.sleep(wait)
         grant = self.scheduler.take(tokens)
+        if share is not None:
+            share.spend()
         try:
             async with asyncio.timeout(max(0.1, deadline - self.timer())):
                 turn: Turn = await converse(system, contents, functions, max_tokens=max_tokens)
         except TimeoutError:
             raise Unavailable(f"{self.model} didn't answer within {timeout:g} seconds") from None
-        except (RateLimited, Refused) as exc:
-            if self._noted(exc):
+        except ModelError as exc:
+            self.scheduler.retried(exc.attempts - 1)
+            if isinstance(exc, (RateLimited, Refused)) and self._noted(exc):
                 self.availability()  # the log says it's off
             raise
+        self.scheduler.settle(grant, turn.input_tokens or tokens)
+        self.scheduler.retried(turn.attempts - 1)
         used = turn.input_tokens + turn.output_tokens + turn.thought_tokens
-        self.scheduler.settle(grant, used or tokens)
         self.counts["agent_turns"] += 1
         self.counts["tokens"] += used or tokens
         return turn
@@ -369,7 +403,9 @@ class JudgeService:
 
     # Asking
 
-    def _enqueue(self, item: _Item) -> None:
+    def _enqueue(self, item: _Item, share: Share | None) -> None:
+        if share is not None:
+            share.spend()
         self._waiting[item.key] = item
         (self._exits if item.priority == EXIT else self._background).append(item)
         if self._worker is None or self._worker.done():
@@ -463,18 +499,21 @@ class JudgeService:
                 self._resolve(item, self._judged(item, None, "the gateway stopped", DROPPED))
             raise
         except (RateLimited, Refused) as exc:
+            self.scheduler.retried(exc.attempts - 1)
             if self._noted(exc):
                 self._turn_off(group)
             else:  # a limit for the minute, or a refusal about this request alone
                 self._fail(group, exc)
         except Exception as exc:  # any other model error, or a backend that broke
+            self.scheduler.retried(getattr(exc, "attempts", 1) - 1)
             self._fail(group, exc)
         else:
+            self.scheduler.retried(reply.attempts - 1)
             self.counts["requests"] += 1
             self.counts["texts"] += len(group)
             used = reply.input_tokens + reply.output_tokens + reply.thought_tokens
             self.counts["tokens"] += used or grant.tokens
-            self.scheduler.settle(grant, used or grant.tokens)
+            self.scheduler.settle(grant, reply.input_tokens or grant.tokens)
             if len(group) == 1:
                 verdicts = [parse(reply.text)]
                 how = ASKED

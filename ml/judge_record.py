@@ -38,6 +38,7 @@ from trustlayer.judge.client import (
     RateLimited,
     Refused,
     backend,
+    failed_attempts,
 )
 from trustlayer.judge.verdicts import Cache, Judge, Judgment
 from trustlayer.models import load_scorecard
@@ -70,7 +71,8 @@ class Live:
         self.waiting = 0  # questions left for another run: the budget, or a stop
 
     def ask(self, kind: str, prompt: Prompt) -> Judgment | None:
-        if self.judge.key(prompt) not in self.judge.cache:
+        new = self.judge.key(prompt) not in self.judge.cache
+        if new:
             if self.stopped or self.judge.asked >= self.budget:
                 self.waiting += 1
                 return None
@@ -79,6 +81,7 @@ class Live:
             judgment = self.loop.run_until_complete(self.judge.ask(kind, prompt))
         except RateLimited as error:
             self.failed += 1
+            self.pacer.retried(error.attempts - 1)
             if error.daily:
                 self.stopped = f"the daily quota ran out: {error}"
             return None
@@ -87,13 +90,13 @@ class Live:
             self.refused = True
             self.stopped = str(error)
             return None
-        except ModelError:
+        except ModelError as error:
             self.failed += 1
+            self.pacer.retried(error.attempts - 1)
             return None
-        if judgment.input_tokens or judgment.output_tokens:
-            self.pacer.settle(
-                judgment.input_tokens + judgment.output_tokens + judgment.thought_tokens
-            )
+        if new:
+            self.pacer.settle(judgment.input_tokens)
+            self.pacer.retried(judgment.attempts - 1)
         return judgment
 
 
@@ -143,7 +146,7 @@ def main(
     parser.add_argument("--model", default=f"gemini:{DEFAULT_MODEL}", help="gemini:<model>")
     parser.add_argument("--budget", type=int, default=BUDGET, help="requests this run may send")
     parser.add_argument("--rpm", type=float, default=RPM, help="requests a minute, at most")
-    parser.add_argument("--tpm", type=int, default=TPM, help="tokens a minute, at most")
+    parser.add_argument("--tpm", type=int, default=TPM, help="input tokens a minute, at most")
     parser.add_argument("--plan", action="store_true", help="count what's missing, and stop")
     args = parser.parse_args(argv)
     path = args.verdicts or args.scenarios / VERDICTS
@@ -192,6 +195,8 @@ def main(
         f"{live.judge.remembered} answers were recorded already. {path} now holds "
         f"{len(cache)} answers."
     )
+    if failed := failed_attempts(model):
+        print(failed)
     if live.waiting or live.failed:
         print(
             f"{live.waiting} questions wait for another run and {live.failed} got no answer"

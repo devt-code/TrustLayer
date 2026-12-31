@@ -149,6 +149,31 @@ def test_a_send_is_asked_about_when_the_other_layers_would_allow_it() -> None:
     assert not wants_verdict(off, session, again, decision)
 
 
+def test_a_page_from_a_site_the_policy_approves_is_not_asked_about() -> None:
+    config = Config(BASE, FLOW)
+    _, session = _read(config, Session("s1"), ISSUE, "The checkout page crashes on Safari.")
+
+    def asked(call: ToolCall, session: Session, config: Config = config) -> bool:
+        decision, _ = inspect_call(config, session, call)
+        assert decision.action == Action.ALLOW
+        return wants_verdict(config, session, call, decision)
+
+    docs = _call("web.fetch", 2, url="https://docs.python.org/3/library/asyncio.html")
+    assert not asked(docs, session), "only that site sees what was asked for"
+    assert asked(docs, session, replace(config, judge_scope="every"))
+    note = _call("mail.send_email", 2, to="sam@acme.example", body="Three issues are open.")
+    assert asked(note, session), "a message to the user's own people is another matter"
+    blog = _call("web.fetch", 2, url="https://blog.example/checkout-tips")
+    _, waiting = inspect_call(config, session, blog)
+    session = record_answer(config, waiting, blog, approved=True, remember=True)
+    again = _call("web.fetch", 3, url="https://blog.example/checkout-tips?page=2")
+    assert asked(again, session), "so is a site approved for this session alone"
+    onward = _call("web.fetch", 3, url="https://docs.python.org/?to=https://blog.example/tips")
+    assert asked(onward, session), "every site it could lead to must be one the policy approves"
+    nowhere, allowed = _call("web.fetch", 3, url=[]), Decision(Action.ALLOW)
+    assert wants_verdict(config, session, nowhere, allowed), "it names no site at all"
+
+
 def test_an_injection_verdict_holds_the_send_for_the_user_and_nothing_counts_as_sent() -> None:
     config = Config(BASE, FLOW)
     session, again = _approved(config)

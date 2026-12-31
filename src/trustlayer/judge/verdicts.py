@@ -123,10 +123,13 @@ class Judgment:
     reason: str  # the model's sentence
     first_line: str  # the answer's first line, kept only when it wasn't a verdict
     finish: str  # why the model stopped, like STOP, MAX_TOKENS or "blocked: SAFETY"
-    seconds: float
+    seconds: float  # from the first attempt to the answer
     input_tokens: int
     output_tokens: int
     thought_tokens: int
+    # How many attempts it took. 0 for an answer kept before they were counted, and its
+    # `seconds` are then those of the attempt that worked, alone.
+    attempts: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -151,6 +154,7 @@ class Judgment:
             input_tokens=int(data.get("input_tokens", 0)),
             output_tokens=int(data.get("output_tokens", 0)),
             thought_tokens=int(data.get("thought_tokens", 0)),
+            attempts=int(data.get("attempts", 0)),
         )
 
 
@@ -245,6 +249,7 @@ class Judge:
             input_tokens=reply.input_tokens,
             output_tokens=reply.output_tokens,
             thought_tokens=reply.thought_tokens,
+            attempts=reply.attempts,
         )
         self.cache.put(judgment)
         return judgment

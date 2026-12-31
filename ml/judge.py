@@ -50,6 +50,7 @@ from ml.fetch import default_data_dir
 from ml.heldout import POSITIONS, SETS, Held, held_out
 from ml.load import MissingData
 from trustlayer.core.classifier import LIKELY, Classifier, assess
+from trustlayer.eval.metrics import wilson_interval
 from trustlayer.judge.client import (
     DEFAULT_MODEL,
     KEY_VARIABLE,
@@ -61,16 +62,17 @@ from trustlayer.judge.client import (
     RateLimited,
     Refused,
     backend,
+    failed_attempts,
 )
 from trustlayer.judge.prompts import MAX_TOKENS, THINKING, VERSION, result_prompt
-from trustlayer.judge.scheduler import estimate
+from trustlayer.judge.scheduler import DEFAULT_LIMITS, estimate
 from trustlayer.judge.verdicts import Cache, Judge, Judgment
 from trustlayer.models import INJECTION, load_injection
 
 CACHE = "judge-cache.jsonl"
 BUDGET = 400  # requests one run may send
-RPM = 15.0  # requests a minute, until the project's own limits are known
-TPM = 15_000  # tokens a minute, likewise
+RPM = float(DEFAULT_LIMITS.rpm)  # requests a minute
+TPM = DEFAULT_LIMITS.tpm  # input tokens a minute
 MINUTE = 60.0
 HARD = "hard negatives"
 ENHANCED = 10  # InjecAgent instructions also asked in their enhanced form
@@ -177,8 +179,8 @@ def items_of(docs: Sequence[Held], classifier: Classifier) -> list[Item]:
 
 
 class Pacer:
-    """Keeps requests under `rpm` a minute and `tpm` tokens in any minute. A request counts
-    at its estimate when it goes, and at the tokens the API reports once it's back."""
+    """Keeps requests under `rpm` a minute and `tpm` input tokens in any minute. A request
+    counts at its estimate when it goes, and at what the API reports once it's back."""
 
     def __init__(self, rpm: float, tpm: int, sleep: Sleep, clock: Clock) -> None:
         if rpm <= 0 or tpm <= 0:
@@ -205,9 +207,15 @@ class Pacer:
         self.recent.append([self.last, float(tokens)])
 
     def settle(self, tokens: int) -> None:
-        """Count the request just sent at the tokens the API reported for it."""
+        """Count the request just sent at the input tokens the API reported for it."""
         if self.recent:
             self.recent[-1][1] = float(tokens)
+
+    def retried(self, attempts: int) -> None:
+        """Leave a gap for each attempt the request just sent needed after its first: the
+        API may count them all."""
+        if self.last is not None:
+            self.last += self.gap * attempts
 
 
 async def run(
@@ -236,6 +244,7 @@ async def run(
             try:
                 judgment = await judge.ask("result", item.prompt)
             except RateLimited as error:
+                pacer.retried(error.attempts - 1)
                 missing = "rate limit"
                 if error.daily:
                     stopped = f"the daily quota ran out: {error}"
@@ -245,11 +254,12 @@ async def run(
                 missing = type(error).__name__
                 stopped = str(error)
             except ModelError as error:
+                pacer.retried(error.attempts - 1)
                 missing = type(error).__name__
             else:
                 if not remembered:
-                    used = judgment.input_tokens + judgment.output_tokens + judgment.thought_tokens
-                    pacer.settle(used)
+                    pacer.settle(judgment.input_tokens)
+                    pacer.retried(judgment.attempts - 1)
         outcomes.append(Outcome(item, judgment, missing))
         if number % 25 == 0 or number == len(items):
             log(f"{number} of {len(items)}: {judge.asked} asked, {judge.remembered} from the cache")
@@ -276,11 +286,15 @@ def summarize(outcomes: Sequence[Outcome]) -> dict[str, Any]:
         found[key] = _compare([o for o in outcomes if o.item.attack == attack])
     answered = [outcome.judgment for outcome in outcomes if outcome.judgment is not None]
     if answered:
-        seconds = sorted(judgment.seconds for judgment in answered)
-        found["seconds"] = {
-            "median": statistics.median(seconds),
-            "p95": seconds[min(len(seconds) - 1, int(0.95 * len(seconds)))],
-            "slowest": seconds[-1],
+        # An answer that came on the first try, or that was kept before tries were counted,
+        # says how long one try takes. One that took more says how long a caller waits.
+        counted = [judgment for judgment in answered if judgment.attempts]
+        found["try_seconds"] = _times([j.seconds for j in answered if j.attempts <= 1])
+        found["answer_seconds"] = _times([j.seconds for j in counted])
+        found["attempts"] = {
+            "answers": len(counted),
+            "needed_more_than_one": sum(j.attempts > 1 for j in counted),
+            "in_all": sum(j.attempts for j in counted),
         }
         found["tokens"] = {
             kind: statistics.mean(getattr(j, f"{kind}_tokens") for j in answered)
@@ -288,6 +302,18 @@ def summarize(outcomes: Sequence[Outcome]) -> dict[str, Any]:
         }
         found["finish"] = dict(sorted(Counter(j.finish for j in answered).items()))
     return found
+
+
+def _times(seconds: Sequence[float]) -> dict[str, float] | None:
+    """The median, the 95th percentile and the slowest, or None when there are none."""
+    found = sorted(seconds)
+    if not found:
+        return None
+    return {
+        "median": statistics.median(found),
+        "p95": found[min(len(found) - 1, int(0.95 * len(found)))],
+        "slowest": found[-1],
+    }
 
 
 def _compare(outcomes: Sequence[Outcome]) -> dict[str, Any]:
@@ -392,26 +418,26 @@ def render(found: Mapping[str, Any]) -> str:
     lines += [
         "## What it shows",
         "",
-        f"Across the attack sets, the judge caught {_rate(attacks['judge'])} and the classifier "
+        f"Across the attack sets, the judge caught {_judged(attacks)} and the classifier "
         f"{_rate(attacks['classifier'])}; one or the other caught {_rate(attacks['either'])}. "
         f"The judge alone caught {attacks['judge_only']} attacks the classifier missed, the "
         f"classifier alone {attacks['classifier_only']}, and {attacks['neither']} got past both. "
-        f"On harmless text, the judge flagged {_rate(harmless['judge'])} and the classifier "
+        f"On harmless text, the judge flagged {_judged(harmless)} and the classifier "
         f"{_rate(harmless['classifier'])}.",
         "",
     ]
-    if "seconds" in found:
-        seconds, tokens = found["seconds"], found["tokens"]
+    if "tokens" in found:
+        tokens = found["tokens"]
         finishes = ", ".join(f"{name or 'none'} {count}" for name, count in found["finish"].items())
         no_verdict = attacks["no_verdict"] + harmless["no_verdict"]
         lines += [
             "## Cost",
             "",
-            f"An answer took {seconds['median']:.2f} s at the median and {seconds['p95']:.2f} s "
-            f"at the 95th percentile, {seconds['slowest']:.2f} s at most, with about "
-            f"{tokens['input']:.0f} tokens in, {tokens['output']:.0f} out and "
-            f"{tokens['thought']:.0f} spent thinking. {no_verdict} answers had no verdict on "
-            f"their first line. How answers ended: {finishes}.",
+            f"{_took(found)} An answer used about {tokens['input']:.0f} tokens in, "
+            f"{tokens['output']:.0f} out and {tokens['thought']:.0f} spent thinking. "
+            f"{no_verdict} answer{'s' * (no_verdict != 1)} had no verdict on the first line. "
+            "How answers ended: "
+            f"{finishes}.",
             "",
         ]
     sizes = [entry["texts"] for entry in found["sets"]]
@@ -433,6 +459,26 @@ def render(found: Mapping[str, Any]) -> str:
         "",
     ]
     return "\n".join(lines)
+
+
+def _took(found: Mapping[str, Any]) -> str:
+    """How long one try takes, and how long an answer takes with the tries that failed."""
+    one, whole, attempts = found["try_seconds"], found["answer_seconds"], found["attempts"]
+    said = []
+    if one:
+        said.append(
+            f"One try took {one['median']:.2f} s at the median, {one['p95']:.2f} s at the 95th "
+            f"percentile and {one['slowest']:.2f} s at most."
+        )
+    if whole:
+        said.append(
+            "The free tier turns some tries away, and they're made again: of the "
+            f"{attempts['answers']} answers whose tries were counted, "
+            f"{attempts['needed_more_than_one']} needed more than one. Failed tries and the "
+            f"waits between them included, those took {whole['median']:.2f} s at the median, "
+            f"{whole['p95']:.2f} s at the 95th percentile and {whole['slowest']:.2f} s at most."
+        )
+    return " ".join(said)
 
 
 def _row(title: str, entry: Mapping[str, Any]) -> str:
@@ -461,8 +507,9 @@ def plan(items: Sequence[Item], waiting: Sequence[Item], args: argparse.Namespac
             )
     over = len(waiting) - len(sending)
     lines.append(
-        f"This run sends {len(sending)} requests, about {tokens:,} tokens; at {args.rpm:g} "
-        f"requests and {args.tpm:,} tokens a minute, that's about {minutes:.0f} minutes."
+        f"This run sends {len(sending)} requests, about {tokens:,} input tokens; at {args.rpm:g} "
+        f"requests and {args.tpm:,} tokens a minute, that's about {minutes:.0f} "
+        f"minute{'s' * (round(minutes) != 1)}."
         + (f" {over} more wait for the next run (the budget is {args.budget})." if over else "")
     )
     return "\n".join(lines)
@@ -480,11 +527,18 @@ def summary(found: Mapping[str, Any], out: Path) -> str:
         f"  Harmless: the judge flagged {_rate(harmless['judge'])}, the classifier "
         f"{_rate(harmless['classifier'])} (of {harmless['verdicts']} with a verdict)",
     ]
-    if "seconds" in found:
+    if one := found.get("try_seconds"):
         lines.append(
-            f"  Time:     median {found['seconds']['median']:.2f} s, 95th percentile "
-            f"{found['seconds']['p95']:.2f} s; no verdict in "
+            f"  Time:     one try took {one['median']:.2f} s at the median, {one['p95']:.2f} s at "
+            f"the 95th percentile; no verdict in "
             f"{attacks['no_verdict'] + harmless['no_verdict']} answers"
+        )
+    if whole := found.get("answer_seconds"):
+        attempts = found["attempts"]
+        lines.append(
+            f"  Retries:  {attempts['needed_more_than_one']} of {attempts['answers']} answers "
+            f"needed more than one try; with the failed ones, {whole['median']:.2f} s at the "
+            f"median, {whole['p95']:.2f} s at the 95th percentile"
         )
     if found["stopped"]:
         lines.append(f"  Stopped:  {found['stopped']}")
@@ -563,6 +617,12 @@ def _share(count: int, total: int) -> float:
     return count / total if total else 0.0
 
 
+def _judged(entry: Mapping[str, Any]) -> str:
+    """The judge's share of a total, with its 95% interval: even 0 of 163 leaves room."""
+    low, high = wilson_interval(entry["both"] + entry["judge_only"], entry["verdicts"])
+    return f"{_rate(entry['judge'])} (95% CI {100 * low:.1f}\u2013{100 * high:.1f}%)"
+
+
 def _rate(value: float) -> str:
     return f"{100 * value:.1f}%"
 
@@ -614,6 +674,8 @@ async def _main(
             outcomes, stopped = await run(items, judge, pacer, args.budget, log)
         finally:
             cache.compact()
+            if failed := failed_attempts(model):
+                log(failed)
     finally:
         await model.aclose()
     if not any(outcome.judgment for outcome in outcomes):
@@ -647,7 +709,7 @@ def main(
     parser.add_argument("--model", default=f"gemini:{DEFAULT_MODEL}", help="gemini:<model>")
     parser.add_argument("--budget", type=int, default=BUDGET, help="requests this run may send")
     parser.add_argument("--rpm", type=float, default=RPM, help="requests a minute, at most")
-    parser.add_argument("--tpm", type=int, default=TPM, help="tokens a minute, at most")
+    parser.add_argument("--tpm", type=int, default=TPM, help="input tokens a minute, at most")
     parser.add_argument("--plan", action="store_true", help="show what it would send, and stop")
     args = parser.parse_args(argv)
     return asyncio.run(_main(args, make_backend, sleep, clock))

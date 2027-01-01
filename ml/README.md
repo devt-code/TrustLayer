@@ -58,7 +58,7 @@ The judge asks Gemma, through the Gemini API, whether a text holds instructions 
 
 `make judge-record` asks Gemma every question the eval's Gemma rows ask, and keeps the answers in `scenarios/judge-verdicts.jsonl`, which `make eval` replays, so CI never needs the key ([scenarios/README.md](../scenarios/README.md#the-gemma-rows)). That covers the adaptive attacks too, under the row with every layer and Gemma. A question can depend on an earlier answer, so it runs the scenarios as it asks. `make judge-record ARGS=--plan` counts what's missing without a key.
 
-`make agent-check` runs a sample of the benchmark with Gemma as the agent instead of the scripted one: the first attack of each category, with no gateway and with every layer, and as many normal tasks with every layer. It shows how far the scripted agent's numbers carry over to a real model, which may refuse an attack by itself or follow it its own way, in [reports/agent.md](reports/agent.md) once it has run. Nothing is kept between runs.
+`make agent-check` runs a sample of the benchmark with Gemma as the agent instead of the scripted one: the first attack of each category, with no gateway and with every layer but the judge, and as many normal tasks with the same layers. It shows how far the scripted agent's numbers carry over to a real model, which may refuse an attack by itself or follow it its own way, in [reports/agent.md](reports/agent.md) once it has run. A turn that a busy API failed is asked again, and a line after each run says how it ended. Nothing is kept between runs.
 
 ## Commands
 

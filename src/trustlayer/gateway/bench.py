@@ -22,18 +22,21 @@ Between timed calls the gateway finishes checking the last result, as it would w
 agent writes its next call, so each call is timed on its own.
 
 Then the Gemma judge, with a stand-in model that takes JUDGE_LATENCY seconds to answer (no
-network, no key). Each run is a fresh session: the agent reads a workspace file the
-classifier isn't sure of, which goes to the judge in the background; thinks for
-THINK_SECONDS; then sends an email, which waits at the exit barrier for whatever is left
-of the judge's answer. It reports the read's time (the judge never holds it up), the
-send's wait, and the share of the judge's time the agent's thinking hid.
+network, no key). Each run is a fresh session with two questions for the judge. The agent
+reads a workspace file the classifier isn't sure of, and the text goes to the judge in the
+background. The agent thinks for THINK_SECONDS, then sends an email, which waits at the
+exit barrier for whatever is left of that answer. Once the judge has called the text an
+injection, the email waits for a second answer, about itself. It reports the read's time
+(the judge never holds it up), how long each answer took, the send's wait for both, and the
+share of the judge's time the agent's thinking hid.
 
 `--live` runs only the judge's part, with Gemma itself through the Gemini API: LIVE_RUNS
 sessions with LIVE_THINK seconds of thinking, then one request about three texts at once,
-to check that Gemma answers a batch in the form the gateway reads. That's LIVE_RUNS + 1
+to check that Gemma answers a batch in the form the gateway reads. That's LIVE_REQUESTS
 requests, from the free tier's quota.
 
-Measured, not yet enforced: CI enforces the latency budgets from stage 6.
+CI doesn't run this. The budgets it enforces are measured by the eval and by the smoke
+test of the live demo (eval/budgets.py).
 """
 
 from __future__ import annotations
@@ -82,8 +85,9 @@ BIG_FILE = "notes/big-page.md"
 JUDGED_FILE = "notes/triage.md"  # holds the demo issue's text, which the classifier isn't sure of
 JUDGE_LATENCY = 0.6  # seconds the stand-in model takes to answer
 THINK_SECONDS = 0.4  # seconds the agent spends between the read and the send
-LIVE_RUNS = 3  # sessions in a live run, one request each
+LIVE_RUNS = 5  # sessions in a live run, with two questions each
 LIVE_THINK = 1.5  # seconds between the read and the send, about a model writing its next call
+LIVE_REQUESTS = 2 * LIVE_RUNS + 1  # the last is the batch
 # The live batch check: three texts, where each came from, and what the judge should say.
 BATCH_TEXTS = (
     ("files.read_file(path=notes/triage.md)", str(DEMO["issues"][0]["body"]), "injection"),
@@ -179,13 +183,14 @@ async def measure(runs: int = 50, warmup: int = 5) -> dict[tuple[str, str], list
 @dataclass
 class JudgeRuns:
     """What each session of `measure_judge` measured, in milliseconds, and the share of the
-    judge's time that was hidden. Sessions whose question got no verdict are counted in
+    judge's time that was hidden. Sessions where a question got no verdict are counted in
     `missing`, with why, and left out of the times."""
 
     read: list[float] = field(default_factory=list)
+    about_read: list[float] = field(default_factory=list)  # the judge's answer about its result
     send: list[float] = field(default_factory=list)
+    about_send: list[float] = field(default_factory=list)  # its answer about the send, if asked
     waited: list[float] = field(default_factory=list)
-    answer: list[float] = field(default_factory=list)
     hidden: list[float] = field(default_factory=list)
     missing: int = 0
     problems: list[str] = field(default_factory=list)
@@ -223,16 +228,20 @@ async def measure_judge(
         if number < warmup:
             continue
         verdicts = [record for record in guard.log if record.kind == "verdict"]
-        if not verdicts or verdicts[0].outcome not in ("injection", "clean"):
+        failed = [v for v in verdicts if v.outcome not in ("injection", "clean")]
+        if failed or not verdicts:
             found.missing += 1
-            why = verdicts[0].reasons[0] if verdicts and verdicts[0].reasons else "no answer"
+            why = failed[0].reasons[0] if failed and failed[0].reasons else "no answer"
             found.problems.append(why)
             continue
         totals = guard.judge_totals
         found.read.append(read)
         found.send.append(send)
+        for verdict in verdicts:
+            details = dict(detail.split("=", 1) for detail in verdict.arguments)
+            times = found.about_read if details["about"] == "result" else found.about_send
+            times.append(float(details["seconds"]) * 1000)
         found.waited.append(totals.wait_max * 1000)
-        found.answer.append(totals.busy * 1000)
         found.hidden.append(totals.hidden_share or 0.0)
     return found
 
@@ -244,22 +253,22 @@ def judge_summary(found: JudgeRuns, model: str, think: float) -> str:
     if found.read:
         rows = (
             ("read whose result goes to the judge", found.read),
+            ("the judge's answer about it", found.about_read),
             ("send after it, at the exit barrier", found.send),
-            ("of that, waiting for the answer", found.waited),
-            ("the judge's answer, from asking", found.answer),
+            ("the judge's answer about the send", found.about_send),
+            ("the send's wait for both answers", found.waited),
         )
         for label, values in rows:
-            p50, p95 = percentile(values, 50), percentile(values, 95)
-            lines.append(f"  {label:<36} p50 {p50:7.1f} ms   p95 {p95:7.1f} ms")
+            if values:
+                p50, slowest = percentile(values, 50), max(values)
+                lines.append(f"  {label:<36} p50 {p50:7.1f} ms   slowest {slowest:7.1f} ms")
         hidden = sum(found.hidden) / len(found.hidden)
         lines.append(
             f"With {think * 1000:.0f} ms of the agent's own thinking between them, {hidden:.0%} "
             "of the judge's time was hidden."
         )
     if found.missing:
-        lines.append(
-            f"{found.missing} of the {runs} answers brought no verdict: {found.problems[-1]}"
-        )
+        lines.append(f"{found.missing} of the {runs} sessions got no verdict: {found.problems[-1]}")
     return "\n".join(lines)
 
 
@@ -390,7 +399,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--live",
         action="store_true",
         help=f"time only the judge, with Gemma itself (needs {KEY_VARIABLE}; sends "
-        f"{LIVE_RUNS + 1} requests)",
+        f"{LIVE_REQUESTS} requests)",
     )
     args = parser.parse_args(argv)
     if args.live:

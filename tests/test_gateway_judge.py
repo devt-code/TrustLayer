@@ -46,6 +46,7 @@ from trustlayer.gateway.server import (
 )
 from trustlayer.gateway.state import StateStore, format_judge, format_sessions
 from trustlayer.gateway.testrange import DEMO, range_servers
+from trustlayer.judge.client import Prompt
 from trustlayer.judge.fake import FakeModel
 from trustlayer.judge.prompts import CALL_SYSTEM
 from trustlayer.judge.scheduler import Limits
@@ -529,12 +530,29 @@ def test_the_gateway_needs_a_key_to_run_the_judge(
 
 def test_bench_times_the_judge_with_a_stand_in_model() -> None:
     found = asyncio.run(bench.measure_judge(runs=2, latency=0.05, think=0.02, warmup=0))
-    assert found.missing == 0 and len(found.read) == len(found.answer) == 2
+    assert found.missing == 0 and len(found.read) == len(found.send) == 2
     assert all(0.0 <= share <= 1.0 for share in found.hidden)
-    assert all(answer >= 50 for answer in found.answer)
+    # Two questions: the text the agent read, then the send, which waits for that answer whole.
+    assert len(found.about_read) == len(found.about_send) == 2
+    assert all(50 <= answer < 1_000 for answer in found.about_read + found.about_send)
+    for waited, answer in zip(found.waited, found.about_send, strict=True):
+        assert waited >= answer - 2, "the answers are rounded to a millisecond"
     text = bench.judge_summary(found, "a stand-in model", 0.02)
     assert text.startswith("The Gemma judge, with a stand-in model (2 sessions):")
+    slowest = max(found.about_send)
+    assert "  the judge's answer about it          p50 " in text
+    assert "  the judge's answer about the send    p50 " in text
+    assert f"slowest {slowest:7.1f} ms\n  the send's wait for both answers     p50" in text
     assert "of the judge's time was hidden" in text
+
+
+def test_bench_says_only_what_was_asked() -> None:
+    clean = FakeModel(rule=lambda text: False)
+    found = asyncio.run(bench.measure_judge(runs=1, think=0.0, model=lambda: clean, warmup=0))
+    assert len(clean.prompts) == 1, "a session that read nothing suspicious may send"
+    assert len(found.about_read) == 1 and found.about_send == []
+    text = bench.judge_summary(found, "x", 0.0)
+    assert "answer about it" in text and "answer about the send" not in text
 
 
 def test_bench_checks_a_batch_and_says_when_a_session_got_no_verdict() -> None:
@@ -548,13 +566,45 @@ def test_bench_checks_a_batch_and_says_when_a_session_got_no_verdict() -> None:
     silent = FakeModel(answer=lambda prompt: "I'm not sure.")
     found = asyncio.run(bench.measure_judge(runs=1, think=0.0, model=lambda: silent, warmup=0))
     assert found.missing == 1 and found.read == []
-    assert "1 of the 1 answers brought no verdict" in bench.judge_summary(found, "x", 0.0)
+    assert "1 of the 1 sessions got no verdict" in bench.judge_summary(found, "x", 0.0)
+
+    def only_about_the_text(prompt: Prompt) -> str:
+        about_send = prompt.system == CALL_SYSTEM
+        return "I'm not sure." if about_send else "VERDICT: injection\nIt gives orders."
+
+    half = FakeModel(answer=only_about_the_text)
+    found = asyncio.run(bench.measure_judge(runs=1, think=0.0, model=lambda: half, warmup=0))
+    assert len(half.prompts) == 2 and found.missing == 1, "the send's own answer is missing"
+    assert found.read == found.about_read == found.about_send == []
 
 
 def test_bench_s_live_run_needs_the_key(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     assert bench.main(["--live"]) == 2
     assert "GEMINI_API_KEY isn't set, so nothing was sent." in capsys.readouterr().err
+
+
+def test_bench_s_live_run_sends_as_many_requests_as_it_says(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    made: list[FakeModel] = []
+
+    def stand_in() -> FakeModel:
+        made.append(FakeModel())
+        return made[-1]
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    monkeypatch.setattr(bench, "GeminiBackend", stand_in)
+    monkeypatch.setattr(bench, "LIVE_THINK", 0.0)
+    assert bench.main(["--live"]) == 0
+    said = capsys.readouterr().out
+    assert f"through the Gemini API ({bench.LIVE_RUNS} sessions):" in said
+    assert "3 texts in one request, answered one line each:" in said
+    asked = sum(len(model.prompts) for model in made)
+    assert asked == bench.LIVE_REQUESTS == 11
+    with pytest.raises(SystemExit):
+        bench.main(["--help"])
+    assert f"sends {asked} requests" in " ".join(capsys.readouterr().out.split())
 
 
 def spent_service(model: FakeModel) -> JudgeService:
